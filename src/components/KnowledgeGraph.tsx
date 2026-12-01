@@ -7,12 +7,14 @@ export interface GraphNoteNode {
 	title: string;
 	description: string;
 	tags: string[];
+	area: string;
+	areaLabel: string;
 }
 
 export interface GraphLink {
 	source: string;
 	target: string;
-	kind: 'prerequisite' | 'related' | 'link';
+	kind: 'prerequisite' | 'related' | 'link' | 'mention';
 }
 
 interface Props {
@@ -38,30 +40,23 @@ interface SimLink extends SimulationLinkDatum<SimNode> {
 
 const PALETTE = 6; // --fn-cat-1 … --fn-cat-6
 
-export default function KnowledgeGraph({ nodes, links, showTags: initialTags = true, height = 560 }: Props) {
+export default function KnowledgeGraph({ nodes, links: allLinks, showTags: initialTags = false, height = 560 }: Props) {
 	const svgRef = useRef<SVGSVGElement>(null);
 	const wrapRef = useRef<HTMLDivElement>(null);
 	const [showTags, setShowTags] = useState(initialTags);
+	const [showMentions, setShowMentions] = useState(true);
+	const links = useMemo(() => (showMentions ? allLinks : allLinks.filter((l) => l.kind !== 'mention')), [allLinks, showMentions]);
 	const [hovered, setHovered] = useState<SimNode | null>(null);
 	const [ready, setReady] = useState(false);
 	const zoomApi = useRef<{ reset: () => void; zoomBy: (k: number) => void } | null>(null);
 
-	// Colour each note by its most distinctive tag (the rarest one it carries),
-	// so a tag every note shares, like "deep-learning", doesn't paint them all alike.
-	const primaryTag = useMemo(() => {
-		const freq = new Map<string, number>();
-		nodes.forEach((n) => n.tags.forEach((t) => freq.set(t, (freq.get(t) ?? 0) + 1)));
-		return new Map(
-			nodes.map((n) => {
-				const best = [...n.tags].sort((a, b) => (freq.get(a)! - freq.get(b)!) || n.tags.indexOf(a) - n.tags.indexOf(b))[0];
-				return [n.slug, best ?? 'untagged'];
-			}),
-		);
-	}, [nodes]);
+	// Colour each note by its area (Foundations, Transformers, …), in learning order.
+	const primaryTag = useMemo(() => new Map(nodes.map((n) => [n.slug, n.areaLabel])), [nodes]);
 	const tagColor = useMemo(() => {
-		const tags = [...new Set(primaryTag.values())].sort();
-		return new Map(tags.map((t, i) => [t, `var(--fn-cat-${(i % PALETTE) + 1})`]));
-	}, [primaryTag]);
+		const areas: string[] = [];
+		nodes.forEach((n) => !areas.includes(n.areaLabel) && areas.push(n.areaLabel));
+		return new Map(areas.map((t, i) => [t, `var(--fn-cat-${(i % PALETTE) + 1})`]));
+	}, [nodes]);
 
 	useEffect(() => {
 		let sim: Simulation<SimNode, SimLink> | undefined;
@@ -129,7 +124,7 @@ export default function KnowledgeGraph({ nodes, links, showTags: initialTags = t
 				zoomBy: (k) => svg.transition().duration(250).call(zoom.scaleBy, k),
 			};
 
-			const radius = (d: SimNode) => (d.kind === 'tag' ? 5 + d.degree : 11 + d.degree * 3.2);
+			const radius = (d: SimNode) => (d.kind === 'tag' ? 4 + Math.sqrt(d.degree) * 1.5 : 5 + Math.sqrt(d.degree) * 2.4);
 
 			const link = root
 				.append('g')
@@ -159,7 +154,7 @@ export default function KnowledgeGraph({ nodes, links, showTags: initialTags = t
 				.style('stroke', (d) => tagColor.get(d.tag) ?? 'var(--fn-accent)');
 			noteAnchors
 				.append('text')
-				.attr('class', 'kg-label')
+				.attr('class', (d) => (d.degree >= 8 ? 'kg-label' : 'kg-label kg-label-minor'))
 				.attr('text-anchor', 'middle')
 				.attr('dy', (d) => radius(d) + 16)
 				.text((d) => d.label);
@@ -198,12 +193,12 @@ export default function KnowledgeGraph({ nodes, links, showTags: initialTags = t
 					d3
 						.forceLink<SimNode, SimLink>(simLinks)
 						.id((d) => d.id)
-						.distance((l) => (l.kind === 'tag' ? 70 : 150))
-						.strength((l) => (l.kind === 'tag' ? 0.35 : 0.8)),
+						.distance((l) => (l.kind === 'tag' ? 60 : l.kind === 'mention' ? 110 : 80))
+						.strength((l) => (l.kind === 'tag' ? 0.3 : l.kind === 'mention' ? 0.08 : 0.5)),
 				)
-				.force('charge', d3.forceManyBody<SimNode>().strength((d) => (d.kind === 'tag' ? -140 : -520)))
+				.force('charge', d3.forceManyBody<SimNode>().strength((d) => (d.kind === 'tag' ? -90 : -170)))
 				.force('center', d3.forceCenter(width / 2, h / 2))
-				.force('collide', d3.forceCollide<SimNode>().radius((d) => radius(d) + 22))
+				.force('collide', d3.forceCollide<SimNode>().radius((d) => radius(d) + 6))
 				.force('x', d3.forceX(width / 2).strength(0.04))
 				.force('y', d3.forceY(h / 2).strength(0.06));
 
@@ -277,6 +272,11 @@ export default function KnowledgeGraph({ nodes, links, showTags: initialTags = t
 					<span className="toggle-ui" aria-hidden="true" />
 					Show tag hubs
 				</label>
+				<label className="toggle">
+					<input type="checkbox" checked={showMentions} onChange={(e) => setShowMentions(e.target.checked)} />
+					<span className="toggle-ui" aria-hidden="true" />
+					Show concept mentions
+				</label>
 				<div className="chip-group" role="group" aria-label="Zoom">
 					<button type="button" className="chip" onClick={() => zoomApi.current?.zoomBy(1.3)} aria-label="Zoom in">
 						+
@@ -302,10 +302,10 @@ export default function KnowledgeGraph({ nodes, links, showTags: initialTags = t
 				</div>
 			</div>
 			<div className="kg-legend">
-				<ul aria-label="Node colour: most distinctive tag">
+				<ul aria-label="Node colour: area">
 					{[...tagColor].map(([t, c]) => (
 						<li key={t}>
-							<span className="kg-swatch" style={{ background: c }} />#{t}
+							<span className="kg-swatch" style={{ background: c }} />{t}
 						</li>
 					))}
 				</ul>
@@ -318,6 +318,9 @@ export default function KnowledgeGraph({ nodes, links, showTags: initialTags = t
 					</li>
 					<li>
 						<span className="kg-edge kg-edge-link" /> linked in text
+					</li>
+					<li>
+						<span className="kg-edge kg-edge-mention" /> mentions concept
 					</li>
 				</ul>
 				<p className="kg-help">Scroll or pinch to zoom, drag to pan or move nodes, click a note to open it.</p>

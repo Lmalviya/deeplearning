@@ -1,10 +1,10 @@
 ---
-title: Attention Mechanism
+title: Scaled Dot-Product Attention
 description: A differentiable, soft dictionary lookup that lets every token pull information from every other token, weighted by relevance.
 tags: [deep-learning, nlp, transformers]
 level: intermediate
-prerequisites: [deep-learning/softmax]
-related: [deep-learning/transformers]
+prerequisites: [foundations/building-blocks/softmax]
+related: [transformers/architecture/transformer]
 created: 2026-12-01
 last_reviewed: 2026-12-01
 review_interval_days: 7
@@ -26,20 +26,20 @@ key_formulas:
     tex: \mathrm{MHA}(Q,K,V)=\mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)\,W^{O}
 ---
 
-import Callout from '../../../components/Callout.astro';
-import SoftLookup from '../../../components/SoftLookup.astro';
-import AttentionHeatmap from '../../../components/AttentionHeatmap';
-import SoftmaxTemperature from '../../../components/SoftmaxTemperature';
-import StepAnimation from '../../../components/StepAnimation';
-import CodeRunner from '../../../components/CodeRunner';
-import Exercise from '../../../components/Exercise';
-import Flashcards from '../../../components/Flashcards';
-import RelatedTopics from '../../../components/RelatedTopics.astro';
-import Backlinks from '../../../components/Backlinks.astro';
-import sdpaCode from '../../../snippets/attention/scaled_dot_product.py?raw';
-import mhaCode from '../../../snippets/attention/multi_head.py?raw';
-import starterCode from '../../../snippets/attention/exercise_causal_starter.py?raw';
-import solutionCode from '../../../snippets/attention/exercise_causal_solution.py?raw';
+import Callout from '../../../../components/Callout.astro';
+import SoftLookup from '../../../../components/SoftLookup.astro';
+import AttentionHeatmap from '../../../../components/AttentionHeatmap';
+import SoftmaxTemperature from '../../../../components/SoftmaxTemperature';
+import StepAnimation from '../../../../components/StepAnimation';
+import CodeRunner from '../../../../components/CodeRunner';
+import Exercise from '../../../../components/Exercise';
+import Flashcards from '../../../../components/Flashcards';
+import RelatedTopics from '../../../../components/RelatedTopics.astro';
+import Backlinks from '../../../../components/Backlinks.astro';
+import sdpaCode from '../../../../snippets/attention/scaled_dot_product.py?raw';
+import mhaCode from '../../../../snippets/attention/multi_head.py?raw';
+import starterCode from '../../../../snippets/attention/exercise_causal_starter.py?raw';
+import solutionCode from '../../../../snippets/attention/exercise_causal_solution.py?raw';
 
 ## Intuition
 
@@ -181,7 +181,7 @@ The heatmap runs self-attention on your own sentence with **small fixed random p
 	caption="Self-attention weights. Rows are queries and columns are keys. Toy weights: hash-seeded embeddings plus sinusoidal positions, projected by fixed random W_Q and W_K."
 />
 
-Attention weights are a [softmax](/deep-learning/softmax/) of the scores, so their sharpness depends on the scale of those scores. Dividing by $\sqrt{d_k}$ is equivalent to choosing a temperature. Drag the slider to see what too-large scores (low $T$) and too-small scores (high $T$) do to a distribution.
+Attention weights are a [softmax](/foundations/building-blocks/softmax/) of the scores, so their sharpness depends on the scale of those scores. Dividing by $\sqrt{d_k}$ is equivalent to choosing a temperature. Drag the slider to see what too-large scores (low $T$) and too-small scores (high $T$) do to a distribution.
 
 <SoftmaxTemperature
 	client:visible
@@ -261,7 +261,7 @@ If a padding mask blocks *every* key for some query (for example a query that is
 
 <Flashcards
 	client:visible
-	deck="deep-learning/attention-mechanism"
+	deck="transformers/attention/scaled-dot-product-attention"
 	cards={[
 		{ q: 'Why do we divide attention scores by $\\sqrt{d_k}$?', a: 'For unit-variance $q, k$, $\\mathrm{Var}(q\\cdot k)=d_k$. Large scores saturate the softmax (near one-hot), so its Jacobian, and therefore the gradients, vanish. Scaling restores unit variance.' },
 		{ q: 'What is the shape of the attention weights for $Q\\in\\mathbb{R}^{n_q\\times d_k}$ and $K\\in\\mathbb{R}^{n_k\\times d_k}$, and which axis sums to 1?', a: '$(n_q, n_k)$. The softmax is over keys (the last axis), so every query row sums to 1.' },

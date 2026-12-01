@@ -7,7 +7,7 @@ interface Props {
 	height?: number;
 }
 const { notes, edges } = await getKnowledgeIndex();
-const nodes = notes.map(({ slug, url, title, description, tags }) => ({ slug, url, title, description, tags }));
+const nodes = notes.map(({ slug, url, title, description, tags, area, areaLabel }) => ({ slug, url, title, description, tags, area, areaLabel }));
 ---
 
-<KnowledgeGraph client:visible nodes={nodes} links={edges} height={Astro.props.height ?? 560} />
+<KnowledgeGraph client:visible nodes={nodes} links={edges} height={Astro.props.height ?? 720} />

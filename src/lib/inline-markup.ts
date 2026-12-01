@@ -23,3 +23,22 @@ export function inlineMarkup(src: string): string {
 		})
 		.join('');
 }
+
+/**
+ * Block formatter for multi-line strings in frontmatter (practice answers,
+ * scripts): blank lines separate paragraphs, "- " lines become a list,
+ * "1. " lines an ordered list. Inline markup applies inside each block.
+ */
+export function blockMarkup(src: string): string {
+	const blocks = src.trim().split(/\n\s*\n/);
+	return blocks
+		.map((block) => {
+			const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+			if (lines.length && lines.every((l) => /^[-*] /.test(l)))
+				return `<ul>${lines.map((l) => `<li>${inlineMarkup(l.slice(2))}</li>`).join('')}</ul>`;
+			if (lines.length && lines.every((l) => /^\d+[.)] /.test(l)))
+				return `<ol>${lines.map((l) => `<li>${inlineMarkup(l.replace(/^\d+[.)] /, ''))}</li>`).join('')}</ol>`;
+			return `<p>${inlineMarkup(lines.join(' '))}</p>`;
+		})
+		.join('');
+}

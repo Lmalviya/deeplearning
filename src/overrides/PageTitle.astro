@@ -1,20 +1,47 @@
 ---
 import Default from '@astrojs/starlight/components/PageTitle.astro';
 import ReviseButton from '../components/ReviseButton';
-import { getKnowledgeIndex, humanCategory, withBase } from '../data/notes';
+import { getKnowledgeIndex, withBase } from '../data/notes';
+import { ASPECTS } from '../data/aspects';
 
 const { entry, id: routeId } = Astro.locals.starlightRoute;
 const index = await getKnowledgeIndex();
 const note = index.bySlug.get(entry.id);
 const levelLabel = { beginner: 'Beginner', intermediate: 'Intermediate', advanced: 'Advanced' };
+const cov = entry.data.coverage;
+const aspectLabel: Record<string, string> = {
+	definition: 'Definition',
+	motivation: 'Motivation',
+	intuition: 'Intuition',
+	math: 'Math',
+	visual: 'Visual',
+	code: 'Code',
+	cost: 'Memory / compute',
+	tradeoffs: 'Trade-offs',
+	'failure-modes': 'Failure modes',
+	production: 'Production',
+	interview: 'Interview',
+};
+const coverage = cov
+	? ASPECTS.map((a) => ({
+			a,
+			state: cov.thin.includes(a) ? 'thin' : cov.added.includes(a) ? 'added' : cov.covered.includes(a) ? 'covered' : 'none',
+		}))
+	: [];
+const nCovered = coverage.filter((c) => c.state === 'covered').length;
+const nAdded = coverage.filter((c) => c.state === 'added').length;
+const nThin = coverage.filter((c) => c.state === 'thin').length;
 ---
 
 {
 	note ? (
 		<header class="note-header">
-			<a class="note-category" href={withBase('/')}>
-				{humanCategory(note.category)}
-			</a>
+			<p class="note-category">
+				<a href={withBase('/')}>{note.areaLabel}</a>
+				{note.topicLabel && <span aria-hidden="true"> › </span>}
+				{note.topicLabel && <span>{note.topicLabel}</span>}
+				{note.stub && <span class="stub-badge" title="Short page for a peripheral concept">Stub</span>}
+			</p>
 			<h1 id="_top">{note.title}</h1>
 			{note.description && <p class="note-dek">{note.description}</p>}
 			<div class="note-meta">
@@ -41,6 +68,32 @@ const levelLabel = { beginner: 'Beginner', intermediate: 'Intermediate', advance
 					))}
 				</ul>
 			</div>
+			{coverage.length > 0 && (
+				<details class="coverage">
+					<summary>
+						<span class="cov-strip" aria-hidden="true">
+							{coverage.map((c) => (
+								<i class={`cov-${c.state}`} />
+							))}
+						</span>
+						<span class="cov-text">
+							Coverage: {nCovered} from my notes, {nAdded} added
+							{nThin > 0 && `, ${nThin} thin`}
+						</span>
+					</summary>
+					<ul class="cov-list">
+						{coverage.map((c) => (
+							<li class={`cov-${c.state}`}>
+								<i aria-hidden="true" />
+								{aspectLabel[c.a]}
+								<span class="cov-state">
+									{c.state === 'covered' ? 'from notes' : c.state === 'added' ? '✦ added' : c.state === 'thin' ? 'thin' : 'n/a'}
+								</span>
+							</li>
+						))}
+					</ul>
+				</details>
+			)}
 			<ReviseButton
 				client:visible
 				slug={note.slug}

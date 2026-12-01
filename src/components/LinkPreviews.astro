@@ -1,30 +1,44 @@
 ---
-/** Hover/focus preview (title + description) for internal note links. */
-import { getKnowledgeIndex } from '../data/notes';
-const { notes } = await getKnowledgeIndex();
-const data = Object.fromEntries(notes.map((n) => [n.url, { title: n.title, description: n.description }]));
+/**
+ * Preview cards for internal links.
+ *  - Hover or keyboard focus on any internal note link shows title + description.
+ *  - Concept links (auto-linked mentions) get the full card: area, level,
+ *    one-line definition, TL;DR and an "Open" link.
+ *  - Touch: the first tap on a concept link opens the card, the second follows it.
+ *  - "No page yet" terms show a small explanatory card.
+ * Preview data is fetched once from /previews.json on the first interaction.
+ */
+import { withBase } from '../data/notes';
+const src = withBase('/previews.json');
 ---
 
-<script type="application/json" id="fn-note-index" set:html={JSON.stringify(data)} />
+<div id="fn-preview-root" data-src={src} hidden></div>
 
 <script>
-	type Info = { title: string; description: string };
-	let index: Record<string, Info> = {};
-	try {
-		index = JSON.parse(document.getElementById('fn-note-index')?.textContent ?? '{}');
-	} catch {
-		index = {};
-	}
+	type Info = { title: string; description: string; level: string | null; area: string; tldr: string[] };
+	const root = document.getElementById('fn-preview-root');
+	let index: Record<string, Info> | null = null;
+	let loading: Promise<void> | null = null;
+	const load = () =>
+		(loading ??= fetch(root?.dataset.src ?? '/previews.json')
+			.then((r) => (r.ok ? r.json() : {}))
+			.then((d) => {
+				index = d;
+			})
+			.catch(() => {
+				index = {};
+			}));
 
-	const tip = document.createElement('div');
-	tip.className = 'link-preview';
-	tip.id = 'fn-link-preview';
-	tip.setAttribute('role', 'tooltip');
-	tip.hidden = true;
-	document.body.append(tip);
+	const card = document.createElement('div');
+	card.className = 'link-preview';
+	card.id = 'fn-link-preview';
+	card.setAttribute('role', 'tooltip');
+	card.hidden = true;
+	document.body.append(card);
 
-	let active: HTMLAnchorElement | null = null;
+	let active: HTMLElement | null = null;
 	let hideTimer = 0;
+	let touchArmed: HTMLElement | null = null;
 
 	const normalise = (href: string) => {
 		try {
@@ -36,57 +50,131 @@ const data = Object.fromEntries(notes.map((n) => [n.url, { title: n.title, descr
 		}
 	};
 
-	function show(a: HTMLAnchorElement) {
-		const key = normalise(a.href);
-		const info = key ? index[key] : undefined;
-		if (!info || key === normalise(location.href)) return;
-		window.clearTimeout(hideTimer);
-		active?.removeAttribute('aria-describedby');
-		active = a;
-		const t = document.createElement('strong');
-		t.textContent = info.title;
-		const d = document.createElement('span');
-		d.textContent = info.description;
-		tip.replaceChildren(t, d);
-		tip.hidden = false;
-		const r = a.getBoundingClientRect();
-		const w = Math.min(320, window.innerWidth - 24);
-		tip.style.width = w + 'px';
+	function place(el: HTMLElement) {
+		const r = el.getBoundingClientRect();
+		const w = Math.min(340, window.innerWidth - 24);
+		card.style.width = w + 'px';
 		const left = Math.max(12, Math.min(r.left, window.innerWidth - w - 12));
-		const fitsBelow = r.bottom + 12 + tip.offsetHeight < window.innerHeight;
-		tip.style.left = left + 'px';
-		tip.style.top = (fitsBelow ? r.bottom + 8 : r.top - tip.offsetHeight - 8) + 'px';
-		a.setAttribute('aria-describedby', tip.id);
+		const fitsBelow = r.bottom + 12 + card.offsetHeight < window.innerHeight;
+		card.style.left = left + 'px';
+		card.style.top = (fitsBelow ? r.bottom + 8 : Math.max(8, r.top - card.offsetHeight - 8)) + 'px';
 	}
 
-	function hide() {
+	async function show(el: HTMLElement) {
+		window.clearTimeout(hideTimer);
+		if (el.classList.contains('concept-missing')) {
+			const t = document.createElement('strong');
+			t.textContent = el.textContent ?? '';
+			const d = document.createElement('span');
+			d.textContent = 'No page yet. Listed on the Missing Concepts page.';
+			card.replaceChildren(t, d);
+			card.dataset.kind = 'missing';
+		} else {
+			const a = el as HTMLAnchorElement;
+			const key = normalise(a.href);
+			if (!key || key === normalise(location.href)) return;
+			if (!index) await load();
+			const info = index?.[key];
+			if (!info) return;
+			const rich = a.classList.contains('concept-link');
+			const parts: Node[] = [];
+			if (rich && info.area) {
+				const meta = document.createElement('span');
+				meta.className = 'lp-meta';
+				meta.textContent = info.area + (info.level ? ` · ${info.level}` : '');
+				parts.push(meta);
+			}
+			const t = document.createElement('strong');
+			t.textContent = info.title;
+			const d = document.createElement('span');
+			d.className = 'lp-desc';
+			d.textContent = info.description;
+			parts.push(t, d);
+			if (rich && info.tldr.length) {
+				const ul = document.createElement('ul');
+				ul.className = 'lp-tldr';
+				for (const h of info.tldr) {
+					const li = document.createElement('li');
+					li.innerHTML = h; // built at build time from my own frontmatter
+					ul.append(li);
+				}
+				parts.push(ul);
+			}
+			if (rich) {
+				const open = document.createElement('a');
+				open.href = a.href;
+				open.className = 'lp-open no-preview';
+				open.textContent = 'Open page';
+				parts.push(open);
+			}
+			card.replaceChildren(...parts);
+			card.dataset.kind = rich ? 'concept' : 'note';
+		}
+		active?.removeAttribute('aria-describedby');
+		active = el;
+		card.hidden = false;
+		place(el);
+		el.setAttribute('aria-describedby', card.id);
+	}
+
+	function hide(delay = 120) {
 		window.clearTimeout(hideTimer);
 		hideTimer = window.setTimeout(() => {
-			tip.hidden = true;
+			card.hidden = true;
 			active?.removeAttribute('aria-describedby');
 			active = null;
-		}, 80);
+			touchArmed = null;
+		}, delay);
 	}
 
-	const selector = '.sl-markdown-content a[href]:not(.no-preview)';
-	const linkFrom = (t: EventTarget | null) =>
-		t instanceof Element ? (t.closest(selector) as HTMLAnchorElement | null) : null;
+	const selector = '.sl-markdown-content a[href]:not(.no-preview), .concept-missing';
+	const target = (t: EventTarget | null) => (t instanceof Element ? (t.closest(selector) as HTMLElement | null) : null);
 
 	document.addEventListener('pointerover', (e) => {
-		const a = linkFrom(e.target);
-		if (a && a !== active) show(a);
+		if (e.pointerType === 'touch') return;
+		const el = target(e.target);
+		if (el && el !== active) void show(el);
+		else if (e.target instanceof Node && card.contains(e.target)) window.clearTimeout(hideTimer);
 	});
 	document.addEventListener('pointerout', (e) => {
-		const a = linkFrom(e.target);
-		if (a && !(e.relatedTarget instanceof Node && a.contains(e.relatedTarget))) hide();
+		if (e.pointerType === 'touch') return;
+		const el = target(e.target);
+		const to = e.relatedTarget instanceof Node ? e.relatedTarget : null;
+		if ((el && !(to && (el.contains(to) || card.contains(to)))) || (e.target instanceof Node && card.contains(e.target) && !(to && card.contains(to))))
+			hide();
 	});
+	// Touch: first tap previews a concept link, second tap follows it.
+	document.addEventListener(
+		'click',
+		(e) => {
+			const el = target(e.target);
+			const coarse = window.matchMedia('(hover: none)').matches;
+			if (!el) {
+				if (!(e.target instanceof Node && card.contains(e.target))) hide(0);
+				return;
+			}
+			if (el.classList.contains('concept-missing')) {
+				void show(el);
+				return;
+			}
+			if (coarse && el.classList.contains('concept-link') && touchArmed !== el) {
+				e.preventDefault();
+				touchArmed = el;
+				void show(el);
+			}
+		},
+		true,
+	);
 	document.addEventListener('focusin', (e) => {
-		const a = linkFrom(e.target);
-		if (a) show(a);
+		const el = target(e.target);
+		if (el) void show(el);
+		else if (!(e.target instanceof Node && card.contains(e.target))) hide();
 	});
-	document.addEventListener('focusout', hide);
 	document.addEventListener('keydown', (e) => {
-		if (e.key === 'Escape' && !tip.hidden) hide();
+		if (e.key === 'Escape' && !card.hidden) {
+			hide(0);
+			active?.focus();
+		}
 	});
-	window.addEventListener('scroll', () => !tip.hidden && hide(), { passive: true });
+	window.addEventListener('scroll', () => !card.hidden && hide(0), { passive: true });
 </script>

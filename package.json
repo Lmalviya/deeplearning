@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "astro dev",
     "start": "astro dev",
-    "build": "astro build",
+    "check:concepts": "node scripts/check-concepts.mjs",
+    "build": "node scripts/check-concepts.mjs && astro build",
     "preview": "astro preview",
     "astro": "astro"
   },
@@ -30,12 +31,14 @@
     "codemirror": "^6.0.2",
     "d3": "^7.9.2",
     "katex": "^0.19.1",
+    "mermaid": "^12.4.1",
     "motion": "^14.14.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "rehype-katex": "^7.0.1",
     "remark-math": "^6.0.0",
-    "sharp": "^0.35.3"
+    "sharp": "^0.35.3",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",

@@ -1,0 +1,279 @@
+---
+title: Straight-Through Estimator (STE)
+description: Rounding has zero gradient almost everywhere. The STE pretends it is the identity in the backward pass so quantized or discrete steps can still be trained.
+tags: [numerics, quantization, training]
+level: intermediate
+prerequisites: [foundations/numerics/floating-point-formats, inference/quantization/quantization-basics]
+related: [inference/quantization/quantization-aware-training, fine-tuning/peft/qlora, inference/quantization/nf4]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 3
+tldr:
+  - "Rounding to a grid is a **step function**: its derivative is 0 almost everywhere and undefined at the jumps, so backprop through it gives no signal."
+  - "The **STE** keeps the real rounding in the forward pass but uses a **fake gradient of 1** in the backward pass: ∂round(x)/∂x ≈ 1."
+  - "Usual refinement (**clipped STE**): gradient 1 inside the representable range, 0 outside it, so clipped values stop pulling."
+  - "PyTorch one-liner: `x_q = x + (quantize(x) - x).detach()`. Forward value = quantized, gradient = identity."
+  - "Used by quantization-aware training (QAT), binary/ternary nets and VQ-VAE codebooks. **QLoRA does not need it**: it never computes a gradient *of* the quantized weights, only *through* them."
+key_formulas:
+  - label: Straight-through estimator
+    tex: \text{forward: } \hat w=Q(w),\qquad \text{backward: } \frac{\partial \mathcal L}{\partial w}\approx\frac{\partial \mathcal L}{\partial \hat w}\cdot\mathbb 1\big[|w|\le c\big]
+quick_gotchas:
+  - STE is a biased approximation, not the true derivative; it works well in practice but can make training noisy near bin edges.
+  - QAT with STE keeps full-precision latent weights and their optimizer states, so it costs as much memory as normal training.
+coverage:
+  covered: [definition, motivation, tradeoffs, interview]
+  added: [intuition, math, visual, code, cost, failure-modes, production]
+  thin: []
+sources:
+  - Fine_Tuning/3_PEFT_Methods/Lesson_3_5.md § Why quantized weights can't be trained directly (STE paragraph)
+references:
+  - title: Bengio, Léonard & Courville (2013). Estimating or Propagating Gradients Through Stochastic Neurons
+    url: https://arxiv.org/abs/1308.3432
+  - title: Hubara et al. (2016). Binarized Neural Networks (clipped STE)
+    url: https://arxiv.org/abs/1602.02830
+  - title: Jacob et al. (2018). Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference
+    url: https://arxiv.org/abs/1712.05877
+  - title: van den Oord et al. (2017). Neural Discrete Representation Learning (VQ-VAE, straight-through codebook gradient)
+    url: https://arxiv.org/abs/1711.00937
+  - title: Yin et al. (2019). Understanding Straight-Through Estimator in Training Activation Quantized Neural Nets
+    url: https://arxiv.org/abs/1903.05662
+  - title: Google (2025). Gemma 3 QAT models (INT4 via quantization-aware training)
+    url: https://developers.googleblog.com/en/gemma-3-quantized-aware-trained-state-of-the-art-ai-to-consumer-gpus/
+practice:
+  recall:
+    - q: Why does backpropagation fail through a rounding operation?
+      a: "Rounding is a step function. Its derivative is 0 everywhere except at the jumps, where it is undefined. So ∂L/∂w through the rounding is 0: the optimizer gets no signal about which way to move the weight."
+    - q: What does the straight-through estimator do?
+      a: "In the forward pass it uses the real quantized value. In the backward pass it treats the quantizer as the identity (gradient 1), usually zeroed outside the clipping range, and passes the incoming gradient straight to the full-precision weight."
+    - q: Write the PyTorch trick that implements an STE.
+      a: "`x_q = x + (quantize(x) - x).detach()`. The value equals quantize(x); because the bracket is detached, the gradient with respect to x is exactly the identity."
+    - q: Does QLoRA use an STE? Why or why not?
+      a: "No. QLoRA freezes the 4-bit base weights, so it never needs a gradient *of* them. It only needs gradients *through* them to the activations, and for fixed codes dequantization is a constant linear map, which is differentiable. All training happens in the full-precision LoRA matrices."
+  grill:
+    - q: My notes say STE "degrades badly at 4-bit". Is that right?
+      a: "Not as a general statement. STE-based quantization-aware training is how several production 4-bit models are made (for example Google's Gemma 3 QAT INT4 checkpoints and Meta's Llama 3.2 QAT+LoRA INT4 models), and it usually beats post-training quantization at 4 bits. It gets harder at 2–3 bits and for binary nets. The real reason QLoRA avoids QAT is memory: QAT keeps full-precision latent weights plus optimizer states for every weight, which is exactly what QLoRA exists to avoid."
+    - q: Why use the clipped STE instead of a plain identity gradient?
+      a: "Values outside the quantizer's range are clipped to the largest level. With a plain identity gradient, such a weight keeps receiving gradient and can drift further out with no effect on the forward pass. Zeroing the gradient outside the range stops this mismatch."
+  breakit:
+    - title: QAT model collapses after a learning-rate bump
+      symptoms: "A 4-bit QAT run is stable at lr 1e-5. After raising it to 1e-4, accuracy oscillates and many weights flip back and forth between two quantization levels every few steps."
+      postmortem: "With STE, the latent full-precision weights move freely but the forward pass only sees which bin they land in. With a large learning rate, weights sitting near a bin boundary cross it repeatedly ('oscillation'), so the quantized model changes discontinuously every step. Fix: lower the learning rate or use a warm-up, freeze weights that oscillate, use learned step sizes (LSQ) or progressively harden the quantizer."
+      root_cause: The STE's mismatch between the smooth latent weight and the discrete forward value, amplified by a high learning rate.
+  runit:
+    - prompt: "A weight starts at w = 0.30 and must make round-to-0.25 grid output 0.75 (loss = (Q(w) − 0.75)²). With the STE and lr = 0.1, how many gradient steps until Q(w) first equals 0.75?"
+      code: |
+        import math
+        def Q(w, step=0.25):            # round to the nearest multiple of 0.25
+            return step * math.floor(w / step + 0.5)
+        w, lr, target = 0.30, 0.1, 0.75
+        for t in range(1, 100):
+            grad_q = 2 * (Q(w) - target)   # dL/dQ
+            w -= lr * grad_q               # STE: dQ/dw treated as 1
+            if Q(w) == target:
+                print("w =", round(w, 4), "Q(w) =", Q(w))
+                print(t)
+                break
+      answer: 6
+      tolerance: 0.001
+      explain: "Q starts at 0.25, so the first gradient is 2 × (0.25 − 0.75) = −1 and w jumps to 0.40, where Q = 0.5. Now the gradient is −0.5 and w climbs by 0.05 per step: 0.45, 0.50, 0.55, 0.60, 0.65. At 0.65 it crosses the boundary at 0.625, so Q = 0.75 at step 6. With the true gradient (zero) the weight would never move at all."
+  explain:
+    prompt: Explain the straight-through estimator and when you need it, in two minutes.
+    script: |
+      Quantization rounds a weight to the nearest point on a grid. Rounding is a staircase: move the input a little and the output usually does not change at all, then it jumps. Its derivative is zero almost everywhere, so if you backpropagate through it, the weight gets zero gradient and never learns.
+
+      The straight-through estimator is a deliberate cheat. In the forward pass you really do round, so the model sees the quantized weights. In the backward pass you pretend rounding was the identity and pass the gradient straight through to a hidden full-precision copy of the weight. Usually you zero the gradient for values outside the representable range. In PyTorch it is one line: x plus quantize-of-x minus x, detached.
+
+      You need it whenever you want to train through a discrete step: quantization-aware training, binary networks, or VQ-VAE codebooks. You do not need it in QLoRA: there the quantized base weights are frozen, so nobody ever asks for their gradient, only for the gradient through them to the activations, which is ordinary matrix calculus.
+changelog:
+  - date: 2026-12-01
+    summary: New core page. Expanded the STE paragraph from the QLoRA lesson into a full concept; corrected the claim that STE "degrades badly at 4-bit".
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+To store or run a model in low precision, you **quantize** its weights: round each one to the nearest point on a small grid of allowed values (16 values for 4-bit). For inference that is fine. For training it is a dead end, because training needs gradients, and rounding has none worth using.
+
+Look at the function $Q(w)=\text{round}(w)$. Nudge $w$ a little and $Q(w)$ almost never changes; when it does, it jumps. The derivative is **zero almost everywhere** and **undefined at the jumps**. Backpropagation multiplies by this derivative, so the gradient reaching $w$ is zero. The optimizer has no idea whether to make $w$ bigger or smaller, and nothing learns.
+
+My QLoRA notes put it well: this is why naive low-bit quantization "breaks down during training" even though it works for inference, where no gradients are needed.
+
+## The key idea
+
+**Cheat in the backward pass only.** Keep the real rounding in the forward pass, so the network computes with quantized values and the loss reflects quantization error. But when gradients flow backward, pretend the quantizer was the identity function, with derivative 1. The gradient "passes straight through" the rounding to a full-precision **latent** weight that the optimizer updates. Bengio, Léonard and Courville (2013) named this the **straight-through estimator**.
+
+It is not the true derivative. It is a useful approximation: "if making the quantized value bigger would help, make the underlying weight bigger".
+
+## How it works
+
+### Forward and backward
+
+$$
+\text{forward: } \hat w = Q(w), \qquad \text{backward: } \frac{\partial\mathcal L}{\partial w}\approx\frac{\partial\mathcal L}{\partial\hat w}\cdot\mathbb 1\big[|w|\le c\big]
+$$
+
+The indicator $\mathbb 1[|w|\le c]$ is the **clipped STE**. A quantizer can only represent values up to some limit $c$; anything beyond is clipped to the largest level. For those clipped weights the gradient is set to zero, so they stop drifting further out where changing them has no effect.
+
+The latent weight $w$ stays in full precision. The optimizer updates $w$ smoothly, and every forward pass re-quantizes it. Over many small steps, $w$ eventually crosses a bin boundary and $\hat w$ jumps to the next level. That is how a discrete weight "learns".
+
+<FunctionPlot
+	client:visible
+	title="Rounding vs. what the STE pretends"
+	x={[-2, 2]}
+	y={[-2.2, 2.2]}
+	xLabel="latent weight w"
+	yLabel="value"
+	params={[
+		{ id: 's', label: 'Grid step (smaller = more bits)', min: 0.1, max: 1, step: 0.05, value: 0.5 },
+		{ id: 'c', label: 'Clipping range c', min: 0.5, max: 2, step: 0.1, value: 1.5 },
+	]}
+	curves={[
+		{ label: 'Forward: Q(w)', expr: 'min(c, max(-c, s*round(x/s)))' },
+		{ label: 'True gradient dQ/dw', expr: '0', dash: true },
+		{ label: 'STE gradient (clipped)', expr: 'abs(x) <= c ? 1 : 0', dash: true },
+	]}
+	caption="The forward pass uses the staircase. Its true slope is 0 on every flat step. The STE uses slope 1 inside the clipping range and 0 outside. A smaller grid step makes the staircase hug the line y = w, which is why the approximation is better at higher bit widths."
+/>
+
+### The one-line implementation
+
+In PyTorch the trick is a detached difference:
+
+```python
+w_q = w + (quantize(w) - w).detach()
+```
+
+The value of `w_q` equals `quantize(w)` because the $w$ terms cancel. But the bracket is detached, so autograd sees only `w_q = w + constant` and gives a gradient of exactly 1 with respect to `w`. Multiply by a mask `(w.abs() <= c)` in a custom autograd function to get the clipped version.
+
+### Where the STE is used
+
+- **Quantization-aware training (QAT):** insert fake-quantize ops (quantize then dequantize) on weights, and often activations, during training so the model learns to tolerate the rounding. See [quantization-aware training](/inference/quantization/quantization-aware-training/).
+- **Binary and ternary networks:** weights in $\{-1,+1\}$ or $\{-1,0,+1\}$, trained with the clipped STE (Hubara et al., 2016).
+- **VQ-VAE:** the encoder output is snapped to the nearest codebook vector; the decoder's gradient is copied straight back to the encoder output.
+- **Discrete sampling:** "straight-through Gumbel-softmax" uses a hard one-hot sample forward and the soft probabilities' gradient backward.
+
+### Why QLoRA does not need it
+
+QLoRA quantizes the base model to 4-bit [NF4](/inference/quantization/nf4/) and trains only small full-precision [LoRA](/fine-tuning/peft/lora/) matrices. That separates two different gradients:
+
+| | Gradient **of** $W$ (to update $W$) | Gradient **through** $W$ (to reach earlier layers) |
+| --- | --- | --- |
+| Needed for | Changing the quantized weights | Backprop reaching the LoRA adapters in earlier layers |
+| Blocked by rounding? | Yes, this is the step-function problem | No: for fixed codes, dequantization is a constant lookup × scale, a fixed linear map |
+| QLoRA computes it? | **Never**: $W$ is frozen | **Yes**: $\partial\mathcal L/\partial x = W^\top\,\partial\mathcal L/\partial y$ |
+
+The only non-differentiable step was the rounding that *produced* the codes. QLoRA never asks for its derivative, so it needs no estimator at all.
+
+<Callout variant="corrected" title="STE does not 'degrade badly at 4-bit' in general" source="Gemma 3 QAT (Google, 2025); Llama 3.2 QAT + LoRA INT4 (Meta, 2024); Jacob et al., 2018">
+My QLoRA lesson said the STE "tends to degrade badly at very low bit-widths like 4-bit, which is exactly the regime QLoRA operates in", implying that is why QLoRA avoids it. STE-based QAT is in fact the standard way to make high-quality **4-bit** models: Google's Gemma 3 QAT INT4 releases and Meta's Llama 3.2 quantized models were trained this way and lose much less quality than post-training quantization. STE-based training does get hard at 2–3 bits and below. The real reason QLoRA does not use QAT is **memory**: QAT keeps a full-precision latent copy of every weight plus its optimizer states, which is the cost QLoRA was designed to remove.
+</Callout>
+
+## A worked example
+
+A single weight starts at $w=0.30$. The quantizer rounds to multiples of $0.25$, so $Q(0.30)=0.25$. The loss is $(Q(w)-0.75)^2$: we want the quantized weight to become 0.75. Learning rate 0.1.
+
+- **True gradient:** $Q$ is flat around 0.30, so $\partial\mathcal L/\partial w=0$. The weight never moves.
+- **With the STE:** $\partial\mathcal L/\partial w\approx 2(Q(w)-0.75)=2(0.25-0.75)=-1$, so $w$ goes up by 0.1 each step.
+
+| Step | $w$ | $Q(w)$ | STE gradient |
+| --- | --- | --- | --- |
+| 0 | 0.30 | 0.25 | −1.0 |
+| 1 | 0.40 | 0.50 | −0.5 |
+| 2 | 0.45 | 0.50 | −0.5 |
+| 3 | 0.50 | 0.50 | −0.5 |
+| 4 | 0.55 | 0.50 | −0.5 |
+| 5 | 0.60 | 0.50 | −0.5 |
+
+Then $w=0.65$ at step 6. It has crossed the bin boundary at 0.625, so $Q=0.75$ and the gradient becomes 0. Steps 2 to 5 changed nothing in the forward pass; the latent weight carried the progress until the quantized value clicked over.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**What the STE estimates.** For a smooth relaxation $Q_\tau(w)$ that approaches the step function as $\tau\to0$ (for example a sum of steep sigmoids), $Q_\tau'(w)$ is a train of narrow spikes whose *average* over a bin is $1/\text{step}\times\text{step}=1$. The STE replaces the spiky derivative with its local average. Yin et al. (2019) show that, for some network classes, the expected STE gradient is positively correlated with the true gradient of the population loss, so it is a descent direction on average even though it is biased.
+
+**Learned step size.** LSQ (Esser et al., 2020) also learns the quantizer's scale $s$ with an STE-style gradient $\partial\hat w/\partial s = \text{round}(w/s) - w/s$ inside the range, letting the grid adapt to the weights.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Think of a dial with click-stops. You cannot tell how a tiny turn affects the click position, because tiny turns do nothing until you cross a click. The STE says: "behave as if the dial were smooth. If you wanted the reading higher, keep turning the knob up; eventually it clicks over." The hidden knob position (the latent weight) keeps your progress between clicks.
+</TabItem>
+<TabItem label="💾 Cost">
+The STE itself is free: one subtraction and a detach. The cost of STE-based training is everything around it: a full-precision latent weight (2–4 bytes), its gradient and its optimizer state for **every** quantized parameter, plus fake-quantize ops in each forward pass. That is the full [training memory budget](/pretraining/systems/training-memory-budget/), about 16 bytes per parameter with Adam, not the 0.5 bytes a 4-bit weight occupies at inference.
+</TabItem>
+<TabItem label="🏭 Production">
+- **PyTorch:** `torch.ao.quantization` fake-quant modules and **torchao** QAT recipes implement STE-based QAT; Meta's Llama 3.2 1B/3B quantized releases combined QAT with LoRA.
+- **Google:** Gemma 3 QAT checkpoints (INT4, Q4_0) were trained with QAT so they run on consumer GPUs with little quality loss.
+- Typical recipe: start from a trained BF16 model, enable fake quantization, fine-tune for a small fraction of the original training (often with a lower learning rate), then convert to real integer weights.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How do you backprop through quantization?"** You cannot use the true derivative (zero almost everywhere). Use the straight-through estimator: quantize in the forward pass, treat the quantizer as the identity in the backward pass (clipped to the representable range), and update a full-precision latent weight.
+
+**"Why doesn't QLoRA use the STE?"** QLoRA never updates the quantized weights. It only needs gradients through them, and for fixed codes dequantization is a constant linear map. The trainable parameters are the full-precision LoRA matrices. QAT with STE would also need full-precision copies and optimizer states for the whole model, which defeats QLoRA's memory goal.
+</TabItem>
+</Tabs>
+
+## Code
+
+<Added>
+A clipped-STE fake quantizer in PyTorch, and a check that gradients flow.
+
+```python
+import torch
+
+class FakeQuantSTE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, w, step, clip):
+        ctx.save_for_backward(w)
+        ctx.clip = clip
+        return torch.clamp(torch.round(w / step) * step, -clip, clip)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (w,) = ctx.saved_tensors
+        return grad_out * (w.abs() <= ctx.clip), None, None   # clipped STE
+
+w = torch.tensor([0.30, -0.12, 1.70], requires_grad=True)
+w_q = FakeQuantSTE.apply(w, 0.25, 1.5)
+loss = ((w_q - torch.tensor([0.75, 0.0, 1.0])) ** 2).sum()
+loss.backward()
+print(w_q.detach(), w.grad)
+
+# The no-custom-function version (unclipped):
+w2 = torch.tensor([0.30], requires_grad=True)
+(w2 + (torch.round(w2 / 0.25) * 0.25 - w2).detach()).sum().backward()
+print(w2.grad)
+```
+
+Expected output: `tensor([0.2500, -0.0000, 1.5000]) tensor([-1., -0.,  0.])`, then `tensor([1.])`. The third weight is outside the clipping range, so it gets no gradient even though its loss term is non-zero.
+</Added>
+
+## Trade-offs and comparisons
+
+| Approach | Gradient used | Memory | When |
+| --- | --- | --- | --- |
+| True gradient through rounding | 0 | — | Never useful |
+| STE (identity) | 1 everywhere | Full training memory | Simple QAT |
+| Clipped STE | 1 inside range, 0 outside | Full training memory | Default for QAT and binary nets |
+| Learned step size (LSQ) | STE for w, extra gradient for the scale | Full training memory | Better low-bit QAT |
+| Freeze the quantized weights, train an adapter (QLoRA) | No gradient of W needed | Tiny | Fine-tuning large models on small GPUs |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Oscillating weights near bin boundaries">
+Latent weights close to a boundary can flip between two levels every step, especially with a high learning rate. Lower the learning rate late in QAT, or freeze weights that keep flipping.
+</Callout>
+
+<Callout variant="gotcha" title="Forgetting to clip">
+With an unclipped STE, weights beyond the representable range still receive gradient and can drift away with no effect on the forward pass. Mask the gradient outside the range.
+</Callout>
+
+<Callout variant="gotcha" title="Confusing 'gradient of W' with 'gradient through W'">
+Frozen quantized weights still pass gradients to the layer's input. You only need an STE if you want to *change* the quantized weights.
+</Callout>

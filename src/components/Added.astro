@@ -1,0 +1,25 @@
+---
+/**
+ * Marks content that did not come from my notes (written while merging).
+ *   <Added>…block…</Added>          block with a subtle ✦ Added badge
+ *   <Added inline />                just the badge, e.g. after a sentence
+ */
+interface Props {
+	inline?: boolean;
+	/** Optional reason, shown on hover. */
+	why?: string;
+}
+const { inline = false, why } = Astro.props;
+const tip = why ? `Added while merging: ${why}` : 'Added while merging: not from my original notes';
+---
+
+{
+	inline ? (
+		<span class="added-badge" title={tip}>✦ Added</span>
+	) : (
+		<div class="added-block">
+			<span class="added-badge" title={tip}>✦ Added</span>
+			<slot />
+		</div>
+	)
+}

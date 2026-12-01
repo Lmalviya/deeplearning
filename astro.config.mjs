@@ -6,19 +6,40 @@ import { unified } from '@astrojs/markdown-remark';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import remarkBaseLinks from './src/plugins/remark-base-links.mjs';
+import remarkConceptLinks from './src/plugins/remark-concept-links.mjs';
+import fs from 'node:fs';
+import { AREAS } from './src/data/areas.mjs';
 
 // GitHub Pages: set SITE (e.g. https://user.github.io) and BASE_PATH (e.g. /ml-notes)
 // in the deploy workflow. Locally both default to the root.
 const site = process.env.SITE ?? 'https://example.github.io';
 const base = process.env.BASE_PATH ?? '/';
 
+/** Sidebar = areas → topics → pages (pages ordered by `sidebar.order`). */
+const hasPages = (/** @type {string} */ dir) =>
+	fs.existsSync(`./src/content/docs/${dir}`) && fs.readdirSync(`./src/content/docs/${dir}`).some((f) => /\.mdx?$/.test(f));
+const areaSidebar = AREAS.filter((a) => a.topics.some((t) => hasPages(`${a.id}/${t.id}`))).map((area) => ({
+	label: area.label,
+	collapsed: true,
+	items: area.topics.filter((t) => hasPages(`${area.id}/${t.id}`)).map((topic) => ({
+		label: topic.label,
+		collapsed: true,
+		items: [{ autogenerate: { directory: `${area.id}/${topic.id}` } }],
+	})),
+}));
+
 export default defineConfig({
 	site,
 	base,
 	trailingSlash: 'always',
+	redirects: {
+		'/deep-learning/attention-mechanism/': '/transformers/attention/scaled-dot-product-attention/',
+		'/deep-learning/softmax/': '/foundations/building-blocks/softmax/',
+		'/deep-learning/transformers/': '/transformers/architecture/transformer/',
+	},
 	markdown: {
 		processor: unified({
-			remarkPlugins: [remarkMath, [remarkBaseLinks, { base }]],
+			remarkPlugins: [remarkMath, remarkConceptLinks, [remarkBaseLinks, { base }]],
 			rehypePlugins: [[rehypeKatex, { strict: 'ignore' }]],
 		}),
 	},
@@ -30,6 +51,7 @@ export default defineConfig({
 			favicon: '/favicon.svg',
 			lastUpdated: false,
 			disable404Route: true,
+			routeMiddleware: './src/routeData.ts',
 			customCss: [
 				'katex/dist/katex.min.css',
 				'@fontsource-variable/source-serif-4/index.css',
@@ -38,6 +60,7 @@ export default defineConfig({
 				'@fontsource-variable/jetbrains-mono/index.css',
 				'./src/styles/theme.css',
 				'./src/styles/note.css',
+				'./src/styles/kb.css',
 			],
 			components: {
 				ThemeProvider: './src/overrides/ThemeProvider.astro',
@@ -50,11 +73,13 @@ export default defineConfig({
 					label: 'Start here',
 					items: [
 						{ label: 'Home', link: '/' },
-						{ label: 'Revision queue', slug: 'revise' },
+						{ label: 'Revise', slug: 'revise' },
 						{ label: 'Knowledge graph', slug: 'graph' },
+						{ label: 'Gotcha Log', slug: 'gotchas' },
+						{ label: 'Missing Concepts', slug: 'missing-concepts' },
 					],
 				},
-				{ label: 'Deep learning', items: [{ autogenerate: { directory: 'deep-learning' } }] },
+				...areaSidebar,
 			],
 			tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 3 },
 		}),

@@ -1,0 +1,99 @@
+---
+/**
+ * Appended to every concept page by the MarkdownContent override:
+ * Connections → Practice → Sources. Pages never need to include these by hand.
+ */
+import RelatedTopics from './RelatedTopics.astro';
+import Backlinks from './Backlinks.astro';
+import Practice, { type PracticeCard } from './Practice';
+import { getKnowledgeIndex } from '../data/notes';
+import { blockMarkup, inlineMarkup } from '../lib/inline-markup';
+
+const { entry } = Astro.locals.starlightRoute;
+const { practice } = await getKnowledgeIndex();
+const items = practice.filter((p) => p.slug === entry.id);
+const raw = entry.data.practice;
+
+const cards: PracticeCard[] = items.map((it) => {
+	const card: PracticeCard = {
+		id: it.id,
+		kind: it.kind,
+		promptHtml: blockMarkup(it.prompt),
+		answerHtml: blockMarkup(it.answer),
+	};
+	if (it.kind === 'runit') {
+		const r = raw?.runit.find((x) => it.prompt.startsWith(x.prompt));
+		if (r) {
+			card.promptHtml = blockMarkup(r.prompt);
+			card.answerHtml = r.explain ? blockMarkup(r.explain) : '';
+			card.code = r.code;
+			card.answer = r.answer;
+			card.tolerance = r.tolerance;
+			card.unit = r.unit;
+		}
+	}
+	if (it.kind === 'breakit') {
+		const b = raw?.breakit.find((x) => it.prompt.includes(x.title));
+		if (b) card.promptHtml = `<p><strong>${inlineMarkup(b.title)}</strong></p>${blockMarkup(b.symptoms)}`;
+	}
+	if (it.kind === 'explain') card.seconds = raw?.explain?.seconds ?? 120;
+	return card;
+});
+
+const sources: string[] = entry.data.sources ?? [];
+const references = entry.data.references ?? [];
+---
+
+<h2 id="connections" class="extras-heading">Connections</h2>
+<RelatedTopics />
+<Backlinks />
+
+{
+	cards.length > 0 && (
+		<>
+			<h2 id="practice" class="extras-heading">Practice</h2>
+			<Practice client:visible cards={cards} />
+		</>
+	)
+}
+
+{
+	(sources.length > 0 || references.length > 0) && (
+		<>
+			<h2 id="sources" class="extras-heading">Sources</h2>
+			<div class="sources-footer not-content">
+				{sources.length > 0 && (
+					<div>
+						<h3>Merged from my notes</h3>
+						<ul class="sources-files">
+							{sources.map((s) => (
+								<li>
+									<code>{s}</code>
+								</li>
+							))}
+						</ul>
+					</div>
+				)}
+				{references.length > 0 && (
+					<div>
+						<h3>Papers and docs</h3>
+						<ul class="sources-refs">
+							{references.map((r) => (
+								<li>
+									{r.url ? (
+										<a href={r.url} class="no-preview" rel="noopener">
+											{r.title}
+										</a>
+									) : (
+										<span>{r.title}</span>
+									)}
+									{r.note && <span class="ref-note" set:html={' ' + inlineMarkup(r.note)} />}
+								</li>
+							))}
+						</ul>
+					</div>
+				)}
+			</div>
+		</>
+	)
+}

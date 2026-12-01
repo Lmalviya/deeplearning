@@ -1,9 +1,9 @@
 ---
-title: Transformers
+title: Transformer
 description: A sequence model built entirely from attention and feed-forward blocks, with residual connections and layer norm.
 tags: [deep-learning, nlp, transformers]
 level: advanced
-prerequisites: [deep-learning/attention-mechanism]
+prerequisites: [transformers/attention/scaled-dot-product-attention]
 related: []
 created: 2026-11-20
 last_reviewed: 2026-11-24
@@ -17,8 +17,8 @@ tldr:
   - Cost is dominated by attention's $O(n^2 d)$ for long inputs and by the FFN's $O(n d^2)$ for short ones.
 ---
 
-import RelatedTopics from '../../../components/RelatedTopics.astro';
-import Backlinks from '../../../components/Backlinks.astro';
+import RelatedTopics from '../../../../components/RelatedTopics.astro';
+import Backlinks from '../../../../components/Backlinks.astro';
 
 :::note[Stub]
 This note is a short stub. It exists so that linking, backlinks and the knowledge graph have something to connect to.
@@ -26,7 +26,7 @@ This note is a short stub. It exists so that linking, backlinks and the knowledg
 
 ## Overview
 
-The Transformer (Vaswani et al., 2017) replaces recurrence with [multi-head attention](/deep-learning/attention-mechanism/#multi-head-attention). Each layer lets every token read from every other token in one step. A position-wise feed-forward network then transforms each token independently. Attention weights come from a [softmax](/deep-learning/softmax/) over scaled dot products, which is why the temperature of those scores matters so much in practice.
+The Transformer (Vaswani et al., 2017) replaces recurrence with [multi-head attention](/transformers/attention/scaled-dot-product-attention/#multi-head-attention). Each layer lets every token read from every other token in one step. A position-wise feed-forward network then transforms each token independently. Attention weights come from a [softmax](/foundations/building-blocks/softmax/) over scaled dot products, which is why the temperature of those scores matters so much in practice.
 
 ## Connections
 

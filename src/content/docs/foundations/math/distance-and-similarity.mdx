@@ -1,0 +1,314 @@
+---
+title: Distance and Similarity Metrics
+description: Euclidean distance, dot product and cosine similarity — what each one measures, and why they all agree once vectors are L2-normalised.
+tags: [math, embeddings, retrieval]
+level: beginner
+prerequisites: []
+related: [foundations/math/cosine-similarity-pitfalls, nlp/encoder-models/sentence-bert]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "A **norm** is the length of one vector. $L_1$ adds absolute values (city blocks), $L_2$ is the straight line, $L_\\infty$ is the single biggest coordinate."
+  - "**Euclidean distance** $\\lVert u-v \\rVert_2$ is a true metric: never negative, zero only for identical points, symmetric, obeys the triangle inequality."
+  - "**Dot product** $u\\cdot v = \\lVert u\\rVert\\lVert v\\rVert\\cos\\theta$ mixes direction *and* length. It is the cheapest score: multiply and add."
+  - "**Cosine similarity** divides the length out, so only the angle matters. Scaling a vector by 1000 does not change it."
+  - "After **L2 normalisation** all three agree: cosine = dot product, and $\\lVert \\hat u-\\hat v\\rVert = \\sqrt{2(1-\\cos\\theta)}$. Same ranking, different scale."
+  - "Neither cosine similarity nor $1-\\cos$ is a true metric, so search structures that rely on the triangle inequality need care."
+key_formulas:
+  - label: Cosine similarity
+    tex: \cos\theta=\frac{u\cdot v}{\lVert u\rVert_2\,\lVert v\rVert_2}
+  - label: Euclidean distance on unit vectors
+    tex: \lVert \hat u-\hat v\rVert_2=\sqrt{2\,(1-\cos\theta)}
+quick_gotchas:
+  - Scale tabular features before using Euclidean or Manhattan distance, or the feature with the biggest units wins.
+  - On un-normalised vectors, dot-product search favours long vectors, not similar ones.
+coverage:
+  covered: [definition, motivation, intuition, math, tradeoffs, production]
+  added: [visual, code, failure-modes, interview]
+  thin: []
+sources:
+  - re/distance.md
+references:
+  - title: Wikipedia — Minkowski distance
+    url: https://en.wikipedia.org/wiki/Minkowski_distance
+  - title: Wikipedia — Cosine similarity (angular distance is a metric, 1 − cos is not)
+    url: https://en.wikipedia.org/wiki/Cosine_similarity
+  - title: FAISS wiki — MetricType and distances (inner product on normalised vectors = cosine)
+    url: https://github.com/facebookresearch/faiss/wiki/MetricType-and-distances
+practice:
+  recall:
+    - q: What are the four axioms a function must satisfy to be a true distance metric?
+      a: "Non-negativity ($d \\ge 0$), identity of indiscernibles ($d=0$ only when the points are equal), symmetry ($d(u,v)=d(v,u)$), and the triangle inequality ($d(u,w) \\le d(u,v)+d(v,w)$)."
+    - q: Write the dot product in terms of lengths and the angle between the vectors. What does that tell you about what it measures?
+      a: "$u\\cdot v = \\lVert u\\rVert \\lVert v\\rVert \\cos\\theta$. It measures direction *and* length together, so a long vector can score high even when its direction is only roughly right."
+    - q: For two L2-normalised vectors, how is the Euclidean distance related to cosine similarity?
+      a: "$\\lVert \\hat u - \\hat v \\rVert^2 = 2 - 2\\cos\\theta$, so $d = \\sqrt{2(1-\\cos\\theta)}$. Smaller distance means larger cosine, so all three scores give the same ranking."
+    - q: When would you pick L1 (Manhattan) over L2 (Euclidean) distance?
+      a: "When you want robustness to outliers (L1 does not square large gaps), for sparse or grid-like data. L2 suits continuous, similarly scaled, physically meaningful features."
+  grill:
+    - q: Your vector DB offers cosine, dot product and Euclidean. Your embeddings are already unit-length. Which do you pick and why?
+      a: "Dot product (inner product). On unit vectors it gives exactly the same ranking as cosine and Euclidean, but it skips the square roots and the division, so it is the cheapest. Check first that the model really outputs normalised vectors, or normalise them yourself at index and query time."
+    - q: Is $1-\\cos\\theta$ a distance metric? If not, is there an angle-based score that is?
+      a: "No: it can break the triangle inequality. The **angular distance** $\\theta/\\pi = \\arccos(\\cos\\theta)/\\pi$ is a true metric. For unit vectors the Euclidean distance $\\sqrt{2(1-\\cos\\theta)}$ is also a true metric and gives the same ranking."
+  breakit:
+    - title: Search results dominated by long documents
+      symptoms: "A semantic search returns the same few long, rambling documents for almost every query. Their cosine similarity to the queries is mediocre, but they always rank first. The index uses inner product."
+      postmortem: "The embeddings were **not normalised**, and inner-product search rewards vector length. Long documents happened to get embeddings with larger norms, so $\\lVert u\\rVert\\lVert v\\rVert\\cos\\theta$ was large even with a mediocre angle. Fix: L2-normalise vectors at index and query time (or switch the index to cosine). Then dot product equals cosine and length no longer matters."
+      root_cause: Inner-product search on un-normalised embeddings rewards vector length instead of direction.
+  runit:
+    - prompt: "For $u=[3,4]$ and $v=[4,3]$, what is the Euclidean distance between their **normalised** versions? Use $\\sqrt{2(1-\\cos\\theta)}$ or compute it directly."
+      code: |
+        import numpy as np
+        u, v = np.array([3., 4.]), np.array([4., 3.])
+        cos = u @ v / (np.linalg.norm(u) * np.linalg.norm(v))
+        uh, vh = u / np.linalg.norm(u), v / np.linalg.norm(v)
+        print("cosine:", round(cos, 4))
+        print("sqrt(2(1-cos)):", round(np.sqrt(2 * (1 - cos)), 4))
+        print(round(np.linalg.norm(uh - vh), 4))
+      answer: 0.2828
+      tolerance: 0.02
+      explain: "cos θ = 24/25 = 0.96, so the distance is √(2 × 0.04) = √0.08 ≈ 0.283. The direct computation on [0.6, 0.8] and [0.8, 0.6] gives the same number."
+  explain:
+    prompt: Explain to a colleague why "cosine, dot product or Euclidean?" usually does not matter for modern embeddings, and when it does.
+    script: |
+      Dot product multiplies the lengths of the two vectors by the cosine of the angle between them, so it mixes "how aligned" with "how long". Cosine divides the lengths out and keeps only the angle. Euclidean distance is the straight-line gap.
+
+      Most embedding models output unit-length vectors. Once every vector has length 1, the dot product is the cosine, and the squared Euclidean distance is 2 minus 2 times the cosine. All three give the same ranking. So you pick dot product because it is the cheapest.
+
+      It matters when vectors are not normalised. Then dot product favours long vectors, and Euclidean distance mixes length and direction. It also matters for tabular features with different units: you must scale them first, or the feature with the biggest numbers decides the distance on its own.
+changelog:
+  - date: 2026-12-01
+    summary: Page created from re/distance.md; added the interactive vector playground, angular-distance correction and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import VectorPlay from '../../../../components/viz/VectorPlay';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A lot of machine learning comes down to one question: *how alike are these two things?* A search engine compares a query with millions of documents. A recommender compares a user with products. Clustering puts points that are "close" into the same group. In every case the things being compared are vectors, lists of numbers, so you need a rule that turns two vectors into one score.
+
+There is more than one sensible rule, and they do not always agree. Two vectors can point in almost the same direction but have very different lengths. Are they similar or not? The answer depends on what the numbers mean, and that is why there are several metrics instead of one.
+
+## The key idea
+
+There are three common scores, and each answers a slightly different question:
+
+- **Euclidean distance** asks *how far apart are the two points?* It is the straight-line gap.
+- **Dot product** asks *how much do they point the same way, weighted by how long they are?*
+- **Cosine similarity** asks *how much do they point the same way, ignoring length?* Only the angle matters.
+
+The most useful fact on this page connects them: once you rescale every vector to length 1 (**L2 normalisation**), all three measure the same angle and produce the same ranking. Most of the time, choosing between them is about cost and convention, not about results.
+
+## How it works
+
+### What "distance" means formally
+
+In everyday speech "distance" just means "how different". In mathematics a function only counts as a **metric** (a true distance) if it obeys four rules for all points $u, v, w$:
+
+| Rule | Formal statement | Plain meaning |
+| --- | --- | --- |
+| Non-negativity | $d(u, v) \ge 0$ | A distance is never negative |
+| Identity | $d(u, v) = 0 \iff u = v$ | Zero distance means it is the same point |
+| Symmetry | $d(u, v) = d(v, u)$ | Home to work equals work to home |
+| Triangle inequality | $d(u, w) \le d(u, v) + d(v, w)$ | A detour is never shorter than the direct path |
+
+These rules matter in practice. Some fast search structures skip large parts of the data by assuming the triangle inequality holds. If your score is not a true metric, those shortcuts can silently miss the right answer.
+
+### Norms: the length of one vector
+
+Before comparing two vectors, you need a way to measure the size of one. A **norm** does that. The common ones belong to one family, the $L_p$ (Minkowski) norm:
+
+$$
+\lVert u \rVert_p = \Big(\sum_{i=1}^{n} |u_i|^p\Big)^{1/p}, \qquad p \ge 1
+$$
+
+Read it as "raise every coordinate to the power $p$, add them up, then take the $p$-th root". The value of $p$ decides how much big coordinates count.
+
+| $p$ | Name | Formula | Picture |
+| --- | --- | --- | --- |
+| 1 | Manhattan, taxicab | $\sum_i \lvert u_i\rvert$ | Driving on a city grid, no diagonal shortcuts |
+| 2 | Euclidean | $\sqrt{\sum_i u_i^2}$ | Straight line, "as the crow flies" |
+| $\to\infty$ | Chebyshev | $\max_i \lvert u_i\rvert$ | Only the worst single coordinate counts (a chess king's moves) |
+
+Applying a norm to the **difference** $u - v$ turns it into a distance. $L_1$ is more forgiving of outliers than $L_2$ because it does not square large gaps. For any $p \ge 1$ the resulting Minkowski distance is a true metric.
+
+### Euclidean distance
+
+$$
+d(u, v) = \lVert u - v \rVert_2 = \sqrt{\sum_{i=1}^{n} (u_i - v_i)^2}
+$$
+
+It ranges from 0 to infinity and obeys all four metric rules. It is **sensitive to scale**: multiply one vector by 10 and its distance to everything changes a lot. That is why features like "income in dollars" and "age in years" must be standardised first. Otherwise income, with its large numbers, decides the distance almost alone. Euclidean distance is the natural partner of k-means (centroids are averages, which minimise squared Euclidean distance), k-nearest neighbours on scaled features, and anomaly detection.
+
+### Dot product
+
+$$
+u \cdot v = \sum_{i=1}^{n} u_i v_i = \lVert u \rVert_2\, \lVert v \rVert_2 \cos\theta
+$$
+
+Multiply matching coordinates and add. The second form shows what it measures: the cosine of the angle $\theta$ **times both lengths**. Two vectors pointing the same way score higher if they are longer. That can be exactly what you want. In a recommender, "how much the user likes this kind of thing" times "how much of it the item has" is a sensible score. The dot product ranges over all real numbers and is not a metric (two different orthogonal vectors score 0, just like two zero vectors). It is also the cheapest score to compute: no square roots, no division, which is why vector databases and attention layers use it everywhere.
+
+### Cosine similarity
+
+$$
+\cos\theta = \frac{u \cdot v}{\lVert u \rVert_2\, \lVert v \rVert_2}
+$$
+
+Dividing by both lengths removes magnitude and leaves only direction. The score lies in $[-1, 1]$: 1 for the same direction, 0 for perpendicular, −1 for opposite. Scaling a vector by 1000 does not change its cosine with anything. This suits text, where a long document and a short one about the same topic should count as similar.
+
+<Callout variant="corrected" title="1 − cos is not a metric either" source="Wikipedia, Cosine similarity — angular distance">
+My notes said cosine similarity is not a true metric, which is right, and that "even $1-\cos\theta$" is not one, which is also right. What was missing is the fix. The **angular distance** $\theta/\pi = \arccos(\cos\theta)/\pi$ *is* a true metric. On unit vectors, the Euclidean distance $\sqrt{2(1-\cos\theta)}$ is also a true metric and gives the same ranking as cosine. Use one of these when an algorithm needs the triangle inequality.
+</Callout>
+
+### The bridge: normalisation makes all three agree
+
+**L2 normalisation** divides a vector by its own length, $\hat u = u / \lVert u \rVert_2$. Every normalised vector has length 1 and sits on the surface of a unit sphere, so the only thing left to compare is the angle.
+
+**Cosine becomes the dot product.** The denominator of the cosine formula is $1 \times 1 = 1$:
+
+$$
+\cos\theta = \hat u \cdot \hat v
+$$
+
+**Euclidean distance becomes a function of cosine.** Expand the square:
+
+$$
+\lVert \hat u - \hat v \rVert^2 = \lVert \hat u\rVert^2 + \lVert \hat v\rVert^2 - 2\,\hat u\cdot\hat v = 2 - 2\cos\theta
+\quad\Longrightarrow\quad
+\lVert \hat u - \hat v \rVert = \sqrt{2(1-\cos\theta)}
+$$
+
+The distance goes down exactly when the cosine goes up. So on normalised vectors, ranking by dot product, by cosine, or by (smallest) Euclidean distance gives **the identical order**. They are the same measurement on three different scales.
+
+| After L2 normalisation | Equals | Best match is |
+| --- | --- | --- |
+| Dot product | Cosine similarity | Largest (→ 1) |
+| Cosine similarity | Dot product | Largest (→ 1) |
+| Euclidean distance | $\sqrt{2(1-\text{dot product})}$ | Smallest (→ 0) |
+
+## A worked example
+
+Take $u = [3, 4]$ and $v = [4, 3]$.
+
+1. **Lengths.** $\lVert u\rVert = \sqrt{9+16} = 5$ and $\lVert v\rVert = 5$.
+2. **Euclidean distance.** $\sqrt{(3-4)^2 + (4-3)^2} = \sqrt 2 \approx 1.414$.
+3. **Dot product.** $3\cdot4 + 4\cdot3 = 24$.
+4. **Cosine.** $24 / (5 \times 5) = 0.96$. The vectors point in almost the same direction.
+5. **Normalise.** $\hat u = [0.6, 0.8]$, $\hat v = [0.8, 0.6]$. The bridge formula predicts $\sqrt{2(1-0.96)} = \sqrt{0.08} \approx 0.283$. Directly: $\sqrt{(0.6-0.8)^2 + (0.8-0.6)^2} = \sqrt{0.08} \approx 0.283$. They match.
+
+Now try it yourself. Drag the tips of $a$ and $b$, then switch on normalisation and watch the identity hold.
+
+<VectorPlay client:visible mode="similarity" caption="Drag a and b. Make them point the same way but with different lengths: cosine stays near 1 while the dot product and the Euclidean distance change. With normalisation on, the check line shows ‖a−b‖² = 2 − 2·cos." />
+
+The value of $p$ changes what "far" means. With the same two points, compare how $L_1$, $L_2$ and $L_\infty$ distances react when one coordinate gap grows.
+
+<Calculator
+	client:visible
+	title="Minkowski distance between u = (0, 0) and v = (x, y)"
+	inputs={[
+		{ id: 'x', label: 'Gap in coordinate 1', min: 0, max: 10, step: 0.5, value: 3 },
+		{ id: 'y', label: 'Gap in coordinate 2', min: 0, max: 10, step: 0.5, value: 4 },
+		{ id: 'p', label: 'p', min: 1, max: 8, step: 0.5, value: 2 },
+	]}
+	outputs={[
+		{ label: 'L1 (Manhattan)', expr: 'x + y' },
+		{ label: 'L2 (Euclidean)', expr: 'sqrt(x*x + y*y)' },
+		{ label: 'L∞ (Chebyshev)', expr: 'max(x, y)' },
+		{ label: 'Lp for the chosen p', expr: 'pow(pow(x, p) + pow(y, p), 1/p)', main: true },
+	]}
+	caption="As p grows, the largest single gap dominates and Lp approaches the Chebyshev distance. At p = 1 every unit of gap counts equally."
+/>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Why Cauchy–Schwarz keeps cosine in $[-1, 1]$.** The Cauchy–Schwarz inequality says $\lvert u\cdot v\rvert \le \lVert u\rVert\,\lVert v\rVert$. Dividing both sides by the lengths gives $\lvert\cos\theta\rvert \le 1$. Equality holds only when one vector is a multiple of the other.
+
+**Why squared Euclidean distance is "almost" a dot product.** For any vectors, $\lVert u - v\rVert^2 = \lVert u\rVert^2 + \lVert v\rVert^2 - 2\,u\cdot v$. For a fixed query $u$, ranking candidates $v$ by distance is the same as ranking by $2\,u\cdot v - \lVert v\rVert^2$. So Euclidean search equals dot-product search *only* when all candidate norms are equal. This is also how maximum-inner-product search can be reduced to nearest-neighbour search: append one extra coordinate that makes all norms equal.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Picture arrows drawn from the origin. **Cosine** only looks at where the arrows point. **Dot product** looks at where they point *and* how long they are, like a vote where louder voices count more. **Euclidean distance** ignores the arrows and measures the gap between their tips.
+
+Normalising is like cutting every arrow to the same length. After that, "where it points" is the only thing left, so every score must agree.
+</TabItem>
+<TabItem label="💾 Cost">
+For $d$-dimensional vectors, all three scores are $O(d)$, but the constant differs. The dot product needs $d$ multiply–adds. Cosine adds two norms (two more passes, two square roots) and a division. Euclidean needs $d$ subtractions, $d$ multiply–adds and a square root, although ranking can skip the root.
+
+At scale the trick is to **normalise once at indexing time**. Then every query uses the cheap dot product, and the hardware does it as one big matrix multiply. One billion 768-dimensional float32 vectors take $10^9 \times 768 \times 4$ bytes ≈ 3 TB, so the score you choose is rarely the bottleneck; memory bandwidth is.
+</TabItem>
+<TabItem label="🏭 Production">
+- Most current embedding models (OpenAI `text-embedding-3`, Cohere, many sentence-transformers) return vectors that are already L2-normalised. Check the model card, or normalise yourself.
+- In vector databases (FAISS, Qdrant, Milvus, Pinecone), choose **inner product** on normalised vectors. It gives cosine rankings at dot-product cost.
+- For raw tabular features, standardise first. Use $L_2$ for continuous, similarly scaled features, $L_1$ for robustness to outliers or sparse data, and $L_\infty$ when the worst single mismatch is what matters (tolerance checks).
+- If an index or pruning method assumes a true metric, do not feed it raw cosine similarity. Use Euclidean distance on normalised vectors instead.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Cosine or dot product for retrieval?"** On normalised embeddings they are the same ranking, so use the dot product because it is cheapest. On un-normalised embeddings, cosine ignores length and dot product rewards it. Pick dot product only if length carries meaning, for example popularity or confidence.
+
+**"Why do we standardise before k-NN?"** Euclidean distance adds squared gaps across features. Without scaling, a feature measured in thousands drowns out one measured in single digits, regardless of which one is informative.
+
+**"Is cosine similarity a metric?"** No. It is a similarity, not a distance, and $1-\cos$ can break the triangle inequality. Angular distance, or Euclidean distance on unit vectors, is a proper metric with the same ranking.
+</TabItem>
+</Tabs>
+
+## Code
+
+<Added>
+NumPy versions of every score, with a check of the bridge identity on random vectors.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+u, v = rng.normal(size=8), rng.normal(size=8)
+
+l1 = np.abs(u - v).sum()
+l2 = np.linalg.norm(u - v)
+linf = np.abs(u - v).max()
+dot = u @ v
+cos = dot / (np.linalg.norm(u) * np.linalg.norm(v))
+
+uh, vh = u / np.linalg.norm(u), v / np.linalg.norm(v)
+assert np.isclose(uh @ vh, cos)                                  # cosine = dot on unit vectors
+assert np.isclose(np.linalg.norm(uh - vh), np.sqrt(2 * (1 - cos)))  # the bridge identity
+print(f"L1={l1:.3f}  L2={l2:.3f}  Linf={linf:.3f}  dot={dot:.3f}  cos={cos:.3f}")
+```
+
+Expected output (seed 0): `L1=9.889  L2=4.054  Linf=2.550  dot=-1.468  cos=-0.249`, and both assertions pass.
+</Added>
+
+## Trade-offs and comparisons
+
+| Property | Euclidean | Dot product | Cosine |
+| --- | --- | --- | --- |
+| Measures | Straight-line gap | Direction and length | Direction only |
+| Range | $[0, \infty)$ | $(-\infty, \infty)$ | $[-1, 1]$ |
+| True metric? | Yes | No | No |
+| Affected by length? | Yes | Yes | No |
+| Best match is | Smallest | Largest | Largest |
+| Cost | Subtract, square, root | Multiply and add only | Dot plus two norms and a divide |
+
+The practical rule: **normalise, then use the dot product.** Keep the raw dot product only when vector length means something useful. Cosine similarity has its own subtle failure modes in high-dimensional embedding spaces; see [cosine similarity pitfalls](/foundations/math/cosine-similarity-pitfalls/).
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Inner-product search on un-normalised vectors">
+Dot-product search rewards long vectors. If your embeddings are not unit-length, a few long vectors can win almost every query. Normalise at both index time and query time, and test it: print a few norms.
+</Callout>
+
+<Callout variant="gotcha" title="Unscaled features in Euclidean or Manhattan distance">
+Distances add up gaps across features. A salary column in the tens of thousands will swamp an age column in tens. Standardise (subtract the mean, divide by the standard deviation) before k-NN or k-means.
+</Callout>
+
+<Callout variant="gotcha" title="Assuming metric guarantees for cosine">
+Pruning and indexing methods that skip candidates using the triangle inequality can return wrong answers with raw cosine or $1-\cos$. Use Euclidean distance on unit vectors or angular distance instead.
+</Callout>

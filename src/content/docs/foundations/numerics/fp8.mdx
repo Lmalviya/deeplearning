@@ -1,0 +1,78 @@
+---
+title: FP8
+description: 8-bit floating point (E4M3 and E5M2) for training and inference on H100-class GPUs — half the bytes of BF16, made workable by per-tensor or per-block scaling.
+tags: [numerics, training, inference]
+level: advanced
+prerequisites: [foundations/numerics/floating-point-formats, foundations/numerics/mixed-precision-training]
+related: [transformers/efficient-attention/flash-attention, transformers/efficient-attention/kv-cache, inference/quantization/quantization-basics]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 21
+stub: true
+sidebar:
+  order: 4
+tldr:
+  - "Two FP8 variants: **E4M3** (4 exponent, 3 mantissa bits, max 448) for weights and activations; **E5M2** (5 exponent, 2 mantissa, max 57,344) for gradients, which need range."
+  - "FP8 matmuls on H100 run at about 2× BF16 throughput (≈1,979 vs ≈989 dense TFLOPS on H100 SXM) and halve memory traffic."
+  - "The range is tiny, so every tensor (or block) carries a **scale factor**, chosen from recent maximum values ('delayed scaling') or per block."
+  - "Used by FlashAttention-3, FP8 KV caches in vLLM/TensorRT-LLM, and FP8 pretraining (DeepSeek-V3 trained mostly in FP8 with fine-grained block scaling)."
+key_formulas:
+  - label: Scaled FP8 storage
+    tex: x\approx s\cdot\text{fp8}(x/s),\qquad s=\frac{\max|x|}{\text{fp8}_{\max}}
+quick_gotchas:
+  - Needs Hopper (H100/H200) or newer for FP8 Tensor Cores; A100 has none.
+  - Without good scaling, FP8 under/overflows constantly; scaling choice matters more than the format.
+coverage:
+  covered: []
+  added: [definition, motivation, tradeoffs, production]
+  thin: [math, code, visual]
+sources: []
+references:
+  - title: Micikevicius et al. (2022). FP8 Formats for Deep Learning
+    url: https://arxiv.org/abs/2209.05433
+  - title: NVIDIA Transformer Engine documentation (delayed scaling recipe)
+    url: https://docs.nvidia.com/deeplearning/transformer-engine/
+  - title: DeepSeek-AI (2024). DeepSeek-V3 Technical Report (FP8 mixed-precision training with tile/block-wise scaling)
+    url: https://arxiv.org/abs/2412.19437
+  - title: Shah et al. (2024). FlashAttention-3
+    url: https://arxiv.org/abs/2407.08608
+practice:
+  recall:
+    - q: What are E4M3 and E5M2, and which is used for what?
+      a: "Two 8-bit float layouts. E4M3: 4 exponent bits, 3 mantissa bits, max 448, more precision; used for weights and activations in the forward pass. E5M2: 5 exponent bits, 2 mantissa bits, max 57,344, more range; used for gradients."
+    - q: Why does FP8 need scale factors when BF16 does not?
+      a: "Its range is tiny (E4M3 tops out at 448 and has few levels), so values must be rescaled into range per tensor or per block. BF16 has FP32's range and needs no scaling."
+changelog:
+  - date: 2026-12-01
+    summary: New stub for a peripheral concept mentioned in the FlashAttention-3 and KV-cache notes.
+    sections: []
+---
+
+import Added from '../../../../components/Added.astro';
+
+<Added>
+This is a short page for a peripheral concept. My notes mention FP8 only in passing (FlashAttention-3 and FP8 KV caches).
+</Added>
+
+## What it is
+
+FP8 squeezes a floating-point number into 8 bits. With so few bits there is no single good split between range and precision, so the standard (Micikevicius et al., 2022) defines two:
+
+| Format | Exponent | Mantissa | Largest value | Used for |
+| --- | --- | --- | --- | --- |
+| E4M3 | 4 | 3 | 448 | Weights, activations (forward pass) |
+| E5M2 | 5 | 2 | 57,344 | Gradients (backward pass) |
+
+Because the range is so small, FP8 is always used with a **scale**: before casting, divide the tensor by $s=\max|x|/\text{fp8}_{\max}$ so its largest value lands near the top of the format, and multiply back after the matmul. NVIDIA's Transformer Engine picks $s$ from the maximum values seen over recent steps ("delayed scaling"). DeepSeek-V3 used finer **block-wise** scales (per 1×128 activation tile and 128×128 weight block) to tame outliers.
+
+## Why it matters
+
+On H100-class GPUs, FP8 Tensor Cores run at roughly twice the BF16 rate, and every tensor takes half the memory and bandwidth. That makes FP8 attractive for:
+
+- **Large-scale pretraining**, with most matmuls in FP8 and master weights, optimizer states and sensitive ops kept in higher precision (the same idea as [mixed precision](/foundations/numerics/mixed-precision-training/), one level further).
+- **Inference**: FP8 weights and activations, and FP8 [KV caches](/transformers/efficient-attention/kv-cache/) that double how many tokens fit in memory.
+- **Attention kernels**: [FlashAttention-3](/transformers/efficient-attention/flash-attention/) adds an FP8 path on Hopper.
+
+## Where it breaks
+
+FP8 has only 8 (E4M3) or 4 (E5M2) values per power of two, so outliers and badly chosen scales cause large errors. It needs Hopper (H100/H200) or newer hardware; A100s have no FP8 Tensor Cores. For a deeper treatment of scaling and outliers, see [quantization basics](/inference/quantization/quantization-basics/).

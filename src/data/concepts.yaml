@@ -1,0 +1,79 @@
+# Concept registry. One entry per concept page.
+#   id          stable identifier (used by [[id]] links)
+#   title       must match the page title
+#   path        page slug under src/content/docs
+#   definition  one line, shown in hover previews
+#   level       beginner | intermediate | advanced
+#   aliases     every way the concept is written in the notes. Matching is whole-word,
+#               case-insensitive (short ALL-CAPS acronyms match exactly), longest alias first.
+# `missing:` lists important terms that have no page yet (dotted underline + Missing Concepts page).
+concepts:
+  - id: softmax
+    title: Softmax
+    path: foundations/building-blocks/softmax
+    level: beginner
+    definition: Turns a vector of scores into a probability distribution; temperature controls how sharp it is.
+    aliases: [softmax function]
+  - id: scaled-dot-product-attention
+    title: Scaled Dot-Product Attention
+    path: transformers/attention/scaled-dot-product-attention
+    level: intermediate
+    definition: Each token builds its output as a softmax-weighted average of value vectors, weighted by query–key similarity.
+    aliases: [attention mechanism, self-attention, attention weights, scaled dot-product, SDPA]
+  - id: transformer
+    title: Transformer
+    path: transformers/architecture/transformer
+    level: intermediate
+    definition: A sequence model built from attention and feed-forward blocks with residual connections and normalization.
+    aliases: [Transformers, transformer block, decoder block]
+  - id: distance-and-similarity
+    title: Distance and Similarity Metrics
+    path: foundations/math/distance-and-similarity
+    level: beginner
+    definition: Euclidean distance, dot product and cosine similarity, and why they agree on L2-normalised vectors.
+    aliases: [cosine similarity, Euclidean distance, dot product, inner product, L2 normalisation, L2 normalization, L2-normalised, L2-normalized, Manhattan distance, Minkowski distance, Chebyshev distance]
+  - id: cosine-similarity-pitfalls
+    title: Cosine Similarity Pitfalls
+    path: foundations/math/cosine-similarity-pitfalls
+    level: intermediate
+    definition: Gauge freedom, anisotropy and non-portable scores make raw cosine values misleading.
+    aliases: [anisotropy, anisotropic, gauge freedom, whitening, isotropic]
+  - id: kl-divergence
+    title: KL Divergence
+    path: foundations/math/kl-divergence
+    level: intermediate
+    definition: The asymmetric measure of how much one probability distribution differs from another; behind cross-entropy, VAEs, distillation and RLHF.
+    aliases: [Kullback-Leibler divergence, Kullback–Leibler divergence, KL penalty, KL-divergence, reverse KL, forward KL, KL]
+  - id: svd-low-rank
+    title: SVD and Low-Rank Approximation
+    path: foundations/math/svd-low-rank
+    level: intermediate
+    definition: Any matrix is rotate-stretch-rotate; keeping the largest singular values gives the best low-rank approximation.
+    aliases: [SVD, singular value decomposition, singular values, low-rank approximation, Eckart–Young, Eckart-Young, truncated SVD, randomized SVD]
+  - id: floating-point-formats
+    title: Floating-Point Formats
+    path: foundations/numerics/floating-point-formats
+    level: beginner
+    definition: How FP32, FP16, BF16 and TF32 split bits between range and precision, and why BF16 became the training default.
+    aliases: [FP32, FP16, BF16, bfloat16, float16, float32, half precision, TF32, TensorFloat-32, floating point, floating-point]
+  - id: mixed-precision-training
+    title: Mixed-Precision Training
+    path: foundations/numerics/mixed-precision-training
+    level: intermediate
+    definition: Matmuls in 16-bit, master weights, optimizer states and reductions in FP32; FP16 adds loss scaling.
+    aliases: [mixed precision, mixed-precision, loss scaling, dynamic loss scaling, master weights, FP32 master weights, autocast, GradScaler, AMP]
+  - id: straight-through-estimator
+    title: Straight-Through Estimator (STE)
+    path: foundations/numerics/straight-through-estimator
+    level: intermediate
+    definition: Use rounding in the forward pass but an identity gradient in the backward pass, so quantized steps can be trained.
+    aliases: [Straight-Through Estimator, straight-through estimator, STE, straight through estimator]
+  - id: fp8
+    title: FP8
+    path: foundations/numerics/fp8
+    level: advanced
+    definition: 8-bit floating point (E4M3/E5M2) with per-tensor or per-block scaling for H100-class training and inference.
+    aliases: [E4M3, E5M2, FP8 training]
+missing:
+  - term: Lion optimizer
+    aliases: [Lion]

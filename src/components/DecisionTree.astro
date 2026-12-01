@@ -1,0 +1,21 @@
+---
+/**
+ * Interactive decision tree. Result bodies support the same light markup as Stepper.
+ * <DecisionTree start="q1"
+ *   nodes={[{ id: 'q1', q: '…?', options: [{ label: 'Yes', next: 'q2' }, { label: 'No', result: 'lora' }] }]}
+ *   results={[{ id: 'lora', title: 'LoRA', body: '…', href: '/fine-tuning/peft/lora/' }]} />
+ */
+import DecisionTreeIsland, { type DTNode } from './viz/DecisionTreeIsland';
+import { blockMarkup } from '../lib/inline-markup';
+import { withBase } from '../data/notes';
+interface Props {
+	title?: string;
+	start: string;
+	nodes: DTNode[];
+	results: { id: string; title: string; body: string; href?: string }[];
+}
+const { title, start, nodes, results } = Astro.props;
+const prepared = results.map((r) => ({ id: r.id, title: r.title, html: blockMarkup(r.body), href: r.href ? withBase(r.href) : undefined }));
+---
+
+<DecisionTreeIsland client:visible title={title} start={start} nodes={nodes} results={prepared} />

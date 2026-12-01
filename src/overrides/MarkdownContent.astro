@@ -3,6 +3,8 @@ import Default from '@astrojs/starlight/components/MarkdownContent.astro';
 import katex from 'katex';
 import QuickRevise from '../components/QuickRevise';
 import LinkPreviews from '../components/LinkPreviews.astro';
+import PageExtras from '../components/PageExtras.astro';
+import WhatsNew from '../components/WhatsNew';
 import { getKnowledgeIndex } from '../data/notes';
 import { inlineMarkup } from '../lib/inline-markup';
 
@@ -10,6 +12,8 @@ const { entry } = Astro.locals.starlightRoute;
 const index = await getKnowledgeIndex();
 const note = index.bySlug.get(entry.id);
 const tldr: string[] = entry.data.tldr ?? [];
+const quickGotchas: string[] = entry.data.quick_gotchas ?? [];
+const changelog = (entry.data.changelog ?? []).map((c: { date: string; summary: string; sections: string[] }) => ({ date: c.date, summary: c.summary, sections: c.sections }));
 const key_formulas: { label: string; tex: string }[] = entry.data.key_formulas ?? [];
 const formulas = key_formulas.map((f) => ({
 	label: f.label,
@@ -33,6 +37,7 @@ const formulas = key_formulas.map((f) => ({
 			<div class="qr-bar not-content" data-qr-keep>
 				<QuickRevise client:load />
 			</div>
+			{changelog.length > 0 && <WhatsNew client:load slug={entry.id} changelog={changelog} />}
 			{(tldr.length > 0 || formulas.length > 0) && (
 				<section class="tldr" data-qr-keep aria-labelledby="tldr-heading">
 					<h2 id="tldr-heading" class="tldr-title">TL;DR</h2>
@@ -51,10 +56,34 @@ const formulas = key_formulas.map((f) => ({
 							))}
 						</div>
 					)}
+					{quickGotchas.length > 0 && (
+						<div class="tldr-gotchas">
+							<h3 class="tldr-subtitle">Gotchas</h3>
+							<ul class="tldr-list">
+								{quickGotchas.map((g) => (
+									<li set:html={inlineMarkup(g)} />
+								))}
+							</ul>
+						</div>
+					)}
 				</section>
 			)}
 			<slot />
+			{entry.data.created && <PageExtras />}
 			<LinkPreviews />
+			<script is:inline>
+				(() => {
+					// Paint the filled part of every range slider (including ones React mounts later).
+					const paint = (el) => {
+						const min = Number(el.min || 0), max = Number(el.max || 100), v = Number(el.value);
+						el.style.setProperty('--fill', ((v - min) / (max - min || 1)) * 100 + '%');
+					};
+					const all = () => document.querySelectorAll('input[type=range]').forEach(paint);
+					document.addEventListener('input', (e) => e.target instanceof HTMLInputElement && e.target.type === 'range' && paint(e.target));
+					new MutationObserver(() => requestAnimationFrame(all)).observe(document.body, { childList: true, subtree: true, characterData: true });
+					all();
+				})();
+			</script>
 		</Default>
 	) : (
 		<Default>

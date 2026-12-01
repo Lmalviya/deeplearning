@@ -1,0 +1,418 @@
+---
+title: KL Divergence
+description: How different one probability distribution is from another — the asymmetric measure behind cross-entropy, VAEs, distillation and every RLHF method.
+tags: [math, probability, alignment]
+level: intermediate
+prerequisites: [foundations/losses/cross-entropy]
+related: [alignment/methods/ppo-rlhf, alignment/methods/dpo, alignment/methods/grpo, fine-tuning/objectives/knowledge-distillation, alignment/rewards/reward-hacking]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 7
+sidebar:
+  order: 4
+tldr:
+  - "$D_{KL}(P\\Vert Q)=\\sum_x P(x)\\log\\frac{P(x)}{Q(x)}$: the average extra nats (or bits) you pay when you encode samples from $P$ with a code built for $Q$."
+  - "Always $\\ge 0$, zero only when $P=Q$. **Not symmetric** and not a metric."
+  - "$D_{KL}(P\\Vert Q)=H(P,Q)-H(P)$. With $P$ fixed (the labels), minimising cross-entropy *is* minimising KL."
+  - "**Forward** $KL(P\\Vert Q)$ is mean-seeking (mode-covering): $Q$ must put mass wherever $P$ does. **Reverse** $KL(Q\\Vert P)$ is mode-seeking: $Q$ can ignore whole regions of $P$."
+  - "RLHF penalises **reverse** KL from the policy to the frozen SFT model: maximise $\\mathbb{E}[r]-\\beta\\,KL(\\pi_\\theta\\Vert\\pi_{ref})$. Too small a β invites reward hacking; too large and nothing changes."
+  - "In practice KL is **estimated** from sampled tokens, $\\sum_t \\log\\frac{\\pi_\\theta(y_t)}{\\pi_{ref}(y_t)}$. Individual terms can be negative; only the average is a KL."
+key_formulas:
+  - label: KL divergence
+    tex: D_{KL}(P\Vert Q)=\sum_x P(x)\log\frac{P(x)}{Q(x)}
+  - label: KL = cross-entropy − entropy
+    tex: D_{KL}(P\Vert Q)=H(P,Q)-H(P)
+  - label: KL-regularised RLHF objective
+    tex: \max_{\pi_\theta}\ \mathbb{E}_{x,\,y\sim\pi_\theta}\big[r(x,y)\big]-\beta\,D_{KL}\big(\pi_\theta(\cdot|x)\,\Vert\,\pi_{ref}(\cdot|x)\big)
+quick_gotchas:
+  - KL(P‖Q) ≠ KL(Q‖P). Always say which direction you mean.
+  - The per-token log-ratio is a sample estimate; a single token's term can be negative.
+  - Sequence-level KL grows with response length, so "KL above X nats" thresholds depend on length.
+coverage:
+  covered: [definition, motivation, intuition, math, tradeoffs, production, failure-modes, interview]
+  added: [visual, code]
+  thin: []
+sources:
+  - re/Loss_functions/Chapter_1.md § 6 KL Divergence
+  - Fine_Tuning/6_Alignment_Methods/Lesson_6_3.md
+  - LLM_Training/Chapter_09/lesson_06.md § 1 The KL penalty coefficient
+references:
+  - title: Cover & Thomas, Elements of Information Theory (Gibbs' inequality, KL as coding cost)
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+    note: Uses a per-token KL penalty with β = 0.02.
+  - title: Schulman et al. (2017). Proximal Policy Optimization Algorithms
+    url: https://arxiv.org/abs/1707.06347
+    note: PPO-clip uses a clipped ratio; a KL-penalty variant exists but is not the default.
+  - title: John Schulman (2020). Approximating KL Divergence (the k1/k2/k3 estimators)
+    url: http://joschu.net/blog/kl-approx.html
+  - title: Shao et al. (2024). DeepSeekMath (GRPO adds the KL term directly to the loss with the k3 estimator)
+    url: https://arxiv.org/abs/2402.03300
+  - title: Gu et al. (2023). MiniLLM — Knowledge Distillation of Large Language Models (reverse KL for LLM distillation)
+    url: https://arxiv.org/abs/2306.08543
+  - title: TRL documentation — PPOConfig (kl_coef default 0.05), DPOConfig (beta default 0.1)
+    url: https://huggingface.co/docs/trl
+practice:
+  recall:
+    - q: Write the definition of $D_{KL}(P\Vert Q)$ and say what it means in coding terms.
+      a: "$\\sum_x P(x)\\log\\frac{P(x)}{Q(x)}$. It is the average extra number of nats (natural log) or bits (log base 2) needed to encode samples from $P$ using a code optimised for $Q$ instead of one optimised for $P$."
+    - q: How are KL divergence, cross-entropy and entropy related, and why does it matter for classification?
+      a: "$D_{KL}(P\\Vert Q) = H(P,Q) - H(P)$. With the label distribution $P$ fixed, $H(P)$ is a constant, so minimising cross-entropy minimises KL. That is why cross-entropy is the standard classification loss."
+    - q: Forward vs reverse KL — which one is mode-seeking and why?
+      a: "Reverse $KL(Q\\Vert P)$ is mode-seeking. Its sum is weighted by $Q$, so wherever $Q$ puts no mass the term vanishes; $Q$ can sit on one peak of $P$ and ignore the rest. Forward $KL(P\\Vert Q)$ is weighted by $P$, so $Q$ is punished hard wherever $P>0$ but $Q\\approx 0$; it spreads to cover everything (mean-seeking / mode-covering)."
+    - q: Which KL direction does RLHF use, and why is that the right choice?
+      a: "Reverse: $KL(\\pi_\\theta \\Vert \\pi_{ref})$. It penalises the policy for putting probability on outputs the SFT model finds unlikely, which is exactly where reward hacking happens, while letting the policy drop some of the reference's behaviours."
+    - q: What does β do in the RLHF objective, and what goes wrong at each extreme?
+      a: "It sets the trade-off between reward and staying close to the reference. β → 0: no leash, the policy exploits the reward model (reward hacking). β too large: the policy barely moves and training achieves nothing."
+    - q: What is the Jensen–Shannon divergence and how is it bounded?
+      a: "$JSD(P\\Vert Q)=\\tfrac12 KL(P\\Vert M)+\\tfrac12 KL(Q\\Vert M)$ with $M=(P+Q)/2$. It is symmetric and lies between 0 and $\\log 2$. The original GAN objective minimises it at the optimal discriminator."
+  grill:
+    - q: Your per-token KL log shows negative values on some tokens. Is your KL implementation broken?
+      a: "No. The logged quantity $\\log\\pi_\\theta(y_t)-\\log\\pi_{ref}(y_t)$ on the *sampled* token is a single-sample (k1) estimate. It is negative whenever the reference gives that token more probability than the policy. Only its expectation under $\\pi_\\theta$ is the KL, which is non-negative. Lower-variance, always-positive estimators exist, such as k3 $= r-1-\\log r$ with $r=\\pi_{ref}/\\pi_\\theta$, which GRPO uses."
+    - q: Why do the β values for PPO-RLHF and DPO look different, and can you compare them directly?
+      a: "They play the same conceptual role (strength of the KL leash) but live in different objectives. PPO adds β times a per-token KL estimate to the reward; DPO's β scales the implicit reward $\\beta\\log\\frac{\\pi}{\\pi_{ref}}$ inside a logistic loss. Typical values: InstructGPT used β = 0.02; TRL defaults to 0.05 for PPO and 0.1 for DPO. Tune each in its own setting rather than transferring numbers."
+    - q: For distilling a big LLM into a small one, would you use forward or reverse KL?
+      a: "Classic distillation (Hinton) uses forward KL(teacher ‖ student): the student must cover all of the teacher's probability mass. For small students generating long text, forward KL can push mass onto regions the student cannot model well, giving bland or odd samples. MiniLLM (Gu et al., 2023) argues for reverse KL, which is mode-seeking and keeps the student on the teacher's main modes. Many practical recipes use a mix or simply train on teacher outputs."
+  breakit:
+    - title: KL keeps climbing, reward keeps rising
+      symptoms: "In PPO-RLHF the reward-model score goes up every step and mean KL to the reference has climbed steadily for 2,000 steps without flattening. Human raters say recent checkpoints are longer, repeat certain phrases and feel worse."
+      postmortem: "Classic reward hacking. The policy drifted out of the region where the reward model was trained, and the reward model rewards length and certain phrases. A KL that rises without stabilising is the early warning. Fixes: raise β (or use an adaptive KL controller with a target KL), lower the learning rate, stop at the checkpoint before human ratings fell, and improve the reward model (more data near the policy's current outputs, length-debiasing)."
+      root_cause: Unbounded drift from the reference lets the policy exploit reward-model blind spots.
+  runit:
+    - prompt: "Reference model $\\pi_{ref}=\\{A{:}0.50, B{:}0.30, C{:}0.15, D{:}0.05\\}$, fine-tuned policy $\\pi_\\theta=\\{0.10, 0.10, 0.10, 0.70\\}$. What is $KL(\\pi_\\theta\\Vert\\pi_{ref})$ in nats?"
+      code: |
+        import numpy as np
+        ref = np.array([0.50, 0.30, 0.15, 0.05])
+        pol = np.array([0.10, 0.10, 0.10, 0.70])
+        print("reverse KL(pol || ref):", round(float((pol * np.log(pol / ref)).sum()), 4))
+        print("forward KL(ref || pol):", round(float((ref * np.log(ref / pol)).sum()), 4))
+        print(round(float((pol * np.log(pol / ref)).sum()), 3))
+      answer: 1.536
+      tolerance: 0.02
+      explain: "Token D dominates: 0.70 × log(0.70/0.05) = 0.70 × 2.639 = 1.847. The other three terms are negative and add up to −0.312, giving 1.536 nats. The forward direction gives a different number (1.063), which is the asymmetry in action."
+  explain:
+    prompt: Explain KL divergence and why RLHF needs a KL penalty, in two minutes.
+    script: |
+      KL divergence measures how different one probability distribution is from another. For P and Q it averages, over samples from P, the log of P over Q. In coding terms it is the extra cost of encoding P's samples with a code built for Q. It is never negative, it is zero only when the two match, and it is not symmetric.
+
+      The asymmetry matters. Forward KL, P against Q, punishes Q for missing anything P does, so Q spreads out to cover everything. Reverse KL, Q against P, only looks where Q puts mass, so Q can sit on one mode and ignore the rest.
+
+      In RLHF we maximise the reward model's score minus beta times the reverse KL from the policy to the frozen SFT model. The reward model is only reliable near the outputs it was trained on. Without the penalty, the policy drifts into places where the reward model is wrong and exploits it: longer answers, repeated phrases, confident nonsense. Beta sets the length of the leash: too small and you get reward hacking, too large and nothing changes. In practice we estimate KL per token from samples and watch it during training; a KL that keeps rising is the first sign of reward hacking.
+changelog:
+  - date: 2026-12-01
+    summary: Merged three notes (losses chapter, alignment lesson 6.3, alignment hyperparameters); fixed the 0.08-nat example, PPO's KL claim, the per-token estimator, and PPO β ranges; added the forward/reverse fitting demo.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import KLFit from '../../../../components/viz/KLFit';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Many training objectives need to compare two probability distributions, not two numbers. A classifier's predicted probabilities against the true labels. A student model's next-token probabilities against a teacher's. A model being tuned with reinforcement learning against the model it started from. In each case you want one number that is zero when the distributions are identical, small when they differ a little, and large when they differ a lot.
+
+Comparing parameters does not work for this. Two models with very different weights can produce nearly the same outputs, and two models with similar weights can disagree sharply on some inputs. What matters is the distribution of outputs. **KL divergence** (Kullback–Leibler divergence) is that number, and it shows up throughout machine learning: inside cross-entropy, in variational autoencoders, in distillation, and in every alignment method.
+
+## The key idea
+
+$D_{KL}(P\Vert Q)$ measures the information you lose when you use $Q$ to approximate $P$. The cleanest way to picture it is in terms of codes. If you design a compression code for $Q$ and use it to encode data that really comes from $P$, every message costs a little more than it would with a code designed for $P$. KL divergence is that average extra cost.
+
+The second key idea is that **the direction matters**. $D_{KL}(P\Vert Q)$ and $D_{KL}(Q\Vert P)$ are different numbers and push an optimiser in different directions. Most of the design choices in alignment come down to which direction is used and how strongly it is enforced.
+
+## How it works
+
+### The definition
+
+For discrete distributions:
+
+$$
+D_{KL}(P\Vert Q) = \sum_x P(x)\,\log\frac{P(x)}{Q(x)}
+$$
+
+and for continuous ones the sum becomes an integral, $\int P(x)\log\frac{P(x)}{Q(x)}\,dx$. With the natural log the unit is **nats**; with log base 2 it is **bits**.
+
+Read the formula term by term. For each outcome $x$, the ratio $P(x)/Q(x)$ says how much more likely $P$ thinks $x$ is than $Q$ does. Its log is zero when they agree, positive when $P$ is more confident, negative when $Q$ is. Each term is weighted by $P(x)$, so the outcomes that $P$ considers likely count the most.
+
+| Property | Detail |
+| --- | --- |
+| Non-negative | $D_{KL}(P\Vert Q)\ge 0$ always (Gibbs' inequality) |
+| Zero only for a match | $D_{KL}=0$ exactly when $P=Q$ |
+| Asymmetric | $D_{KL}(P\Vert Q)\ne D_{KL}(Q\Vert P)$ in general |
+| Not a metric | Not symmetric and no triangle inequality |
+| Blows up on missing support | If $P(x)>0$ but $Q(x)=0$, the term is infinite |
+
+### KL, cross-entropy and entropy
+
+Split the log of the ratio into two logs:
+
+$$
+D_{KL}(P\Vert Q) = \underbrace{-\sum_x P(x)\log Q(x)}_{\text{cross-entropy } H(P,Q)} \;-\; \underbrace{\Big(-\sum_x P(x)\log P(x)\Big)}_{\text{entropy } H(P)}
+$$
+
+When $P$ is fixed, for example the true labels, $H(P)$ is a constant. So minimising the cross-entropy loss is exactly the same as minimising the KL divergence from the labels to the model. That is why cross-entropy is the standard classification loss, and why language-model training is "minimise KL from the data distribution to the model".
+
+### Forward and reverse KL: why direction matters
+
+Suppose $P$ is fixed and you are choosing $Q$ from some limited family, say single Gaussians, to approximate it.
+
+**Forward KL, $D_{KL}(P\Vert Q)$.** The sum is weighted by $P$. Wherever $P$ has mass but $Q$ is close to zero, $\log(P/Q)$ is huge and gets weighted by a large $P(x)$. So $Q$ is forced to put some probability everywhere $P$ does. If $P$ has two peaks, the best single Gaussian sits between them and stretches to cover both. This behaviour is called **mean-seeking** or **mode-covering** (also "inclusive KL").
+
+**Reverse KL, $D_{KL}(Q\Vert P)$.** Now the sum is weighted by $Q$. Wherever $Q$ puts no mass, the term vanishes no matter what $P$ does. So $Q$ can safely ignore whole regions of $P$. The penalty only bites when $Q$ puts mass where $P$ is small. The best single Gaussian sits on **one** peak and fits it tightly. This is **mode-seeking** (also "exclusive KL"). Variational inference and VAEs use this direction.
+
+<Callout variant="conflict" title="Mean-seeking or mode-covering?">
+My losses chapter calls forward KL "mode-covering" and my alignment lesson calls it "mean-seeking". Both are standard names for the same behaviour: $Q$ covers every mode of $P$, and when $Q$ is too simple to fit them separately it ends up centred on their mean. This page uses "mean-seeking (mode-covering)" for forward KL and "mode-seeking" for reverse KL.
+</Callout>
+
+Try it below. Press each fit button and watch where the Gaussian goes. Then pull the two peaks closer together: once they overlap, both directions agree.
+
+<KLFit client:visible caption="Forward KL makes Q wide and centred between the peaks: it must cover both. Reverse KL makes Q narrow and puts it on one peak: missing the other peak costs nothing, but putting mass in the gap between them would." />
+
+### The closed form for Gaussians, and the symmetric cousin
+
+For a VAE's Gaussian posterior $q(z|x)=\mathcal N(\mu,\sigma^2)$ against a standard normal prior, KL has a closed form, so no sampling is needed:
+
+$$
+D_{KL}\big(q\,\Vert\,\mathcal N(0,1)\big)=\tfrac12\sum_j\big(\mu_j^2+\sigma_j^2-\log\sigma_j^2-1\big)
+$$
+
+Each dimension pays for moving its mean away from 0 ($\mu_j^2$) and for a variance other than 1.
+
+The **Jensen–Shannon divergence** symmetrises KL by comparing both distributions with their average $M=\tfrac12(P+Q)$:
+
+$$
+JSD(P\Vert Q)=\tfrac12 D_{KL}(P\Vert M)+\tfrac12 D_{KL}(Q\Vert M)
+$$
+
+It is symmetric, always finite, and lies between 0 and $\log 2$. The original GAN objective minimises it when the discriminator is optimal.
+
+### Where KL appears
+
+1. **Classification and language modelling**, through cross-entropy, as shown above.
+2. **VAEs**: the KL term pulls the posterior towards the prior.
+3. **Knowledge distillation**: classically forward $KL(p_{teacher}\Vert p_{student})$ on softened outputs.
+4. **Alignment**: a KL penalty to a frozen reference model, explicitly (PPO, GRPO) or built into the loss (DPO).
+5. **Monitoring drift**: comparing data or prediction distributions over time.
+
+<Callout variant="corrected" title="PPO's default is clipping, not a KL constraint" source="Schulman et al., 2017 (PPO); Schulman et al., 2015 (TRPO)">
+My notes said "PPO uses a KL constraint to prevent policy updates from being too large". That describes **TRPO**, which uses a hard KL constraint. Standard **PPO-clip** keeps updates small by clipping the probability ratio $\pi_\theta/\pi_{old}$ to $[1-\epsilon, 1+\epsilon]$; a KL-penalty variant of PPO exists but is not the default. In **RLHF**, a *separate* KL penalty to the frozen SFT reference is added on top. That one keeps the policy close to where the reward model is reliable. Two different KLs with two different jobs.
+</Callout>
+
+### KL in alignment: the leash on the policy
+
+When you fine-tune a language model with reinforcement learning, every update shifts its token probabilities. Some drift is the point: the model is getting better. Too much drift is a disaster: the model finds outputs the reward model happens to love that are not actually good. You need a number for "how far has the model moved from where it started?", and it must look at output distributions, not weights. That number is KL.
+
+The RLHF objective is:
+
+$$
+\max_{\pi_\theta}\ \mathbb{E}_{x\sim D,\ y\sim\pi_\theta}\big[r(x,y)\big] \;-\; \beta\, D_{KL}\big(\pi_\theta(\cdot|x)\,\Vert\,\pi_{ref}(\cdot|x)\big)
+$$
+
+Here $r$ is the reward model's score, $\pi_{ref}$ is the frozen SFT checkpoint, and $\beta$ sets how hard the policy is pulled back. The direction is **reverse KL**: the policy is $Q$, the reference is $P$. That means the policy is punished for putting probability on text the reference model finds unlikely, which is exactly where reward-model exploits live, while it is free to drop some of the reference's habits. The reason the leash matters: the reward model was trained on responses from the SFT model's distribution. Far outside that distribution its scores are unreliable, and an unconstrained policy will find and exploit those errors (see reward hacking).
+
+<Mermaid
+	client:visible
+	caption="KL appears in every alignment method: as an explicit penalty (PPO, GRPO), built into the derivation (DPO), or replaced by an SFT anchor (ORPO)."
+	chart={`flowchart TD
+    REF["Frozen reference model π_ref<br/>(the SFT checkpoint)"]
+    PPO["PPO-RLHF<br/>reward − β·KL(π_θ ‖ π_ref)<br/>explicit per-token penalty"]
+    DPO["DPO<br/>optimal policy π* ∝ π_ref · exp(r/β)<br/>log(π/π_ref) is the implicit reward"]
+    GRPO["GRPO<br/>KL term added to the loss<br/>(k3 estimator), critic removed"]
+    ORPO["ORPO<br/>no reference model<br/>SFT loss acts as the anchor"]
+    REF --> PPO
+    REF --> DPO
+    REF --> GRPO
+    ORPO -.->|no π_ref| REF`}
+/>
+
+- **PPO**: KL is an explicit penalty; the policy and reference both run a forward pass on each sampled response.
+- **DPO**: the optimal policy of the KL-regularised objective has the closed form $\pi^*(y|x)\propto\pi_{ref}(y|x)\exp(r(x,y)/\beta)$. Rearranged, $r(x,y)=\beta\log\frac{\pi^*(y|x)}{\pi_{ref}(y|x)}+\beta\log Z(x)$, so the reward is a log-ratio and no separate reward model is needed. The KL constraint is baked into the loss.
+- **GRPO**: keeps a KL term but, unlike classic PPO-RLHF, adds it **directly to the loss** rather than folding it into the reward, using an unbiased, always-positive estimator. Some later recipes (for example DAPO) drop the KL term for reasoning tasks with verifiable rewards.
+- **ORPO**: no reference model at all; the SFT loss term keeps the model anchored to the data distribution.
+
+### Per-token KL in practice
+
+You cannot sum over all possible responses, so KL is **estimated** from the responses you sampled. For one sampled response $y$:
+
+$$
+\widehat{KL}=\sum_t \Big(\log\pi_\theta(y_t\mid y_{<t},x)-\log\pi_{ref}(y_t\mid y_{<t},x)\Big)
+$$
+
+Both models run one forward pass on the same tokens, and the log-probabilities come straight from their softmax outputs, so this is cheap.
+
+<Callout variant="corrected" title="The per-token sum is an estimate, and its terms can be negative" source="Schulman (2020), Approximating KL Divergence; Shao et al. (2024), DeepSeekMath">
+My notes wrote this sum as if it *were* the KL. It is a **single-sample estimate** (often called k1). It is unbiased: its average over responses sampled from $\pi_\theta$ equals the true KL. But any single token's term is negative whenever the reference gives that token more probability than the policy, so individual values can look "impossible". Lower-variance estimators exist; GRPO uses $k3 = \rho-1-\log\rho$ with $\rho=\pi_{ref}/\pi_\theta$, which is never negative.
+</Callout>
+
+### Choosing β
+
+β trades reward against staying close to the reference.
+
+| β | What happens |
+| --- | --- |
+| → 0 | No leash. The policy chases reward freely; reward hacking is very likely. |
+| Small (≈ 0.01–0.05 for PPO) | Typical for PPO-RLHF. InstructGPT used 0.02; TRL's PPO default is 0.05, often with an adaptive controller that targets a chosen KL. |
+| ≈ 0.1 (DPO) | The common DPO default. Lower values allow bigger behaviour changes. |
+| Large | The policy can barely move; training changes little. |
+| → ∞ | The policy stays equal to the reference. |
+
+<Callout variant="corrected" title="PPO β values in my notes were too high" source="Ouyang et al., 2022 (InstructGPT, β = 0.02); TRL PPOConfig docs (kl_coef = 0.05)">
+One note gave "β = 0.2–0.5 — common PPO range". Published PPO-RLHF settings are lower: InstructGPT used 0.02 and TRL's current PPO default is 0.05. Older TRL versions started an *adaptive* controller at 0.2 and let it move. The other note's broader "0.01 to 0.5 across published RLHF/DPO work" is fine as a search range. Note that PPO's β and DPO's β live in different objectives, so their values are not directly comparable.
+</Callout>
+
+There is no universally right β. A noisier reward model needs a tighter leash (larger β) because there is more for the policy to exploit. A large behaviour change, such as making a base model safe, needs a looser one. And over long training, even a moderate β allows a lot of drift, so watch KL the whole way.
+
+**Do not tune β by picking the run with the highest reward-model score.** The lowest β usually "wins" that contest precisely because it allows the most exploitation of the reward model. Judge β by reward improvement confirmed with independent, human-checked quality.
+
+### Monitoring KL during training
+
+- **Rising at the start, then flattening:** normal. The policy moves away from the SFT model and settles.
+- **Rising steadily without flattening:** a warning sign of reward hacking. Raise β, lower the learning rate, or stop.
+- **Stuck near 0:** the policy is not learning. β is too high, the learning rate too low, or the reward gives no signal.
+- **Very large values:** the model may have drifted far from anything useful.
+
+<Callout variant="verify" title="The '10 nats' rule of thumb">
+My notes say "KL above 10 nats signals dangerous drift". I could not find a primary source for this number, and sequence-level KL grows with response length, so a fixed threshold cannot mean the same thing for 50-token and 2,000-token responses. Treat it as a rough rule for one setup, and prefer comparing against your own earlier runs or a per-token average.
+</Callout>
+
+## A worked example
+
+A four-token vocabulary. The reference model says $\{A{:}\,0.50,\ B{:}\,0.30,\ C{:}\,0.15,\ D{:}\,0.05\}$. After RL training the policy says $\{0.10, 0.10, 0.10, 0.70\}$: it moved almost everything onto $D$, perhaps because $D$ scored well with the reward model.
+
+$$
+\begin{aligned}
+KL(\pi_\theta\Vert\pi_{ref}) &= 0.10\log\tfrac{0.10}{0.50}+0.10\log\tfrac{0.10}{0.30}+0.10\log\tfrac{0.10}{0.15}+0.70\log\tfrac{0.70}{0.05}\\
+&= 0.10(-1.609)+0.10(-1.099)+0.10(-0.405)+0.70(2.639)\\
+&= -0.161-0.110-0.041+1.847 = 1.536\ \text{nats}
+\end{aligned}
+$$
+
+That is large. Token $D$ went from 5% to 70%, something the reference would almost never produce, and in PPO this adds a penalty of $\beta\times1.536$. Notice that three of the four terms are **negative**; only the total must be non-negative.
+
+<Callout variant="corrected" title="The 'small shift' example was about 0.024 nats, not 0.08" source="Direct calculation (Run-it card below)">
+My notes said a policy of $\{0.45, 0.28, 0.17, 0.10\}$ has KL "approximately 0.08 nats" from the reference. Computing it gives $\approx 0.024$ nats. The point of the example stands: a small shift within the reference's range costs very little.
+</Callout>
+
+Slide the policy's probability of $D$ and watch the penalty grow (the other three tokens share the rest in the reference's proportions):
+
+<Calculator
+	client:visible
+	title="How much does moving mass onto token D cost?"
+	inputs={[
+		{ id: 'd', label: "Policy's probability of D", min: 0.01, max: 0.95, step: 0.01, value: 0.7 },
+		{ id: 'beta', label: 'β', min: 0.01, max: 0.5, step: 0.01, value: 0.05 },
+	]}
+	outputs={[
+		{ label: 'Reverse KL(policy ‖ ref)', expr: '((1-d)*0.50/0.95)*log(((1-d)*0.50/0.95)/0.50) + ((1-d)*0.30/0.95)*log(((1-d)*0.30/0.95)/0.30) + ((1-d)*0.15/0.95)*log(((1-d)*0.15/0.95)/0.15) + d*log(d/0.05)', digits: 3, main: true },
+		{ label: 'Forward KL(ref ‖ policy)', expr: '0.50*log(0.50/((1-d)*0.50/0.95)) + 0.30*log(0.30/((1-d)*0.30/0.95)) + 0.15*log(0.15/((1-d)*0.15/0.95)) + 0.05*log(0.05/d)', digits: 3 },
+		{ label: 'PPO penalty β·KL', expr: 'beta * (((1-d)*0.50/0.95)*log(((1-d)*0.50/0.95)/0.50) + ((1-d)*0.30/0.95)*log(((1-d)*0.30/0.95)/0.30) + ((1-d)*0.15/0.95)*log(((1-d)*0.15/0.95)/0.15) + d*log(d/0.05))', digits: 3 },
+	]}
+	caption="At d = 0.05 the policy equals the reference and both KLs are 0. Pushing D towards 1 makes the reverse KL grow steadily; it stays finite because the reference never gives D zero probability."
+/>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Why KL is never negative.** $-\log$ is convex, so by Jensen's inequality
+
+$$
+D_{KL}(P\Vert Q)=\mathbb{E}_P\!\left[-\log\frac{Q(x)}{P(x)}\right]\ \ge\ -\log\mathbb{E}_P\!\left[\frac{Q(x)}{P(x)}\right]=-\log\sum_x Q(x)=-\log 1=0
+$$
+
+with equality only when $Q/P$ is constant, that is $P=Q$.
+
+**The optimal policy of the RLHF objective.** For one prompt, maximise $\sum_y\pi(y)r(y)-\beta\sum_y\pi(y)\log\frac{\pi(y)}{\pi_{ref}(y)}$ subject to $\sum_y\pi(y)=1$. Setting the derivative of the Lagrangian to zero gives $r(y)-\beta\log\frac{\pi(y)}{\pi_{ref}(y)}-\beta-\lambda=0$, so
+
+$$
+\pi^*(y)=\frac{1}{Z}\,\pi_{ref}(y)\exp\!\big(r(y)/\beta\big)
+$$
+
+The reference is reweighted by exponentiated reward, and β is the temperature. This one line is the starting point of DPO.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Think of $P$ as reality and $Q$ as your map. **Forward KL** punishes the map for leaving out anything real: draw every road, even if the map gets blurry. **Reverse KL** punishes the map for showing roads that do not exist: only draw roads you are sure of, even if you leave some out.
+
+In RLHF the policy is the map and the SFT model is reality. Reverse KL says: you may stop doing some things the SFT model did, but do not start doing things it would never do.
+</TabItem>
+<TabItem label="💾 Cost">
+For a vocabulary of $V$ tokens, the exact per-position KL needs both full softmax outputs, $O(V)$ per token. For $V = 128{,}000$ and 1,000-token responses that is 128 million terms per response, so implementations use the sampled-token estimate instead, which needs only the log-probability of the chosen token from each model.
+
+The real cost is the **reference model**: a frozen copy of the full model that must run a forward pass on every sampled response. For a 7B model in BF16 that is another 14 GB of GPU memory. DPO avoids generation but still needs the reference's log-probabilities (often precomputed once). ORPO and SimPO avoid the reference entirely.
+</TabItem>
+<TabItem label="🏭 Production">
+- Log mean KL (per token and per sequence) next to reward in every RLHF run. Reward up while KL climbs without limit is reward hacking until proven otherwise.
+- Use an adaptive KL controller (target a KL value and let β move) when you do not know a good β.
+- Report which estimator you log (k1, k3), because they look very different on single tokens.
+- When comparing runs with different response lengths, compare per-token KL, not sequence KL.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why is the KL penalty not optional in PPO-RLHF?"** The reward model was trained on responses from the SFT model's distribution. As the policy drifts outside that distribution, the reward model's scores stop being trustworthy and the policy exploits the gaps: verbose padding, confident hallucination, repeated phrases that score well. The KL penalty keeps the policy where the reward model's scores mean something; β sets how tight that leash is.
+
+**"Forward or reverse KL in RLHF, and why?"** Reverse, $KL(\pi_\theta\Vert\pi_{ref})$. It penalises the policy for putting mass on outputs the reference finds unlikely, which is where exploits live, while allowing the policy to concentrate on a subset of the reference's good behaviours.
+
+**"How does DPO get rid of the reward model?"** The KL-regularised objective has a closed-form optimum $\pi^*\propto\pi_{ref}e^{r/\beta}$. Invert it: the reward is $\beta\log(\pi/\pi_{ref})$ plus a term that cancels in pairwise comparisons. Plug that into the Bradley–Terry preference likelihood and you get a loss on the policy alone.
+</TabItem>
+</Tabs>
+
+## Code
+
+<Added>
+Exact KL for small distributions, and the k1 and k3 estimators that RLHF code actually logs.
+
+```python
+import numpy as np
+
+def kl(p, q):
+    p, q = np.asarray(p, float), np.asarray(q, float)
+    mask = p > 0
+    return float((p[mask] * np.log(p[mask] / q[mask])).sum())
+
+ref = np.array([0.50, 0.30, 0.15, 0.05])
+pol = np.array([0.10, 0.10, 0.10, 0.70])
+print("KL(pol||ref) =", round(kl(pol, ref), 3), " KL(ref||pol) =", round(kl(ref, pol), 3))
+
+# Monte Carlo estimators from samples of the policy (what RLHF code logs per token)
+rng = np.random.default_rng(0)
+y = rng.choice(4, size=20_000, p=pol)
+logr = np.log(ref[y]) - np.log(pol[y])          # log(pi_ref / pi_theta) on sampled tokens
+k1 = -logr                                       # unbiased, can be negative
+k3 = np.exp(logr) - 1 - logr                     # unbiased, never negative, lower variance
+print("k1 mean", round(k1.mean(), 3), "min", round(k1.min(), 3))
+print("k3 mean", round(k3.mean(), 3), "min", round(k3.min(), 3))
+```
+
+Expected output: `KL(pol||ref) = 1.536  KL(ref||pol) = 1.063`, then `k1 mean 1.559 min -1.609` and `k3 mean 1.549 min 0.095`. Both sample means are close to the true 1.536; k1 has negative terms, k3 never does.
+</Added>
+
+## Trade-offs and comparisons
+
+| | Forward KL $(P\Vert Q)$ | Reverse KL $(Q\Vert P)$ | JSD |
+| --- | --- | --- | --- |
+| Weighted by | $P$ (the target) | $Q$ (the model) | Both, via the average $M$ |
+| Behaviour when $Q$ is too simple | Spreads to cover all modes | Locks onto one mode | In between |
+| Finite when supports differ? | No, if $Q=0$ where $P>0$ | No, if $P=0$ where $Q>0$ | Always, at most $\log 2$ |
+| Typical use | Maximum likelihood, cross-entropy, classic distillation | Variational inference, VAEs, RLHF penalty | Original GAN objective |
+
+For how the penalty plays out in each algorithm, see [PPO for RLHF](/alignment/methods/ppo-rlhf/), [DPO](/alignment/methods/dpo/) and [GRPO](/alignment/methods/grpo/).
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Writing KL without a direction">
+$KL(P\Vert Q)$ and $KL(Q\Vert P)$ differ, and choosing the wrong one changes what your model learns: covering versus mode-seeking. Always say which distribution is weighted.
+</Callout>
+
+<Callout variant="gotcha" title="Zeros in the denominator">
+If the approximating distribution gives probability exactly 0 to something the weighting distribution allows, KL is infinite. In code, clamp probabilities or work in log space with masks.
+</Callout>
+
+<Callout variant="gotcha" title="Tuning β on reward-model score alone">
+The smallest β usually gets the highest reward-model score because it allows the most exploitation. Validate with held-out human or strong-judge evaluations.
+</Callout>
+
+<Callout variant="gotcha" title="Comparing sequence KL across response lengths">
+Sequence-level KL is a sum over tokens, so longer responses accumulate more of it. Compare per-token KL when lengths differ.
+</Callout>

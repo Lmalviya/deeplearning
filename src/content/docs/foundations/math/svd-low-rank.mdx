@@ -1,0 +1,282 @@
+---
+title: SVD and Low-Rank Approximation
+description: Every matrix is a rotation, a stretch and another rotation. Keeping only the biggest stretches gives the best low-rank approximation — the idea behind LoRA, LoftQ, MLA and Linformer.
+tags: [math, linear-algebra, peft]
+level: intermediate
+prerequisites: []
+related: [fine-tuning/peft/lora, fine-tuning/peft/loftq, transformers/efficient-attention/multi-head-latent-attention, transformers/long-context-attention/linformer, fine-tuning/peft/intrinsic-dimension]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 3
+tldr:
+  - "**SVD**: any $m\\times n$ matrix factors as $A = U\\Sigma V^\\top$. $V^\\top$ rotates, $\\Sigma$ stretches along the axes, $U$ rotates again."
+  - "The singular values $\\sigma_1\\ge\\sigma_2\\ge\\dots\\ge 0$ say how much each direction matters. The **rank** is the number of non-zero ones."
+  - "**Eckart–Young:** keeping the top $k$ terms, $A_k=\\sum_{i\\le k}\\sigma_i u_i v_i^\\top$, gives the best rank-$k$ approximation. The error is set by the dropped σ's."
+  - "Storing $A_k$ as two thin matrices costs $k(m+n)$ numbers instead of $mn$. For $4096\\times4096$ and $k=16$: 131K instead of 16.8M (0.8%)."
+  - "LoRA *assumes* the fine-tuning update $\\Delta W$ is close to low-rank and learns $BA$ directly; LoftQ and PiSSA use an actual SVD to initialise $A$ and $B$."
+key_formulas:
+  - label: Singular value decomposition
+    tex: A=U\Sigma V^\top=\sum_{i=1}^{r}\sigma_i\,u_i v_i^\top
+  - label: Eckart–Young (best rank-k error, Frobenius norm)
+    tex: \min_{\mathrm{rank}(B)\le k}\lVert A-B\rVert_F=\sqrt{\textstyle\sum_{i>k}\sigma_i^2}
+quick_gotchas:
+  - Low rank means "a few directions explain most of the matrix", not "the matrix has small entries".
+  - A full SVD of a large weight matrix is expensive; use truncated or randomised SVD when you only need the top k.
+  - Random noise is full rank: its singular values are all similar, so no small k approximates it well.
+coverage:
+  covered: []
+  added: [definition, motivation, intuition, math, visual, code, cost, tradeoffs, failure-modes, production, interview]
+  thin: []
+sources: []
+references:
+  - title: Eckart & Young (1936). The approximation of one matrix by another of lower rank
+  - title: Gilbert Strang, Introduction to Linear Algebra, ch. 7 (the SVD)
+  - title: Halko, Martinsson & Tropp (2011). Finding structure with randomness (randomized SVD)
+    url: https://arxiv.org/abs/0909.4061
+  - title: Hu et al. (2021). LoRA — low-rank structure of the weight update
+    url: https://arxiv.org/abs/2106.09685
+  - title: Li et al. (2023). LoftQ — alternating quantisation and SVD
+    url: https://arxiv.org/abs/2310.08659
+  - title: Meng et al. (2024). PiSSA — initialising LoRA from the principal singular vectors
+    url: https://arxiv.org/abs/2404.02948
+practice:
+  recall:
+    - q: What do the three factors of $A=U\Sigma V^\top$ do geometrically?
+      a: "$V^\\top$ rotates (or reflects) the input so the important directions line up with the axes, $\\Sigma$ stretches each axis by a singular value, and $U$ rotates the result into the output space."
+    - q: State the Eckart–Young theorem in words.
+      a: "Among all matrices of rank at most $k$, the truncated SVD $A_k=\\sum_{i\\le k}\\sigma_i u_i v_i^\\top$ is the closest to $A$ (in Frobenius and spectral norm). The leftover error comes only from the singular values you dropped."
+    - q: How many numbers does a rank-$k$ factorisation of an $m\times n$ matrix store, and why does this matter for LoRA?
+      a: "$k(m+n)$ instead of $mn$. A rank-16 update of a $4096\\times4096$ layer is $16\\times8192=131{,}072$ numbers versus 16.8 million. LoRA trains these two thin factors instead of the full update."
+    - q: What is the "energy" captured by the top $k$ singular values?
+      a: "$\\sum_{i\\le k}\\sigma_i^2 / \\sum_i\\sigma_i^2$, the fraction of the squared Frobenius norm kept. One minus it is the squared relative error of the best rank-$k$ approximation."
+  grill:
+    - q: LoRA never computes an SVD. So why is SVD relevant to it at all?
+      a: "LoRA rests on the claim that the fine-tuning update $\\Delta W$ has low 'intrinsic rank', meaning its singular values decay fast, so a rank-$r$ product $BA$ can represent it well. Eckart–Young tells you how much is lost by any rank cap. The SVD is also how people *measure* this (by decomposing full fine-tuning updates), and methods like PiSSA and LoftQ use an actual SVD to initialise $A$ and $B$."
+    - q: Why can't you compress a random Gaussian matrix with a low-rank approximation?
+      a: "Its singular values are spread out (Marchenko–Pastur), so every direction carries similar energy. Dropping any of them loses a proportional share. Low-rank compression only works when the spectrum decays."
+  breakit:
+    - title: Truncated-SVD compression wrecked the model
+      symptoms: "To shrink a model, an engineer replaced every attention and MLP weight matrix with its rank-64 SVD approximation. Parameter count dropped 70% but perplexity went from 9 to over 200."
+      postmortem: "Pretrained weight matrices are generally **not** low-rank; their singular values decay slowly, so rank 64 of a 4096-wide matrix kept only a small fraction of the energy. Low-rank structure is a property of fine-tuning *updates* (ΔW), not of the pretrained weights themselves. Check the spectrum (energy kept per matrix) before choosing ranks, keep sensitive layers full rank, and fine-tune after compression, or use quantisation instead."
+      root_cause: Assuming pretrained weights are low-rank when only fine-tuning updates tend to be.
+  runit:
+    - prompt: "$A=\\begin{bmatrix}3&0\\\\4&5\\end{bmatrix}$. What is its largest singular value $\\sigma_1$? (Hint: the σ's are square roots of the eigenvalues of $A^\\top A$.)"
+      code: |
+        import numpy as np
+        A = np.array([[3., 0.], [4., 5.]])
+        print("A^T A =", A.T @ A)
+        s = np.linalg.svd(A, compute_uv=False)
+        print("singular values:", s.round(4))
+        print(round(float(s[0]), 4))
+      answer: 6.7082
+      tolerance: 0.01
+      explain: "$A^\\top A = \\begin{bmatrix}25&20\\\\20&25\\end{bmatrix}$ has eigenvalues 45 and 5, so $\\sigma_1=\\sqrt{45}\\approx6.708$ and $\\sigma_2=\\sqrt5\\approx2.236$. Rank 1 keeps 45/50 = 90% of the energy."
+  explain:
+    prompt: Explain SVD and why it matters for parameter-efficient fine-tuning, in two minutes.
+    script: |
+      Any matrix can be written as U times Sigma times V-transpose. Geometrically, V rotates the input, Sigma stretches it along each axis by a singular value, and U rotates the result into the output space. The singular values are sorted, largest first, and they tell you how much each direction matters.
+
+      The Eckart–Young theorem says the best rank-k approximation is to keep the top k singular directions and drop the rest. The error is exactly the size of what you dropped. A rank-k matrix can be stored as two thin matrices with k times m plus n numbers instead of m times n.
+
+      LoRA bets that the change fine-tuning makes to a weight matrix has quickly decaying singular values, so a rank-8 or rank-16 product BA captures most of it. For a 4096 by 4096 layer that is 131 thousand numbers instead of 16.8 million. LoRA learns the factors directly; methods like PiSSA and LoftQ run a real SVD to start A and B in a good place. The catch: pretrained weights themselves are usually not low-rank, so this works for updates, not for compressing the base model.
+changelog:
+  - date: 2026-12-01
+    summary: New page for a core missing concept (SVD) that LoRA, LoftQ, MLA and Linformer rely on.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import LowRank from '../../../../components/viz/LowRank';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Added>
+My notes rely on low-rank ideas in several places (LoRA's "low intrinsic rank", LoftQ's initialisation, MLA's compressed KV cache, Linformer's projections) but never explain the singular value decomposition itself. This whole page was written while merging.
+</Added>
+
+## The problem
+
+A weight matrix in a large model is big. A $4096\times4096$ projection holds 16.8 million numbers. Often you suspect that most of those numbers are redundant: that the matrix really "does" only a few things. For example, when you fine-tune a model, the change to a weight matrix might mostly push inputs along a handful of directions. If that is true, storing or training all 16.8 million numbers of the change is wasteful.
+
+To act on that suspicion you need two tools: a way to find the few directions that matter, and a guarantee about how much you lose by keeping only those. The singular value decomposition gives you both.
+
+## The key idea
+
+Every matrix, whatever its shape, can be broken into three simple steps: **rotate, stretch, rotate**. The stretch factors are the **singular values**. Big ones mark directions the matrix cares about; tiny ones mark directions it nearly ignores. Throwing away the small ones gives a simpler matrix that behaves almost the same, and no other matrix of the same simplicity does better.
+
+## How it works
+
+### The decomposition
+
+For any real $m\times n$ matrix $A$:
+
+$$
+A = U\,\Sigma\,V^\top
+$$
+
+- $V$ is $n\times n$ and orthogonal (its columns are perpendicular unit vectors). $V^\top$ **rotates** the input space so that the special input directions $v_1, v_2, \dots$ line up with the axes.
+- $\Sigma$ is $m\times n$ and diagonal, with entries $\sigma_1\ge\sigma_2\ge\dots\ge0$, the **singular values**. It **stretches** each axis by its $\sigma_i$.
+- $U$ is $m\times m$ and orthogonal. It **rotates** the stretched result into the output space, sending axis $i$ to the output direction $u_i$.
+
+Multiplying out gives an equivalent form that is easier to read:
+
+$$
+A=\sum_{i=1}^{r}\sigma_i\,u_i v_i^\top
+$$
+
+$A$ is a sum of **rank-1 pieces**, each an outer product of one input direction and one output direction, weighted by its singular value. The number of non-zero singular values, $r$, is the **rank** of $A$: how many independent directions it really uses.
+
+Where do the singular values come from? $A^\top A = V\Sigma^\top\Sigma V^\top$, so the $v_i$ are the eigenvectors of $A^\top A$ and $\sigma_i^2$ are its eigenvalues. That is the quickest way to compute a small example by hand.
+
+### Eckart–Young: the best low-rank approximation
+
+Keep only the first $k$ pieces:
+
+$$
+A_k=\sum_{i=1}^{k}\sigma_i\,u_i v_i^\top
+$$
+
+The **Eckart–Young theorem** says that no matrix of rank at most $k$ is closer to $A$:
+
+$$
+\lVert A-A_k\rVert_F=\min_{\mathrm{rank}(B)\le k}\lVert A-B\rVert_F=\sqrt{\sum_{i>k}\sigma_i^2}
+$$
+
+and in the spectral norm the error is exactly $\sigma_{k+1}$. In words: the error comes only from the singular values you dropped. So the **spectrum** (the list of singular values) tells you immediately whether a matrix compresses well. If the values fall off quickly, a small $k$ keeps almost everything. If they are all similar, any truncation loses a proportional share.
+
+A convenient summary is the **energy** kept:
+
+$$
+\text{energy}(k)=\frac{\sum_{i\le k}\sigma_i^2}{\sum_i\sigma_i^2}
+$$
+
+One minus the energy is the squared relative error of $A_k$.
+
+### Storing a low-rank matrix
+
+A rank-$k$ matrix never needs to be stored in full. Write it as $A_k = BC$ with $B = U_k\Sigma_k$ of shape $m\times k$ and $C = V_k^\top$ of shape $k\times n$. That is $k(m+n)$ numbers instead of $mn$. Multiplying a vector by it costs $k(m+n)$ operations too: first $Cx$ (a $k$-vector), then $B$ times that.
+
+<Calculator
+	client:visible
+	title="What a rank-k factorisation saves"
+	inputs={[
+		{ id: 'm', label: 'Rows m (output dim)', min: 256, max: 16384, value: 4096, log: true },
+		{ id: 'n', label: 'Columns n (input dim)', min: 256, max: 16384, value: 4096, log: true },
+		{ id: 'k', label: 'Rank k', min: 1, max: 1024, value: 16, log: true },
+	]}
+	outputs={[
+		{ label: 'Full matrix m·n', expr: 'm*n', format: 'params' },
+		{ label: 'Rank-k factors k(m+n)', expr: 'k*(m+n)', format: 'params', main: true },
+		{ label: 'Fraction stored', expr: '100*k*(m+n)/(m*n)', format: 'pct' },
+		{ label: 'Break-even rank (factors = full)', expr: 'm*n/(m+n)', format: 'int' },
+	]}
+	caption="A 4096×4096 layer at rank 16 needs 131K numbers instead of 16.8M, 0.78%. Above the break-even rank (2048 here) the factors are bigger than the matrix."
+/>
+
+## A worked example
+
+Take $A=\begin{bmatrix}3&0\\4&5\end{bmatrix}$.
+
+1. Compute $A^\top A=\begin{bmatrix}25&20\\20&25\end{bmatrix}$.
+2. Its eigenvalues are $25\pm20$, so 45 and 5. The singular values are $\sigma_1=\sqrt{45}\approx6.708$ and $\sigma_2=\sqrt5\approx2.236$.
+3. The eigenvectors are $v_1=\tfrac1{\sqrt2}[1,1]$ and $v_2=\tfrac1{\sqrt2}[-1,1]$. Then $u_1=Av_1/\sigma_1=\tfrac1{\sqrt{10}}[1,3]$.
+4. The rank-1 approximation is $A_1=\sigma_1u_1v_1^\top=\begin{bmatrix}1.5&1.5\\4.5&4.5\end{bmatrix}$.
+5. It keeps $45/50 = 90\%$ of the energy. The error $\lVert A-A_1\rVert_F=\sqrt5\approx2.236$ is exactly $\sigma_2$, as Eckart–Young promises.
+
+Now try it on bigger matrices. The "fine-tuning update" is built from three smooth patterns plus a little noise, so its spectrum drops off a cliff after three values. The picture is less structured. Random noise has no structure at all.
+
+<LowRank client:visible caption="Start with the fine-tuning update: rank 3 already keeps over 99% of the energy, which is the situation LoRA bets on. Switch to random noise: every singular value is similar, and rank 3 keeps only a small fraction." />
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Why the rank-1 pieces are orthogonal.** $\langle u_iv_i^\top, u_jv_j^\top\rangle_F=(u_i^\top u_j)(v_i^\top v_j)=0$ for $i\ne j$, so $\lVert A\rVert_F^2=\sum_i\sigma_i^2$ and dropping pieces removes exactly their $\sigma_i^2$. That is the heart of the Eckart–Young error formula.
+
+**Relation to PCA.** For a centred data matrix $X$ ($N$ samples × $d$ features), $X=U\Sigma V^\top$ gives the principal directions as the columns of $V$, with variances $\sigma_i^2/(N-1)$. PCA *is* an SVD.
+
+**Pseudo-inverse.** $A^+=V\Sigma^+U^\top$, where $\Sigma^+$ inverts the non-zero singular values. Tiny $\sigma_i$ become huge $1/\sigma_i$, which is why ill-conditioned problems are unstable; the condition number is $\sigma_1/\sigma_r$.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Picture the matrix acting on a unit circle. It turns the circle into an ellipse. The singular values are the lengths of the ellipse's axes, the $v_i$ are the input directions that land on those axes, and the $u_i$ are where the axes point. A low-rank matrix squashes the circle into a very thin ellipse: almost all of its effect is along one or two directions.
+
+A song is another picture: the SVD is like finding its few dominant instruments. Keep those and drop the faint background hum, and most listeners will not notice.
+</TabItem>
+<TabItem label="💾 Cost">
+A full SVD of an $m\times n$ matrix ($m\ge n$) costs $O(mn^2)$. For $4096\times4096$ that is about $7\times10^{10}$ operations, fine once on a GPU but too slow to do inside every training step.
+
+When you only need the top $k$ directions, **randomised SVD** (Halko et al., 2011) costs about $O(mnk)$: multiply $A$ by a random $n\times(k+p)$ matrix, orthonormalise the result, and take an exact SVD of the small projected matrix. `torch.svd_lowrank` and `sklearn.utils.extmath.randomized_svd` implement it.
+</TabItem>
+<TabItem label="🏭 Production">
+- **LoRA** learns $\Delta W = BA$ directly and never runs an SVD; it relies on the update being close to low-rank. See [LoRA](/fine-tuning/peft/lora/).
+- **PiSSA** initialises $A$ and $B$ from the top singular vectors of the pretrained weight and freezes the residual, so training starts on the most important directions.
+- **LoftQ** alternates between quantising the frozen weight and taking an SVD of the quantisation error, so that $BA$ starts out cancelling the error. See [LoftQ](/fine-tuning/peft/loftq/).
+- **MLA** (DeepSeek-V2/V3) compresses keys and values through a learned low-rank bottleneck, shrinking the KV cache; **Linformer** projects the sequence dimension of K and V to a small $k$.
+- Inspecting the spectrum of a learned LoRA update ($BA$) is a quick way to see how much of the rank you actually used.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why does a low rank work for LoRA?"** Fine-tuning updates have fast-decaying singular values: a few directions explain most of the change. Eckart–Young says the best rank-$r$ approximation loses only the energy in the dropped singular values, so a small $r$ captures most of the update at $r(m+n)$ instead of $mn$ parameters.
+
+**"Can you compress a pretrained model with truncated SVD?"** Not aggressively. Pretrained weight matrices usually have slowly decaying spectra, so large rank reductions hurt quality. It works much better for updates, and for specific matrices with clear structure.
+</TabItem>
+</Tabs>
+
+## Code
+
+<Added>
+Compute an SVD, build the best rank-k approximation, and check Eckart–Young numerically.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+m, n, true_rank = 64, 48, 4
+A = rng.normal(size=(m, true_rank)) @ rng.normal(size=(true_rank, n))  # low-rank signal
+A += 0.05 * rng.normal(size=(m, n))                                        # plus noise
+
+U, s, Vt = np.linalg.svd(A, full_matrices=False)
+for k in (1, 2, 4, 8):
+    Ak = (U[:, :k] * s[:k]) @ Vt[:k]
+    err = np.linalg.norm(A - Ak)
+    predicted = np.sqrt((s[k:] ** 2).sum())          # Eckart–Young
+    energy = (s[:k] ** 2).sum() / (s ** 2).sum()
+    print(f"k={k}  energy={energy:.4f}  error={err:.3f}  predicted={predicted:.3f}  params={k*(m+n)} vs {m*n}")
+```
+
+Expected output:
+
+```
+k=1  energy=0.4128  error=87.103  predicted=87.103  params=112 vs 3072
+k=2  energy=0.7252  error=59.590  predicted=59.590  params=224 vs 3072
+k=4  energy=0.9995  error=2.587  predicted=2.587  params=448 vs 3072
+k=8  energy=0.9996  error=2.223  predicted=2.223  params=896 vs 3072
+```
+
+The energy jumps to 0.9995 at k = 4, the true rank; beyond that you only fit noise. The measured error always equals the Eckart–Young prediction.
+</Added>
+
+## Trade-offs and comparisons
+
+| Approach | What it needs | Best for |
+| --- | --- | --- |
+| Truncated SVD after the fact | A full or randomised SVD of the matrix | Compressing a matrix with a decaying spectrum; initialising adapters (PiSSA, LoftQ) |
+| Learn low-rank factors directly (LoRA) | Nothing extra; train $B$ and $A$ | Fine-tuning updates, which tend to be low-rank |
+| Learned low-rank bottleneck (MLA) | Architecture change, pretraining | Shrinking the KV cache |
+| Keep full rank, quantise instead | A quantisation method | Pretrained weights, which are usually not low-rank |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Pretrained weights are usually not low-rank">
+Low-rank structure is typical of fine-tuning *updates*, not of the pretrained weights. Truncating pretrained matrices aggressively can destroy the model. Look at the energy kept per matrix before choosing a rank.
+</Callout>
+
+<Callout variant="gotcha" title="Full SVD inside a training loop">
+A full SVD of every large matrix at every step is far too slow. Use randomised or truncated SVD, do it once (for initialisation), or learn the factors directly.
+</Callout>
+
+<Callout variant="gotcha" title="Sign and order ambiguity">
+Singular vectors are only defined up to sign (and up to rotation when singular values repeat). Do not compare $u_i$ across runs or libraries directly; compare subspaces or the reconstructed matrices.
+</Callout>

@@ -1,0 +1,297 @@
+---
+title: Cosine Similarity Pitfalls
+description: Three reasons a cosine score can mislead you — gauge freedom, anisotropy, and scores that do not transfer between models — and how to fix each.
+tags: [math, embeddings, retrieval]
+level: intermediate
+prerequisites: [foundations/math/distance-and-similarity]
+related: [nlp/encoder-models/sentence-bert, nlp/encoder-models/bert, multimodal/vision/clip-contrastive-learning]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 2
+tldr:
+  - "**Gauge freedom:** if training only ever saw dot products, rescaling dimension $i$ by $d_i$ for users and $1/d_i$ for items leaves every prediction unchanged but changes cosine. Cosine then depends on an arbitrary choice."
+  - "**Anisotropy:** many embedding spaces squeeze into a narrow cone. Unrelated pairs then score 0.6–0.9 cosine because a shared background direction dominates."
+  - "With $x = m + x'$, the dot product contains $\\lVert m\\rVert^2$ for *every* pair, which drowns the meaningful term $u'\\cdot v'$."
+  - "**Scores are not portable:** 0.8 can be noise in one model and a strong match in another. Calibrate thresholds per model on labelled pairs."
+  - "Fixes: use the dot product for models trained on dot products; mean-centre or whiten; or use models trained with a contrastive objective on normalised vectors."
+key_formulas:
+  - label: A shared component dominates the dot product
+    tex: (m+u')\cdot(m+v')=\lVert m\rVert^2+m\cdot u'+m\cdot v'+u'\cdot v'
+  - label: Gauge transform that preserves every dot product
+    tex: u\to uD,\quad v\to vD^{-1}\ \Rightarrow\ u\cdot v\ \text{unchanged}
+quick_gotchas:
+  - Never hard-code a cosine threshold such as 0.75 without checking that model's scores on known related and unrelated pairs.
+  - Re-calibrate every threshold when you swap embedding models.
+  - A high cosine between clearly unrelated texts is anisotropy, not a bug in your code.
+coverage:
+  covered: [definition, motivation, intuition, math, failure-modes, production]
+  added: [visual, code, interview]
+  thin: []
+sources:
+  - re/cosine_similarity_issues.md
+  - llm_basic/05_bert_and_sbert.ipynb (anisotropy figure)
+references:
+  - title: Steck, Ekanadham & Kallus (2024). Is Cosine-Similarity of Embeddings Really About Similarity?
+    url: https://arxiv.org/abs/2403.05440
+  - title: Ethayarajh (2019). How Contextual are Contextualized Word Representations?
+    url: https://arxiv.org/abs/1909.00512
+    note: Measured high average cosine between random words in BERT, ELMo and GPT-2.
+  - title: Gao et al. (2019). Representation Degeneration Problem in Training Natural Language Generation Models
+    url: https://arxiv.org/abs/1907.12009
+  - title: Su et al. (2021). Whitening Sentence Representations for Better Semantics and Faster Retrieval
+    url: https://arxiv.org/abs/2103.15316
+  - title: Godey et al. (2024). Anisotropy Is Inherent to Self-Attention in Transformers
+    url: https://arxiv.org/abs/2401.12143
+practice:
+  recall:
+    - q: What is gauge freedom in a matrix-factorisation model, and why does it affect cosine but not the dot product?
+      a: "Scaling each dimension of the user vectors by $d_i$ and of the item vectors by $1/d_i$ leaves every product $u_i v_i$, so every prediction and the loss, unchanged. Many equally good embeddings exist. Cosine divides by norms, which see only one vector and therefore change, so cosine depends on which of those equally good solutions training landed on."
+    - q: What is anisotropy, and how does it change typical cosine scores?
+      a: "The embeddings occupy a narrow cone instead of spreading out. Every pair has a small angle, so even unrelated pairs score high (often 0.6–0.9) and the useful range of scores shrinks."
+    - q: Write the dot product of $u = m + u'$ and $v = m + v'$ and say which term carries meaning.
+      a: "$\\lVert m\\rVert^2 + m\\cdot u' + m\\cdot v' + u'\\cdot v'$. Only $u'\\cdot v'$ reflects how the two items differ from the background; when $m$ is large, $\\lVert m\\rVert^2$ dominates."
+    - q: How do you detect anisotropy in your own embedding set?
+      a: Compute the average cosine over many random, unrelated pairs. Near 0 is healthy (isotropic); clearly above about 0.3 means a shared direction is inflating every score.
+    - q: Name three fixes for anisotropy, from cheapest to most effort.
+      a: "Mean-centering (subtract the dataset mean embedding), whitening (also equalise variance across directions), and using or training a model with a contrastive objective on normalised vectors."
+  grill:
+    - q: A teammate swaps the embedding model and keeps the 0.8 "duplicate" threshold. Duplicates suddenly spike. Explain.
+      a: "Cosine scores are not on a universal scale. The new model is probably more anisotropic, so its floor for unrelated pairs is higher and many unrelated pairs now clear 0.8. Recalibrate on a labelled set of known duplicates and non-duplicates, choosing the threshold from the precision/recall you need."
+    - q: Does a rotation of the embedding space change cosine similarities? What kinds of transformation do?
+      a: "No. Orthogonal rotations preserve both dot products and norms, so cosine is unchanged. Non-orthogonal transformations do: the diagonal rescaling $u\\to uD$, $v\\to vD^{-1}$ (and more generally $u\\to uA$, $v\\to vA^{-\\top}$) keeps dot products but changes norms, so cosine moves."
+    - q: Do modern sentence-embedding models suffer from gauge freedom?
+      a: "Much less. Models trained with a cosine or contrastive objective on normalised vectors fix the length of every vector, so there is no scaling slack left. Gauge freedom mainly bites when cosine is applied to embeddings trained only through dot products, such as classic matrix-factorisation recommenders."
+  breakit:
+    - title: Everything is 'similar'
+      symptoms: "A new semantic-dedup job flags 40% of support tickets as duplicates. Spot checks show pairs like a password-reset ticket and an invoice question with cosine 0.83. The pipeline uses mean-pooled embeddings from a vanilla BERT checkpoint."
+      postmortem: "Vanilla BERT mean-pooled embeddings are strongly anisotropic: random pairs average well above 0.5 cosine, so a fixed 0.8 cut-off sits barely above the noise floor. Fix: switch to a model trained for sentence similarity (for example a sentence-transformers model with a contrastive objective), or at minimum mean-centre/whiten the embeddings; then recalibrate the threshold on labelled duplicate and non-duplicate pairs."
+      root_cause: Anisotropic embedding space plus a threshold that was never calibrated for the model.
+  runit:
+    - prompt: "Embeddings are $x = m + x'$ in 256 dimensions, with a shared direction $\\lVert m\\rVert = 3$ and random residuals of length about 1. What is the average cosine between two **unrelated** items?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(1)
+        dim, n = 256, 2000
+        m = rng.normal(size=dim); m = 3 * m / np.linalg.norm(m)   # shared direction, length 3
+        X = m + rng.normal(size=(n, dim)) / np.sqrt(dim)          # residuals, length ~1
+        unit = lambda A: A / np.linalg.norm(A, axis=1, keepdims=True)
+        Xc = X - X.mean(0)                                         # mean-centred copy
+        print("after mean-centering:", round(float((unit(Xc[:1000]) * unit(Xc[1000:])).sum(1).mean()), 3))
+        print(round(float((unit(X[:1000]) * unit(X[1000:])).sum(1).mean()), 3))
+      answer: 0.9
+      tolerance: 0.03
+      explain: "The shared part contributes ‖m‖² = 9 to every dot product, while each squared norm is about 9 + 1 = 10, so cosine ≈ 9/10 = 0.9 for any pair. After mean-centering the background is gone and the average drops to about 0."
+  explain:
+    prompt: In two minutes, explain why a cosine of 0.8 might mean nothing, and what you would do about it.
+    script: |
+      Cosine only measures angle, so it is only as meaningful as the geometry of the embedding space. Two things can go wrong.
+
+      First, anisotropy. Many models put all their vectors in a narrow cone. Write each vector as a big shared part plus a small part that is specific to the item. The shared part adds the same large amount to every dot product, so unrelated items still get a cosine of 0.7 or 0.8.
+
+      Second, gauge freedom. If a model was trained only through dot products, you can stretch one dimension for users and shrink it for items without changing any prediction. Cosine changes, so it reflects an arbitrary choice.
+
+      The consequence: a score of 0.8 is not a universal unit. I would measure the average cosine of random pairs to see the floor, mean-centre or whiten if it is high, prefer the dot product for dot-product-trained models, and always calibrate thresholds on labelled pairs for the specific model.
+changelog:
+  - date: 2026-12-01
+    summary: Page created from re/cosine_similarity_issues.md; added the gauge and anisotropy simulators, the rotation/regularisation precision note, code and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Cosine similarity is the default way to compare embeddings: search, deduplication, clustering, retrieval for RAG. It is attractive because it ignores vector length and gives a tidy number between −1 and 1. That tidiness is misleading. A cosine score only reports the geometry of the embedding space, and that geometry can be arbitrary or badly skewed. Then the number looks precise but means very little.
+
+There are three distinct ways this happens. The first two are separate root causes. The third is a consequence of both.
+
+## The key idea
+
+**Cosine similarity is only as trustworthy as the geometry it measures.** It never creates meaning on its own. If the training objective left the scale of each dimension undecided (gauge freedom), cosine inherits that arbitrariness. If the space is squeezed into a narrow cone (anisotropy), cosine reports "similar" for almost everything. And because each model has its own geometry, a cosine value cannot be compared across models without calibration.
+
+## How it works
+
+### Issue 1: gauge freedom — the embeddings are not unique
+
+Take a recommender built with **matrix factorisation**. Every user gets a short vector $u$, every movie a short vector $v$, and the predicted rating is their dot product $u\cdot v$. Training nudges the vectors until those dot products match the observed ratings. One dimension may come to mean "likes action", another "likes romance", without anyone labelling them.
+
+The crucial detail is that the loss only ever looks at the **dot product**. It never looks at a vector on its own, or at an angle.
+
+Now take any solution that predicts well. Pick a dimension $i$, multiply every user's value in that dimension by some number $d$, and divide every movie's value in that dimension by $d$. The contribution of that dimension to the dot product was $u_i v_i$ and is now $(u_i d)(v_i / d) = u_i v_i$, exactly the same. You can do this with a different $d$ for every dimension. Written with a diagonal matrix $D$:
+
+$$
+u \to uD, \qquad v \to vD^{-1} \qquad\Longrightarrow\qquad u\cdot v\ \text{unchanged}
+$$
+
+So there is not one correct set of embeddings but a whole family of equally good ones. Which member the optimiser lands on depends on the random seed and the optimisation path. It is arbitrary.
+
+**Why cosine breaks but the dot product does not.** In the dot product, $d$ and $1/d$ always sit in the same term and cancel. A norm, $\lVert u\rVert^2 = \sum u_i^2$, looks at only one vector; there is no $1/d$ partner to cancel the $d$. Cosine is a dot product divided by two norms, so its numerator stays fixed while its denominator moves.
+
+<Calculator
+	client:visible
+	title="Gauge transform: same predictions, different cosine"
+	inputs={[
+		{ id: 'd1', label: 'Stretch dimension 1 by d₁ (user) and shrink by 1/d₁ (movie)', min: 0.25, max: 4, step: 0.05, value: 2 },
+		{ id: 'd2', label: 'Stretch dimension 2 by d₂ (user) and shrink by 1/d₂ (movie)', min: 0.25, max: 4, step: 0.05, value: 0.5 },
+	]}
+	outputs={[
+		{ label: 'Dot product a·b (the prediction)', expr: '(2*d1)*(3/d1) + (1*d2)*(0.5/d2)', main: true },
+		{ label: 'Cosine before (d = 1)', expr: '6.5 / (sqrt(5) * sqrt(9.25))', digits: 3 },
+		{ label: 'Cosine after the transform', expr: '6.5 / (sqrt((2*d1)**2 + (1*d2)**2) * sqrt((3/d1)**2 + (0.5/d2)**2))', digits: 3 },
+	]}
+	caption="User a = [2, 1], movie b = [3, 0.5]. The prediction stays 6.5 for every choice of d₁ and d₂; the cosine wanders. With d = (2, 0.5) it drops from 0.956 to 0.894, as in the worked example below."
+/>
+
+<Added>
+**Which transformations are harmless?** Rotations (orthogonal matrices) keep every dot product *and* every norm, so they leave cosine alone. The damage comes only from non-orthogonal changes such as the diagonal rescaling above, or more generally $u \to uA$, $v \to vA^{-\top}$ for any invertible $A$. Whether this freedom really exists after training depends on regularisation. Steck et al. (2024) show that with one common form of regularisation the arbitrary rescaling survives, while with L2 regularisation applied to each factor matrix separately it is largely pinned down. Either way, cosine is only meaningful if training fixed the geometry.
+</Added>
+
+**What to do.** For embeddings from a model trained only through dot products, compare them with the **dot product**, which is immune to this ambiguity. If you want cosine to be meaningful, build it into training: put vectors on the unit sphere or optimise cosine directly, as most modern sentence-embedding models do. Then there is no scaling slack left to be arbitrary about.
+
+### Issue 2: anisotropy — every vector points roughly the same way
+
+Picture a stadium where everyone faces the big screen in one corner. Ask "which two people face the same direction?" and the answer is "almost any two". Direction stops telling people apart because everyone shares it.
+
+Many neural embedding spaces look like that crowd. Instead of spreading across the whole space, the vectors crowd into a **narrow cone**. This is called **anisotropy** ("not the same in every direction"). In a healthy, **isotropic** space, the average cosine between unrelated items sits near 0. Ethayarajh (2019) measured BERT, ELMo and GPT-2 and found that the average cosine between random words was far above 0, high enough in upper layers that almost any two words looked similar.
+
+The algebra shows why. Write each embedding as a large shared **background direction** $m$ plus a small residual $x'$ that holds what is specific to the item:
+
+$$
+(m + u')\cdot(m + v') = \lVert m\rVert^2 + m\cdot u' + m\cdot v' + u'\cdot v'
+$$
+
+Only $u'\cdot v'$ reflects meaning. When $m$ is large compared to the residuals, $\lVert m\rVert^2$ dominates for **every** pair. A hospital discharge note and a quarterly earnings report can score 0.8 because most of that score comes from the shared background, not from any shared content.
+
+<FunctionPlot
+	client:visible
+	title="Cosine floor for unrelated pairs vs. strength of the shared direction"
+	x={[0, 5]}
+	y={[0, 1]}
+	xLabel="‖m‖ / ‖residual‖"
+	yLabel="expected cosine of unrelated pairs"
+	curves={[
+		{ label: 'Raw embeddings', expr: 'x*x / (x*x + 1)' },
+		{ label: 'After mean-centering', expr: '0', dash: true },
+	]}
+	caption="For random residuals, an unrelated pair's cosine is about ‖m‖² / (‖m‖² + ‖x′‖²). Once the shared direction is three times longer than the residual, unrelated pairs already score 0.9. Subtracting the mean embedding removes m and brings the floor back to about 0."
+/>
+
+**Where does the shared direction come from?** There is more than one cause. Token **frequency** leaves a "how common was this token" component in every embedding, which most sentences share. And in transformers, the **self-attention** computation itself tends to amplify any component that queries and keys share; Godey et al. (2024) found the drift into a cone even in transformer blocks that were barely trained, so it is partly architectural, not only learned from biased data.
+
+**Detect it.** Average the cosine over many random, unrelated pairs from your own data. Near 0 is fine. Clearly above about 0.3 means scores for related pairs are squeezed into a small band at the top.
+
+**Fix it, cheapest first.**
+
+- **Mean-centering.** Subtract the dataset's average embedding from every embedding. This removes $m$ directly.
+- **Whitening.** Also rescale so that every direction has the same variance. This removes the cone shape, not only its centre (Su et al., 2021, "BERT-whitening").
+- **Better training.** Contrastive objectives push unrelated items apart and related ones together, which produces much more isotropic spaces without any correction afterwards.
+
+### Issue 3: cosine scores are not a universal ruler
+
+A cosine of 0.8 does not mean the same thing in every model. In a strongly anisotropic model whose unrelated pairs already sit at 0.6, 0.8 is barely above noise. In a nearly isotropic model whose floor is 0.05, 0.8 is a strong match. Same number, opposite meanings, purely because of geometry.
+
+Think of reading "72°" from a thermometer without knowing the scale: a pleasant day in Fahrenheit, a fire in Celsius. Cosine values need their model's scale too.
+
+**What to do.** Never hard-code a threshold like "above 0.75 is a match" without checking the model. Never assume a threshold survives a model swap. Build a small labelled set of related and unrelated pairs, look at where *this* model puts them, and choose the cut-off from the precision and recall you need.
+
+## A worked example
+
+User $a = [2, 1]$, movie $b = [3, 0.5]$.
+
+- Dot product: $2\cdot3 + 1\cdot0.5 = 6.5$. Norms: $\sqrt5 \approx 2.236$ and $\sqrt{9.25} \approx 3.041$. Cosine: $6.5 / 6.80 \approx \mathbf{0.956}$.
+- Apply $D = \mathrm{diag}(2, 0.5)$ to $a$ and $D^{-1}$ to $b$: $a' = [4, 0.5]$, $b' = [1.5, 1]$.
+- Dot product: $4\cdot1.5 + 0.5\cdot1 = 6.5$, **identical**. The recommender predicts exactly the same rating.
+- Norms: $\sqrt{16.25} \approx 4.031$ and $\sqrt{3.25} \approx 1.803$. Cosine: $6.5 / 7.27 \approx \mathbf{0.894}$.
+
+The model did not change in any way that matters, yet "how similar are this user and this movie" dropped from 0.956 to 0.894.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Expected cosine under a shared direction.** Let $u = m + u'$, $v = m + v'$ with residuals independent, zero-mean, isotropic, and $\mathbb{E}\lVert u'\rVert^2 = \mathbb{E}\lVert v'\rVert^2 = s^2$. In high dimension the cross terms $m\cdot u'$, $m\cdot v'$ and $u'\cdot v'$ are small, so
+
+$$
+\cos(u, v) \approx \frac{\lVert m\rVert^2}{\lVert m\rVert^2 + s^2} = \frac{r^2}{r^2 + 1}, \qquad r = \frac{\lVert m\rVert}{s}
+$$
+
+which is the curve in the plot above. Mean-centering sets $m = 0$ and the expected cosine to 0.
+
+**Whitening.** With mean $\mu$ and covariance $\Sigma = U\Lambda U^\top$, the whitened vector is $\tilde x = \Lambda^{-1/2}U^\top(x - \mu)$. Its covariance is the identity, so no direction dominates. Keeping only the top $k$ components also reduces dimension.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Cosine is a compass. A compass is useful only if things point in different directions. Anisotropy is a magnet next to the compass: everything points north. Gauge freedom is a compass whose markings were redrawn at random: the needle is fine, but the reading depends on who drew the dial.
+</TabItem>
+<TabItem label="🏭 Production">
+- Use embedding models trained for similarity (contrastive, normalised outputs) for search and dedup, not raw hidden states of a language model.
+- Log the score distribution of random pairs for every model version you deploy. A jump in the floor is a warning sign.
+- Store thresholds next to the model version they were calibrated on, and recalibrate on any model change.
+- For recommender embeddings trained with dot products, serve with dot-product (maximum inner product) search, not cosine.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why might cosine similarity between two unrelated sentences be 0.85?"** Anisotropy: the embeddings share a dominant direction, and its squared length adds the same large amount to every dot product. Check the average cosine of random pairs; mean-centre, whiten, or use a contrastively trained model.
+
+**"Is cosine similarity always meaningful for learned embeddings?"** No. If training only constrained dot products, rescaling dimensions gives equally good models with different cosines (Steck et al., 2024). Use the dot product there, or train with normalisation so the geometry is fixed.
+</TabItem>
+</Tabs>
+
+## Code
+
+<Added>
+Measure the cosine floor of an embedding matrix and fix it with mean-centering and whitening.
+
+```python
+import numpy as np
+
+def cosine_floor(X, n_pairs=5000, seed=0):
+    """Average cosine of random pairs. Near 0 = isotropic, high = anisotropic."""
+    rng = np.random.default_rng(seed)
+    Xn = X / np.linalg.norm(X, axis=1, keepdims=True)
+    i, j = rng.integers(0, len(X), (2, n_pairs))
+    keep = i != j
+    return float((Xn[i[keep]] * Xn[j[keep]]).sum(1).mean())
+
+def whiten(X, k=None):
+    mu = X.mean(0)
+    U, S, _ = np.linalg.svd(np.cov((X - mu).T))
+    W = U / np.sqrt(S)            # columns scaled by 1/sqrt(eigenvalue)
+    return (X - mu) @ (W[:, :k] if k else W)
+
+rng = np.random.default_rng(1)
+m = 3 * rng.normal(size=128) / np.sqrt(128)          # shared direction, length ~3
+X = m + rng.normal(size=(2000, 128)) / np.sqrt(128)  # residuals, length ~1
+print(round(cosine_floor(X), 2), round(cosine_floor(X - X.mean(0)), 2), round(cosine_floor(whiten(X)), 2))
+```
+
+Expected output: `0.88 -0.0 -0.0` (the raw floor is about 0.9, and both fixes bring it to about 0).
+</Added>
+
+## Trade-offs and comparisons
+
+| Issue | Root cause | What breaks | Fix |
+| --- | --- | --- | --- |
+| Gauge freedom | Training never fixed the scale of each dimension | Cosine depends on an arbitrary solution | Use the dot product, or train with normalisation |
+| Anisotropy | A shared dominant direction (frequency, attention) | High floor for unrelated pairs, compressed range | Mean-centre, whiten, contrastive training |
+| Non-portable scores | Each model has its own geometry | Thresholds do not transfer | Calibrate per model on labelled pairs |
+
+For the basics of each score and when they coincide, see [distance and similarity metrics](/foundations/math/distance-and-similarity/).
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="A fixed threshold across models">
+"Anything above 0.75 is a duplicate" is a property of one model, not of cosine similarity. Recalibrate on labelled pairs whenever the model changes.
+</Callout>
+
+<Callout variant="gotcha" title="Cosine on embeddings trained only with dot products">
+Matrix-factorisation and two-tower models trained with a dot-product loss may have arbitrary per-dimension scales. Cosine on them can rank items differently from the model's own scores. Use the dot product.
+</Callout>
+
+<Callout variant="gotcha" title="Using raw language-model hidden states as sentence embeddings">
+Mean-pooled hidden states of a language model, BERT included, are usually strongly anisotropic. Use a model trained for sentence similarity, or at least mean-centre and whiten.
+</Callout>

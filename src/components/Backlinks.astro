@@ -14,11 +14,12 @@ const reasonText: Record<EdgeKind, string> = {
 	prerequisite: 'Lists this as a prerequisite',
 	related: 'Lists this as related',
 	link: 'Links here in the text',
+	mention: 'Mentions this concept',
 };
 ---
 
 <div class="conn-group backlinks not-content">
-	<h3 class="conn-title">{Astro.props.title ?? 'Notes that link here'}</h3>
+	<h3 class="conn-title">{Astro.props.title ?? 'Mentioned in…'}</h3>
 	{
 		items.length === 0 ? (
 			<p class="conn-empty">No other note links here yet.</p>

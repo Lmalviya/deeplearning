@@ -1,0 +1,53 @@
+---
+/** Terms the registry knows are important but that have no page yet, most mentioned first. */
+import { getKnowledgeIndex } from '../data/notes';
+const { missing } = await getKnowledgeIndex();
+const used = missing.filter((m) => m.count > 0);
+const unused = missing.filter((m) => m.count === 0);
+---
+
+<div class="missing-list not-content">
+	{
+		used.length === 0 ? (
+			<p class="conn-empty">Every important term mentioned in the notes has a page.</p>
+		) : (
+			<table>
+				<thead>
+					<tr>
+						<th scope="col">Term</th>
+						<th scope="col">Mentions</th>
+						<th scope="col">Where it is mentioned</th>
+					</tr>
+				</thead>
+				<tbody>
+					{used.map((m) => (
+						<tr>
+							<th scope="row">
+								<span class="concept-missing" title="No page yet">
+									{m.term}
+								</span>
+								{m.note && <span class="missing-note">{m.note}</span>}
+							</th>
+							<td class="num">{m.count}</td>
+							<td>
+								{m.pages.map((p, i) => (
+									<>
+										{i > 0 && ', '}
+										<a href={p.url}>{p.title}</a>
+									</>
+								))}
+							</td>
+						</tr>
+					))}
+				</tbody>
+			</table>
+		)
+	}
+	{
+		unused.length > 0 && (
+			<p class="missing-unused">
+				Tracked but not mentioned on any page yet: {unused.map((m) => m.term).join(', ')}.
+			</p>
+		)
+	}
+</div>

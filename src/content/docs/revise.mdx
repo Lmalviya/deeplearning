@@ -1,12 +1,19 @@
 ---
-title: Revision queue
-description: Every note sorted by when it is next due for review.
+title: Revise
+description: Spaced-repetition practice across every concept, plus the page-level revision queue.
 tableOfContents: false
 pagefind: false
 ---
 
+import ReviseCenter from '../../components/ReviseCenter.astro';
 import RevisionQueue from '../../components/RevisionQueue.astro';
 
-Each note is due `review_interval_days` after it was last reviewed. Pressing **Mark as revised** (here or on a note) saves today's date in this browser, and that date overrides the note's `last_reviewed` frontmatter. Opening a note from this list starts it in **Quick revise** mode.
+Every concept page has a **Practice** section. When you rate a card, it comes back after a gap that depends on how well you knew it: **Forgot** after 1 day, **Shaky** after 3 days, **Got it** after 7 days. Each further *Got it* in a row doubles the gap (14, 28, 56 days), up to 60 days. A session mixes cards from different topics on purpose. Switching topics feels harder, but it makes you remember more.
+
+<ReviseCenter />
+
+## Whole-page revision
+
+A page is due `review_interval_days` after you last marked it as revised. Opening a page from this list starts it in **Quick Revise** mode.
 
 <RevisionQueue />

@@ -1,0 +1,19 @@
+---
+/**
+ * Step-through walkthrough. Step text supports blank-line paragraphs, "- " lists,
+ * `code`, **bold** and $math$ (rendered at build time).
+ *
+ * <Stepper title="…" steps={[{ title: 'Quantize W', body: '…', grids: [{ rows: [[1,2],[3,4]] }], vars: { scale: 0.5 } }]} />
+ */
+import StepperIsland, { type StepGrid } from './viz/StepperIsland';
+import { blockMarkup } from '../lib/inline-markup';
+interface Props {
+	title?: string;
+	caption?: string;
+	steps: { title: string; body: string; grids?: StepGrid[]; vars?: Record<string, string | number> }[];
+}
+const { title, caption, steps } = Astro.props;
+const prepared = steps.map((s) => ({ title: s.title, html: blockMarkup(s.body), grids: s.grids, vars: s.vars }));
+---
+
+<StepperIsland client:visible steps={prepared} title={title} caption={caption} />

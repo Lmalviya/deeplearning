@@ -1,0 +1,290 @@
+---
+title: Floating-Point Formats
+description: FP32, FP16, BF16, TF32 and the integer formats — how bits are split between range and precision, and why BF16 became the default for training.
+tags: [numerics, training, quantization]
+level: beginner
+prerequisites: []
+related: [foundations/numerics/mixed-precision-training, inference/quantization/quantization-basics, pretraining/systems/training-memory-budget, foundations/numerics/fp8]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "A float = sign × 2^(exponent − bias) × (1 + fraction). **Exponent bits buy range; mantissa bits buy precision.**"
+  - "**FP32**: 8 exp + 23 mantissa, ~7 digits, max ≈ 3.4×10³⁸. **FP16**: 5 + 10, ~3 digits, max **65,504**. **BF16**: 8 + 7, ~2 digits, FP32's range."
+  - "FP16's narrow range is the problem in training: small gradients underflow and large activations overflow. BF16 keeps FP32's range, so no loss scaling is needed."
+  - "Precision is *relative*: the gap between neighbouring BF16 numbers near 0.84 is 0.0039, so an update of 1.2×10⁻⁶ is rounded away. That is why optimizers keep FP32 weights."
+  - "Memory per parameter: FP32 4 B, FP16/BF16 2 B, INT8 1 B, INT4/NF4 0.5 B. A 7B model is 28 / 14 / 7 / 3.5 GB of weights."
+  - "TF32 is a Tensor-Core *compute* mode for FP32 matmuls (8-bit exp, 10-bit mantissa), not a storage format."
+key_formulas:
+  - label: Normal floating-point value
+    tex: x=(-1)^{s}\cdot 2^{\,e-\text{bias}}\cdot\left(1+\tfrac{f}{2^{m}}\right)
+  - label: Gap between neighbouring numbers near x (relative precision 2^-m)
+    tex: \text{ulp}(x)=2^{\lfloor\log_2|x|\rfloor-m}
+quick_gotchas:
+  - FP16 overflows above 65,504; values below ~6×10⁻⁸ become exactly 0.
+  - Weights cast to BF16 cannot absorb updates smaller than about 1/256 of their size.
+  - BF16 needs Ampere-or-newer NVIDIA GPUs (A100, A10G, RTX 30/40, H100) or TPUs; V100 and T4 do not have it.
+coverage:
+  covered: [definition, motivation, intuition, math, cost, tradeoffs, production, interview]
+  added: [visual, code, failure-modes]
+  thin: []
+sources:
+  - Fine_Tuning/Supplemental/Supp_Floating_Point_Formats.md
+  - re/Quantization/Lesson_2.md
+  - LLM_Training/Chapter_03/lesson_02.md § 2–3
+references:
+  - title: IEEE 754-2019 Standard for Floating-Point Arithmetic
+  - title: Kalamkar et al. (2019). A Study of BFLOAT16 for Deep Learning Training
+    url: https://arxiv.org/abs/1905.12322
+  - title: Micikevicius et al. (2018). Mixed Precision Training
+    url: https://arxiv.org/abs/1710.03740
+  - title: NVIDIA A100 Tensor Core GPU Architecture whitepaper (TF32 156 TFLOPS vs FP32 19.5 TFLOPS)
+    url: https://images.nvidia.com/aem-dam/en-zz/Solutions/data-center/nvidia-ampere-architecture-whitepaper.pdf
+  - title: PyTorch docs — TensorFloat-32 (TF32) on Ampere and later devices
+    url: https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-and-later-devices
+practice:
+  recall:
+    - q: How many exponent and mantissa bits do FP32, FP16 and BF16 have?
+      a: "FP32: 1 sign, 8 exponent, 23 mantissa. FP16: 1, 5, 10. BF16: 1, 8, 7."
+    - q: What is the largest finite FP16 value, and why does it matter for training?
+      a: "65,504. Large activations (attention logits, some MLP outputs) and scaled gradients can exceed it and become Inf, which then spreads NaNs through the network."
+    - q: Why does BF16 not need loss scaling while FP16 does?
+      a: "BF16 has 8 exponent bits, the same range as FP32 (down to about 1e−38), so small gradients stay representable. FP16's 5 exponent bits cannot represent values below about 6e−8 at all, so small gradients underflow to zero unless the loss is scaled up first."
+    - q: Why can a weight of 0.84 not absorb an update of 1.2e−6 when stored in BF16?
+      a: "Neighbouring BF16 numbers near 0.84 are 2⁻⁸ ≈ 0.0039 apart. Adding anything smaller than half that gap rounds back to the same number, so the update vanishes. FP32's gap there is about 6e−8, so FP32 keeps it."
+    - q: What is TF32?
+      a: "A Tensor Core compute mode on Ampere and newer GPUs for FP32 matrix multiplies: inputs are rounded to 8 exponent bits and 10 mantissa bits, products accumulate in FP32. Storage stays FP32. It is much faster than plain FP32 math with slightly less precision."
+  grill:
+    - q: Your fp16 run NaNs, the same code in bf16 is fine. Give two different mechanisms that could cause the fp16 NaN.
+      a: "(1) Overflow in the forward pass: an activation or attention logit above 65,504 becomes Inf, and Inf − Inf or 0 × Inf produces NaN. (2) In the backward pass with loss scaling, a scaled gradient overflows; dynamic loss scaling should skip that step and lower the scale, so frequent skips or a NaN means the scale or a specific op is the problem. Underflow alone does not create NaN; it silently zeroes gradients."
+    - q: Is BF16 strictly better than FP16?
+      a: "No. BF16 has 3 fewer mantissa bits, so each value is about 8× coarser. For training, range matters more, so BF16 wins. For inference of a model trained in FP16, or for operations that need precision more than range, FP16 can be more accurate. Accumulations (sums, softmax denominators, optimizer states) should be done in FP32 either way."
+  breakit:
+    - title: Pure-BF16 training plateaus early
+      symptoms: "To save memory, a team stores weights and Adam states in BF16 and updates them in place. Loss falls normally for a few thousand steps, then flattens far above the FP32 baseline. No NaNs, gradients look healthy."
+      postmortem: "Updates are rounded away. With lr = 1e−5, most updates are around 1e−6 to 1e−8, far below BF16's gap of about 0.4% of each weight's size, so most weights stop changing once the learning rate decays. Fix: keep FP32 master weights and FP32 optimizer states (standard mixed precision), or use stochastic rounding / Kahan summation in the optimizer if memory forces BF16 storage."
+      root_cause: Small optimizer updates are smaller than BF16's spacing and get rounded away.
+  runit:
+    - prompt: "How many distinct non-negative finite values can FP16 represent (zero, subnormals and normals)? Predict the count, then check by enumerating every bit pattern."
+      code: |
+        import numpy as np
+        bits = np.arange(0, 2**15, dtype=np.uint16)        # sign bit = 0
+        vals = bits.view(np.float16)
+        finite = vals[np.isfinite(vals)]
+        print("max:", finite.max(), " smallest subnormal:", finite[finite > 0].min())
+        print(len(np.unique(finite)))
+      answer: 31744
+      tolerance: 0.001
+      explain: "15 bits with sign = 0 give 32,768 patterns. Exponent all-ones (31) is Inf/NaN: 1,024 patterns. That leaves 31,744 finite non-negative values, including zero. Only about 31K levels to cover 0 to 65,504, which is why FP16 is coarse."
+  explain:
+    prompt: Explain FP32 vs FP16 vs BF16 and why BF16 won for training, in two minutes.
+    script: |
+      A floating-point number has a sign, an exponent and a mantissa. The exponent decides how large or small a number can be; the mantissa decides how finely you can tell nearby numbers apart.
+
+      FP32 has 8 exponent bits and 23 mantissa bits: huge range and about 7 digits of precision. FP16 halves the memory by using 5 exponent bits and 10 mantissa bits: about 3 digits of precision, but the range only goes up to 65,504 and down to about 6 times 10 to the minus 8. BF16 also uses 16 bits but keeps all 8 exponent bits and only 7 mantissa bits: the same range as FP32, about 2 digits of precision.
+
+      In training, range is what breaks things. Small gradients underflow to zero in FP16, and large activations overflow to infinity, so FP16 needs loss scaling and overflow checks. BF16 simply does not hit those limits. Its weakness is precision: a weight of 0.84 cannot absorb an update of one in a million. That is solved by keeping a master copy of the weights in FP32 for the optimizer step, which is what mixed-precision training does.
+changelog:
+  - date: 2026-12-01
+    summary: Merged three notes; resolved the overflow-vs-underflow conflict; corrected TF32, subnormals, the "two A100s for 28 GB" claim and BF16 hardware support; added the format explorer.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FloatViz from '../../../../components/viz/FloatViz';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A neural-network weight is a real number such as 0.003847192. A computer cannot store real numbers exactly; it has a fixed number of bits per value and must approximate. With a fixed budget of bits, there is a real choice to make: spend them on **range** (how large and how small a number can be) or on **precision** (how finely you can tell two nearby numbers apart).
+
+This choice decides whether training works. Choose too little range and values **overflow** to infinity or **underflow** to zero. Choose too little precision and small changes get rounded away. And because every weight, activation and gradient uses the format, it also decides memory and speed: halving the bits halves the memory and roughly doubles the throughput on GPUs built for it.
+
+## The key idea
+
+Every floating-point format splits its bits into three fields:
+
+$$
+x=(-1)^{s}\cdot 2^{\,e-\text{bias}}\cdot\left(1+\tfrac{f}{2^{m}}\right)
+$$
+
+- the **sign** bit $s$,
+- the **exponent** $e$, which picks a power of two and so sets the scale: more exponent bits, wider range;
+- the **mantissa** (fraction) $f$ with $m$ bits, which picks a point between that power of two and the next: more mantissa bits, finer steps.
+
+Formats differ only in how they split the bits. BF16's whole idea is to give up mantissa bits to keep FP32's exponent, because in training range matters more than precision.
+
+## How it works
+
+### The three training formats
+
+| Format | Bits | Exponent | Mantissa | Largest value | Smallest normal | Precision |
+| --- | --- | --- | --- | --- | --- | --- |
+| FP32 | 32 | 8 | 23 | ≈ 3.4×10³⁸ | ≈ 1.2×10⁻³⁸ | ~7 decimal digits |
+| FP16 | 16 | 5 | 10 | **65,504** | ≈ 6.1×10⁻⁵ | ~3 digits |
+| BF16 | 16 | 8 | 7 | ≈ 3.4×10³⁸ | ≈ 1.2×10⁻³⁸ | ~2 digits |
+
+FP32 is the reference: huge range, about 7 significant digits, 4 bytes. FP16 ("half") halves both fields; its largest value is only 65,504. BF16 ("brain float", from Google Brain) keeps FP32's 8 exponent bits and cuts the mantissa to 7. So BF16 covers exactly the same range as FP32. Converting FP32 to BF16 is just dropping the lower 16 bits (with rounding), which also makes conversion cheap.
+
+### Precision is relative, not absolute
+
+"About 2 decimal digits" means the **gap between neighbouring numbers** is about $2^{-7}\approx0.8\%$ of the number's size. Near 1000 the gap is 8 in BF16; near 0.001 it is about 0.000008. Formally, the spacing near $x$ is
+
+$$
+\text{ulp}(x)=2^{\lfloor\log_2|x|\rfloor-m}
+$$
+
+(ulp = "unit in the last place"). Any change smaller than half that gap is rounded away. This is the source of the **lost-update problem**: a weight of 0.84 in BF16 has neighbours 0.0039 apart, so adding $10^{-6}$ does nothing.
+
+### What happens at the edges: overflow, underflow and subnormals
+
+- **Overflow.** Anything above the largest value becomes infinity. Then operations such as $\infty-\infty$ or $0\times\infty$ produce NaN, and NaN spreads through everything it touches.
+- **Subnormals.** Below the smallest *normal* number, IEEE formats switch to evenly spaced "subnormal" values that trade precision for a little more range. For FP16 they go down to $2^{-24}\approx5.96\times10^{-8}$.
+- **Underflow.** Anything below about half the smallest subnormal becomes exactly 0. A gradient that underflows is silently lost.
+
+<Callout variant="corrected" title="FP16 does not flush everything below 6×10⁻⁵ to zero" source="IEEE 754 (subnormal numbers); Micikevicius et al., 2018">
+Two of my notes say values below FP16's smallest normal number (≈ 6.1×10⁻⁵) "become zero", and one gives a gradient of 10⁻⁶ as an example of something that "rounds to 0". In fact FP16 has subnormal numbers down to ≈ 5.96×10⁻⁸. A value of 10⁻⁶ is stored (as 17 steps of 5.96×10⁻⁸ = 1.013×10⁻⁶, so with about 1% error). Only values below ≈ 3×10⁻⁸ become exactly 0. The practical point still holds: Micikevicius et al. found that a large share of gradients in real networks fall below FP16's range, and that loss scaling is needed to keep them.
+</Callout>
+
+<Callout variant="conflict" title="Is FP16's training problem overflow or underflow?">
+My floating-point supplement says the main FP16 problem is gradients *overflowing* past 65,504 and then fixes it with loss scaling. My training lesson says the problem is gradients *underflowing* to zero. Both happen, but in different places:
+- **Gradients** are usually tiny, so their main risk is **underflow**. Loss scaling multiplies the loss by a large factor (for example 2¹⁶) to push them into range. It makes overflow *more* likely, not less, which is why dynamic loss scaling halves the factor and skips the step when it detects Inf.
+- **Activations** (attention scores, some MLP outputs, LayerNorm statistics) are where **overflow** past 65,504 happens. That is fixed by keeping those operations in FP32, not by loss scaling.
+</Callout>
+
+### Explore the formats
+
+Type a number, or pick an example. Watch 70,000 overflow in FP16 only, $10^{-8}$ underflow in FP16 only, and 0.1 show BF16's large rounding error. Then try the update experiment at the bottom.
+
+<FloatViz client:visible caption="Bits are coloured by field. The second part adds a small update to a weight in each format: in FP16 and BF16 the default update of 1.2×10⁻⁶ is rounded away completely, in FP32 it survives." />
+
+### TF32: a compute mode, not a storage format
+
+On NVIDIA Ampere and newer GPUs, Tensor Cores can run FP32 matrix multiplies in **TF32** ("TensorFloat-32"): each input is rounded to 8 exponent bits and 10 mantissa bits, so FP32's range with FP16's precision, and products are accumulated in FP32. The tensors stay FP32 in memory; only the multiply is done at lower precision. On an A100 the dense TF32 peak is 156 TFLOPS against 19.5 TFLOPS for plain FP32, about 8×.
+
+<Callout variant="corrected" title="TF32 applies to FP32 matmuls, and PyTorch does not enable it by default" source="NVIDIA A100 whitepaper; PyTorch CUDA semantics docs (TF32)">
+My notes said that "when you run a BF16 or FP32 matrix multiply on an A100, the hardware internally uses TF32 at 3× throughput", that you do not configure it, and that it is "default on PyTorch". Three fixes:
+- BF16 matmuls run on BF16 Tensor Cores; TF32 is only for **FP32** inputs.
+- The speed-up on A100 is about 8× over plain FP32 (156 vs 19.5 dense TFLOPS), not 3×.
+- Since PyTorch 1.12, TF32 for matmuls is **off by default** (it stays on for cuDNN convolutions). Turn it on with `torch.backends.cuda.matmul.allow_tf32 = True` or `torch.set_float32_matmul_precision("high")`.
+</Callout>
+
+### Integer formats
+
+Quantization goes further and stores weights as **integers**. INT8 holds the 256 integers from −128 to 127; INT4 holds just 16 values. There is no exponent, so the levels are evenly spaced, and a separate **scale** (stored in a float) maps them back to real values. How you choose that scale is the whole subject of [quantization](/inference/quantization/quantization-basics/).
+
+### Memory per format
+
+<Calculator
+	client:visible
+	title="Weight memory by format"
+	inputs={[{ id: 'P', label: 'Parameters (billions)', min: 0.5, max: 405, step: 0.5, value: 7 }]}
+	outputs={[
+		{ label: 'FP32 (4 B)', expr: 'P*4', format: 'gb' },
+		{ label: 'FP16 / BF16 (2 B)', expr: 'P*2', format: 'gb', main: true },
+		{ label: 'INT8 / FP8 (1 B)', expr: 'P*1', format: 'gb' },
+		{ label: 'INT4 / NF4 (0.5 B)', expr: 'P*0.5', format: 'gb' },
+	]}
+	caption="Weights only, with 1 GB = 10⁹ bytes. Training needs several times more (gradients, optimizer states, activations); see the training memory budget."
+/>
+
+| Format | Bytes / param | 7B model | 70B model |
+| --- | --- | --- | --- |
+| FP32 | 4 | 28 GB | 280 GB |
+| FP16 / BF16 | 2 | 14 GB | 140 GB |
+| INT8 | 1 | 7 GB | 70 GB |
+| INT4 / NF4 | 0.5 | 3.5 GB | 35 GB |
+| INT2 | 0.25 | 1.75 GB | 17.5 GB |
+
+INT2 methods exist (QuIP, QuIP#) but quality usually drops badly; with a good method, 4 bits is the practical floor for most models today. Real 4-bit checkpoints are slightly bigger than the table because each block of weights also stores a scale.
+
+<Callout variant="corrected" title="A 7B model in FP32 fits on one A100" source="Arithmetic: 7×10⁹ × 4 B = 28 GB < 40 GB or 80 GB">
+My quantization notes said the 28 GB of FP32 weights for a 7B model "requires two A100 80GB GPUs just to hold the weights". 28 GB fits on a single A100, of either the 40 GB or the 80 GB version. What does *not* fit on one GPU is full FP32 **training** of a 7B model, which needs about 112 GB before activations.
+</Callout>
+
+## A worked example
+
+Store the weight $w = 0.842531$ and apply the update $\Delta = 1.2\times10^{-6}$.
+
+1. $0.842531$ lies between $2^{-1}=0.5$ and $2^0=1$, so its exponent is $-1$.
+2. The gap between neighbours is $2^{-1-m}$: FP32 ($m=23$) $2^{-24}\approx6\times10^{-8}$; FP16 ($m=10$) $2^{-11}\approx4.9\times10^{-4}$; BF16 ($m=7$) $2^{-8}\approx3.9\times10^{-3}$.
+3. The update survives only if it is at least half a gap. In FP32, $1.2\times10^{-6}$ is about 20 gaps: it survives. In FP16 it is 0.002 of a gap; in BF16 0.0003 of a gap: it is rounded away.
+4. Even the stored weight changes: FP16 stores $0.84277$, BF16 stores $0.84375$.
+
+So a training loop that updates BF16 weights directly with learning rate $10^{-5}$ will stop changing most weights. The fix is FP32 master weights, the core of [mixed-precision training](/foundations/numerics/mixed-precision-training/).
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Range.** With $E$ exponent bits the bias is $2^{E-1}-1$ (127 for FP32 and BF16, 15 for FP16). The largest normal is $(2-2^{-m})\cdot2^{\text{bias}}$: for FP16, $(2-2^{-10})\cdot2^{15}=65{,}504$. The smallest normal is $2^{1-\text{bias}}$: $2^{-14}\approx6.1\times10^{-5}$ for FP16 and $2^{-126}\approx1.2\times10^{-38}$ for FP32 and BF16. Subnormals extend down to $2^{1-\text{bias}-m}$, which is $2^{-24}$ for FP16.
+
+**Relative precision.** Rounding to nearest gives relative error at most $2^{-(m+1)}$ (the "unit roundoff"): $6\times10^{-8}$ for FP32, $4.9\times10^{-4}$ for FP16, $3.9\times10^{-3}$ for BF16. "Decimal digits" is $\approx(m+1)\log_{10}2$: 7.2, 3.3 and 2.4.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Think of a ruler. The exponent picks which ruler you use: one for millimetres, one for kilometres. The mantissa is how many tick marks are on it. FP16 owns only a few rulers (it cannot measure anything bigger than 65,504) but each has a decent number of ticks. BF16 owns every ruler FP32 has, but each one has only 128 ticks between powers of two. For training, being able to measure anything at all matters more than measuring it exactly.
+</TabItem>
+<TabItem label="💾 Cost">
+Halving the bits halves memory and memory traffic, and on Tensor Cores roughly doubles math throughput. On an A100 (dense): FP32 19.5 TFLOPS, TF32 156, FP16/BF16 312, INT8 624 TOPS. On an H100 SXM: FP16/BF16 ≈ 989 TFLOPS dense and FP8 ≈ 1,979. For LLM decoding, which is limited by memory bandwidth rather than math, the win comes almost entirely from moving fewer bytes per weight.
+</TabItem>
+<TabItem label="🏭 Production">
+- **Training:** BF16 mixed precision on Ampere or newer; FP16 with dynamic loss scaling only on hardware without BF16 (V100, T4).
+- **Inference:** checkpoints usually ship in BF16; serving uses BF16, FP8 (H100 and newer) or 4/8-bit weight quantization.
+- **Hardware:** BF16 needs NVIDIA Ampere or newer (A100, A10G, L4, RTX 30/40, H100) or Google TPUs. V100 and T4 have FP16 Tensor Cores but no BF16.
+- Turn on TF32 for any FP32 matmuls that remain: `torch.set_float32_matmul_precision("high")`.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why BF16 instead of FP16 for LLM training?"** Both use 16 bits, but FP16 spends 5 on the exponent, so its range is about 6×10⁻⁸ to 65,504. Gradients underflow below it and activations such as attention logits can overflow above it, so FP16 needs loss scaling and overflow checks. BF16 keeps FP32's 8-bit exponent, so it has FP32's range and needs no loss scaling. It pays with precision (7 vs 10 mantissa bits), which is acceptable because the optimizer update happens on FP32 master weights.
+
+**"What is TF32?"** A Tensor Core mode for FP32 matmuls on Ampere+: 8-bit exponent, 10-bit mantissa, FP32 accumulation, about 8× faster than plain FP32 on an A100. Storage stays FP32. It is opt-in for matmuls in PyTorch.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+x = torch.tensor(70000.0)
+print(x.to(torch.float16), x.to(torch.bfloat16))      # inf vs 70144: FP16 overflows, BF16 rounds
+
+w, upd = torch.tensor(0.842531), 1.2e-6
+for dt in (torch.float32, torch.float16, torch.bfloat16):
+    wd = w.to(dt)
+    print(dt, wd.item(), (wd + upd).item() == wd.item())   # True = update was lost
+
+for dt in (torch.float16, torch.bfloat16, torch.float32):
+    fi = torch.finfo(dt)
+    print(dt, "max", fi.max, "tiny (smallest normal)", fi.tiny, "eps", fi.eps)
+```
+
+Expected output: `tensor(inf, dtype=torch.float16) tensor(70144., dtype=torch.bfloat16)`; then FP32 keeps the update (`False`) while FP16 and BF16 lose it (`True`); then the limits: FP16 max 65504, tiny 6.1e-05, eps 0.000977; BF16 max 3.39e+38, tiny 1.18e-38, eps 0.0078; FP32 max 3.4e+38, tiny 1.18e-38, eps 1.19e-07.
+
+## Trade-offs and comparisons
+
+| | FP32 | FP16 | BF16 | INT8 / INT4 |
+| --- | --- | --- | --- | --- |
+| Range | Huge | Narrow (to 65,504) | Huge | Set by a per-block scale |
+| Precision | High | Medium | Low | Very low, evenly spaced |
+| Training stability | Best | Needs loss scaling | Good with FP32 master weights | Not used for training weights directly |
+| Typical use | Master weights, optimizer states, reductions | Older GPUs, some inference | Default for training and serving | Inference (weights), QLoRA base model |
+
+Mixed precision combines the strengths: 16-bit for the heavy matrix maths, FP32 for the delicate accumulation. See [mixed-precision training](/foundations/numerics/mixed-precision-training/).
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Inf in, NaN out">
+One overflow to infinity in FP16 quickly becomes NaN (for example $\infty-\infty$ inside a softmax). If an FP16 run produces NaN but the BF16 or FP32 run does not, suspect range before you suspect the model code.
+</Callout>
+
+<Callout variant="gotcha" title="Updating 16-bit weights in place">
+Small updates are rounded away when added to BF16 or FP16 weights. Keep FP32 master weights for the optimizer step.
+</Callout>
+
+<Callout variant="gotcha" title="Assuming BF16 everywhere">
+BF16 kernels do not exist on V100 or T4. On those GPUs, `torch.bfloat16` either falls back to slow paths or fails. Check the hardware before picking the dtype.
+</Callout>

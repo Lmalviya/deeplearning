@@ -1,0 +1,291 @@
+---
+title: Mixed-Precision Training
+description: Run the heavy matrix maths in BF16 or FP16 and keep master weights, optimizer states and sensitive reductions in FP32 — faster training with the stability of FP32.
+tags: [numerics, training, systems]
+level: intermediate
+prerequisites: [foundations/numerics/floating-point-formats]
+related: [pretraining/systems/training-memory-budget, foundations/optimization/adam, pretraining/diagnostics/training-instability, pretraining/systems/zero-fsdp]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 7
+sidebar:
+  order: 2
+tldr:
+  - "**Mixed precision** = matmuls and most activations in BF16/FP16 (fast, half the activation memory) + FP32 for master weights, optimizer states, loss and reductions (exact)."
+  - "FP32 **master weights** exist because tiny updates (lr × grad ≈ 10⁻⁶) are rounded away when added to 16-bit weights."
+  - "**FP16** needs **loss scaling**: multiply the loss (e.g. by 2¹⁶) so small gradients do not underflow, unscale before the step, skip steps that overflow. **BF16** needs none."
+  - "Memory is **not** saved on weights and optimizer state: it is still ≈16 bytes/param, so 112 GB for a 7B model with Adam. The savings are activations and speed."
+  - "In PyTorch: `torch.autocast(\"cuda\", dtype=torch.bfloat16)` picks per-op precision; for FP16 add `torch.amp.GradScaler(\"cuda\")`."
+key_formulas:
+  - label: Loss scaling (FP16)
+    tex: g=\frac{1}{S}\,\nabla_\theta\big(S\cdot\mathcal{L}\big),\qquad S\ \text{halved on overflow, grown after N clean steps}
+  - label: Training memory with Adam (bytes per parameter)
+    tex: \underbrace{2}_{\text{bf16 w}}+\underbrace{2}_{\text{bf16 grad}}+\underbrace{4}_{\text{fp32 master}}+\underbrace{8}_{\text{Adam } m,v}=16
+quick_gotchas:
+  - No FP32 master copy → loss looks fine early, then the model stops improving.
+  - FP16 NaN that disappears in FP32 or BF16 is a range problem, not an exploding-gradient problem; clipping alone will not fix it.
+  - Mixed precision does not shrink optimizer memory; use ZeRO/FSDP, 8-bit optimizers or PEFT for that.
+coverage:
+  covered: [definition, motivation, intuition, code, failure-modes, tradeoffs, interview, cost]
+  added: [visual, math, production]
+  thin: []
+sources:
+  - Fine_Tuning/Supplemental/Supp_Floating_Point_Formats.md § Mixed precision, § Memory implications
+  - LLM_Training/Chapter_03/lesson_02.md
+  - Issues_and_Debugging/05_llm_transformer.md § E3 Numerical precision issues
+references:
+  - title: Micikevicius et al. (2018). Mixed Precision Training
+    url: https://arxiv.org/abs/1710.03740
+  - title: Rajbhandari et al. (2020). ZeRO — 16 bytes per parameter for mixed-precision Adam (2 + 2 + 12)
+    url: https://arxiv.org/abs/1910.02054
+  - title: PyTorch docs — Automatic Mixed Precision (torch.autocast, torch.amp.GradScaler)
+    url: https://pytorch.org/docs/stable/amp.html
+  - title: Kalamkar et al. (2019). A Study of BFLOAT16 for Deep Learning Training
+    url: https://arxiv.org/abs/1905.12322
+practice:
+  recall:
+    - q: Which parts of a training step run in 16-bit and which stay in FP32 under mixed precision?
+      a: "16-bit: matrix multiplies and most activations in the forward and backward pass. FP32: master weights, optimizer states (Adam m and v), the optimizer update, the loss and other large reductions, and numerically sensitive ops such as softmax and normalisation statistics."
+    - q: Why keep FP32 master weights at all?
+      a: "Updates are tiny (lr × gradient ≈ 10⁻⁶). The gap between neighbouring BF16 numbers near 0.84 is about 0.004, so adding 10⁻⁶ to a BF16 weight does nothing. Accumulating updates on FP32 weights keeps them."
+    - q: Explain loss scaling and dynamic loss scaling.
+      a: "FP16 cannot represent very small gradients, so multiply the loss by a large factor S before backward; by the chain rule every gradient is S times larger and stays in range. Divide the gradients by S before the optimizer step. Dynamic scaling halves S and skips the step when any gradient is Inf/NaN, and doubles it after many clean steps."
+    - q: How many bytes per parameter does mixed-precision training with Adam use, and how does that compare to pure FP32?
+      a: "About 16: 2 (BF16 weights) + 2 (BF16 grads) + 4 (FP32 master) + 8 (FP32 Adam m, v). Pure FP32 is also 16 (4 + 4 + 8). For a 7B model both are about 112 GB before activations. Mixed precision saves activation memory and time, not weight and optimizer memory."
+  grill:
+    - q: Your teammate says "mixed precision halves our training memory". What do you say?
+      a: "Only the activations. Weights, gradients and optimizer states stay at about 16 bytes per parameter: an FP32 master copy plus FP32 Adam states replace what FP32 training stored. For small batches on big models that state dominates, so total memory barely moves; for long sequences and big batches, activations dominate and the saving is real. To cut state memory use ZeRO/FSDP sharding, 8-bit optimizers or PEFT."
+    - q: When would you still pick FP16 over BF16?
+      a: "On GPUs without BF16 support (V100, T4), and sometimes for inference of models trained in FP16, where FP16's extra 3 mantissa bits give more precision. With FP16 training you must use dynamic loss scaling and keep sensitive ops in FP32."
+    - q: With `torch.autocast` and a model whose parameters are FP32, where are the master weights?
+      a: "The parameters themselves are the FP32 master weights. Autocast casts them to BF16/FP16 on the fly for each eligible op (and caches the casts within a forward pass), gradients are accumulated into FP32 `.grad`, and the optimizer updates the FP32 parameters. Frameworks like Megatron or DeepSpeed instead store BF16 parameters and keep the FP32 master copy inside the optimizer; the bytes per parameter come out the same."
+  breakit:
+    - title: NaN at step 31k in an FP16 run
+      symptoms: "An FP16 fine-tuning run with a hand-written loop and a fixed loss scale of 65,536 suddenly produces NaN loss at step 31,000. Re-running from the last checkpoint in BF16 trains smoothly past that point. The team was about to lower the gradient-clipping threshold."
+      postmortem: "A precision problem, not an optimisation one. With a fixed scale of 2¹⁶, a batch with larger-than-usual gradients overflowed past 65,504 during backward, and the loop had no overflow check, so Inf/NaN reached the weights. Gradient clipping happens after the overflow and cannot save it. Fix: use dynamic loss scaling (`torch.amp.GradScaler`), which skips the overflowing step and halves the scale, or switch to BF16 if the GPU supports it. Confirm with the experiment: same setup in FP32 or BF16 is stable."
+      root_cause: Fixed FP16 loss scale with no overflow detection let a scaled gradient overflow to Inf.
+  runit:
+    - prompt: "A 7B-parameter model is trained with Adam in standard BF16 mixed precision. How many GB do weights, gradients, FP32 master weights and optimizer states take together (ignore activations, 1 GB = 10⁹ B)?"
+      code: |
+        P = 7e9
+        bf16_w, bf16_g, fp32_master, adam_mv = 2, 2, 4, 8     # bytes per parameter
+        per_param = bf16_w + bf16_g + fp32_master + adam_mv
+        print("bytes/param:", per_param)
+        print("pure FP32 for comparison:", (4 + 4 + 8) * P / 1e9, "GB")
+        print(per_param * P / 1e9)
+      answer: 112
+      tolerance: 0.02
+      explain: "16 bytes × 7×10⁹ = 112 GB, exactly the same as pure FP32 training (4 + 4 + 8). The 'mixed precision is about 70 GB' figure in one of my old notes double-counted savings that do not exist."
+  explain:
+    prompt: Explain mixed-precision training and why each piece exists, in two minutes.
+    script: |
+      Mixed precision runs the expensive part of training, the matrix multiplies, in a 16-bit format, and keeps the delicate parts in 32-bit.
+
+      The 16-bit maths is about twice as fast on Tensor Cores and halves the memory for activations. But two things break in 16-bit. First, precision: weight updates are around one in a million, and a BF16 weight cannot change by such a small amount, so we keep an FP32 master copy of the weights and do the optimizer step there, with FP32 Adam states. Second, range, but only for FP16: small gradients underflow to zero, so we multiply the loss by a big factor before backward and divide the gradients afterwards. Dynamic loss scaling lowers the factor and skips the step if anything overflows. BF16 has FP32's range, so it needs no scaling, which is why it is the default on modern GPUs.
+
+      One misconception: it does not halve training memory. Weights, gradients, master copy and Adam states are still about 16 bytes per parameter, 112 GB for a 7B model. The saving is activations and speed.
+changelog:
+  - date: 2026-12-01
+    summary: Merged three notes; corrected the mixed-precision memory table (≈112 GB, not ≈70 GB, for 7B), the "cast is free" claim, GPT-3's precision and the deprecated GradScaler API; added the step-through and memory bars.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Training in FP32 is numerically safe but slow and memory-hungry. Modern GPUs have Tensor Cores that run 16-bit matrix multiplies many times faster than FP32 ones (on an A100, 312 dense TFLOPS for BF16 against 19.5 for plain FP32), and 16-bit activations take half the memory. So you want to train in 16-bit.
+
+But running *everything* in 16-bit breaks training in two ways, both covered on the [floating-point formats](/foundations/numerics/floating-point-formats/) page:
+
+- **Precision.** An update such as $\text{lr}\times g = 10^{-5}\times0.12=1.2\times10^{-6}$ is far smaller than the gap between neighbouring 16-bit numbers near a typical weight, so it is rounded away. Weights stop changing.
+- **Range (FP16 only).** FP16 cannot represent values below about $6\times10^{-8}$ or above 65,504. Small gradients underflow to zero; large activations overflow to infinity and then NaN.
+
+## The key idea
+
+Use each precision where it is safe. Do the **bulk of the arithmetic** (the matrix multiplies that dominate compute) in 16-bit. Keep everything that **accumulates many small numbers** in FP32: the master copy of the weights, the optimizer states, the loss, and reductions such as softmax sums and normalisation statistics. For FP16, add **loss scaling** to keep gradients in range. The result trains as well as FP32 at close to 16-bit speed.
+
+## How it works
+
+### One training step, precision by precision
+
+<Stepper
+	title="A BF16 mixed-precision step"
+	steps={[
+		{ title: 'FP32 master weights', body: 'The optimizer owns an FP32 copy of every weight (4 bytes each). This is the copy that receives updates.' },
+		{ title: 'Cast to BF16 for compute', body: 'Weights are cast to BF16 for the forward pass. This is a **real copy** (2 bytes per parameter), not a free view: either a stored BF16 parameter, or a cast that autocast makes on the fly and caches for the step.' },
+		{ title: 'Forward pass in BF16', body: 'Matrix multiplies run on BF16 Tensor Cores and accumulate their dot products in FP32 inside the hardware. Activations are stored in BF16, which halves activation memory. Softmax, normalisation statistics and the loss are computed in FP32.' },
+		{ title: 'Backward pass', body: 'Gradients flow back through the BF16 activations. With FP16 you would scale the loss first; with BF16 no scaling is needed because its range equals FP32.' },
+		{ title: 'Gradients to FP32', body: 'Gradients are cast (or accumulated) into FP32. Gradient clipping and any all-reduce across GPUs should happen here, on FP32 or carefully accumulated values.' },
+		{ title: 'FP32 optimizer step', body: 'Adam updates its FP32 moments $m, v$ and adds $-\\text{lr}\\cdot\\hat m/(\\sqrt{\\hat v}+\\epsilon)$ to the FP32 master weights. An update of $10^{-6}$ survives here; it would vanish on a BF16 weight.' },
+		{ title: 'Repeat', body: 'Next step: cast the updated master weights to BF16 again. The BF16 weights always lag the master copy by at most one rounding error, never by an accumulated drift.' },
+	]}
+/>
+
+### Which operations stay in FP32
+
+| Component | Precision | Why |
+| --- | --- | --- |
+| Matrix multiplies (most of the FLOPs) | BF16 / FP16 inputs, FP32 accumulation | This is where the speed and memory win comes from |
+| Master weights | FP32 | Small updates must not be rounded away |
+| Optimizer states (Adam $m$, $v$) | FP32 | They are running averages of many small numbers |
+| Loss and large reductions | FP32 | Summing many values in low precision compounds rounding error |
+| Softmax, LayerNorm/RMSNorm statistics | FP32 internally | Exponentials and small-variance divisions are sensitive to range and precision |
+
+You rarely mark these by hand. `torch.autocast` keeps a list of ops that are safe in 16-bit (matmuls, convolutions) and ops that should run in FP32 (softmax, log, norms, losses) and casts accordingly.
+
+### Loss scaling for FP16
+
+Gradients in deep networks are often tiny. Many fall below what FP16 can represent and become zero. The fix uses the chain rule: if you multiply the loss by $S$, every gradient is multiplied by $S$ too.
+
+$$
+g=\frac{1}{S}\,\nabla_\theta\big(S\cdot\mathcal L\big)
+$$
+
+So: scale the loss by $S$ (for example $2^{16}=65{,}536$), run backward (gradients are now $S$ times larger and in range), divide the gradients by $S$ in FP32, then step.
+
+A fixed $S$ is fragile: too small and gradients still underflow, too large and they overflow past 65,504. **Dynamic loss scaling** adapts it. If any gradient is Inf or NaN, skip the optimizer step and halve $S$. After a run of clean steps (2,000 by default in PyTorch), double $S$. Occasional skipped steps are normal; frequent skips mean the scale or a specific op is a problem.
+
+BF16 does not need any of this. Its 8 exponent bits give it FP32's range, so gradients do not underflow. That is the main reason BF16 replaced FP16 for training on hardware that supports it.
+
+<Callout variant="corrected" title="GPT-3 was not trained in BF16" source="Brown et al. (2020): trained on V100 GPUs; Kalamkar et al. (2019) on BF16 hardware">
+My training notes listed BF16 as "used by GPT-3 onward". GPT-3 was trained on NVIDIA V100 GPUs, which have no BF16 support, so it used FP16 mixed precision. BF16 became the standard with TPU-trained models (for example PaLM) and A100-era open models (for example LLaMA). The point that BF16 dominates *modern* LLM training is correct.
+</Callout>
+
+### What mixed precision does and does not save
+
+<Callout variant="corrected" title="Mixed precision does not shrink weight and optimizer memory" source="Rajbhandari et al., 2020 (ZeRO): 2 + 2 + 12 = 16 bytes per parameter">
+My floating-point supplement had a table showing a 7B model needs ~112 GB in FP32 but only "~70 GB" with mixed precision. Its own row values add up to 112 GB: 14 GB BF16 weights + 28 GB FP32 master + 56 GB Adam states + 14 GB BF16 gradients. The standard accounting is **16 bytes per parameter** either way:
+- FP32 training: 4 (weights) + 4 (grads) + 8 (Adam) = 16.
+- Mixed precision: 2 (BF16 weights) + 2 (BF16 grads) + 4 (FP32 master) + 8 (Adam) = 16.
+
+For a 7B model that is **112 GB before activations** in both cases. Mixed precision saves **activation memory** (half) and **time**, not state memory. The same note also called the FP32 → BF16 cast "no memory cost, just a view"; it is a real 2-byte copy.
+</Callout>
+
+<Calculator
+	client:visible
+	title="Training memory: FP32 vs mixed precision vs pure 16-bit"
+	inputs={[
+		{ id: 'P', label: 'Parameters (billions)', min: 0.5, max: 70, step: 0.5, value: 7 },
+		{ id: 'A', label: 'Activation memory in FP32 (GB)', min: 0, max: 120, step: 2, value: 40 },
+	]}
+	bars={{
+		title: 'GB of GPU memory (Adam optimizer)',
+		format: 'gb',
+		limit: { label: 'One 80 GB GPU', expr: '80' },
+		series: [
+			{ label: 'FP32', parts: [{ label: 'Weights', expr: 'P*4' }, { label: 'Gradients', expr: 'P*4' }, { label: 'Adam m, v', expr: 'P*8' }, { label: 'Activations', expr: 'A' }] },
+			{ label: 'Mixed (BF16 + FP32 master)', parts: [{ label: 'Weights', expr: 'P*2' }, { label: 'Gradients', expr: 'P*2' }, { label: 'FP32 master', expr: 'P*4' }, { label: 'Adam m, v', expr: 'P*8' }, { label: 'Activations', expr: 'A/2' }] },
+			{ label: 'Pure BF16 (unstable)', parts: [{ label: 'Weights', expr: 'P*2' }, { label: 'Gradients', expr: 'P*2' }, { label: 'Adam m, v', expr: 'P*4' }, { label: 'Activations', expr: 'A/2' }] },
+		],
+	}}
+	caption="Weight-related memory is 16 bytes per parameter for both FP32 and mixed precision; only activations halve. Pure BF16 storage is smaller but loses small updates. Getting a 7B model under 80 GB needs sharding (ZeRO/FSDP), 8-bit optimizers or PEFT."
+/>
+
+## A worked example
+
+A weight $w=0.842531$, learning rate $10^{-5}$, gradient $0.12$, so the update is $1.2\times10^{-6}$.
+
+- **On a BF16 weight.** BF16 stores $w$ as 0.84375; its neighbours are $2^{-8}\approx0.0039$ apart. The update is 0.0003 of that gap, so $0.84375+1.2\times10^{-6}$ rounds back to 0.84375. After 10,000 such steps the weight has not moved at all.
+- **On an FP32 master weight.** The FP32 gap near 0.84 is $2^{-24}\approx6\times10^{-8}$. The update is 20 gaps and is kept. After 10,000 steps the weight has moved by $0.012$, as intended.
+
+This is the whole case for master weights: across a full run, thousands of small updates add up to large, important changes, and 16-bit storage throws every one of them away.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**When is an update lost?** Adding $\Delta$ to $w$ in a format with $m$ mantissa bits changes nothing when $|\Delta|<\tfrac12\,\text{ulp}(w)=2^{\lfloor\log_2|w|\rfloor-m-1}$, so roughly when $|\Delta|/|w|<2^{-(m+1)}$. For BF16 that ratio is $2^{-8}\approx0.4\%$. With learning rates around $10^{-5}$–$10^{-4}$ and Adam's normalised step close to the learning rate, relative updates are around $10^{-5}$–$10^{-4}$ of typical weights, well below 0.4%. So most BF16-stored updates would be lost.
+
+**Why loss scaling is exact.** Backpropagation is linear in the upstream gradient, so $\nabla(S\mathcal L)=S\nabla\mathcal L$ exactly (in real arithmetic). Dividing by $S$ in FP32 recovers the true gradient without introducing bias; scaling only changes which values are representable along the way.
+</TabItem>
+<TabItem label="🧠 Intuition">
+A mixed-precision step is like a bookkeeper who estimates quickly on a pocket calculator (16-bit) but records every transaction in the ledger to the cent (FP32). The quick estimates are fine because a slightly rough gradient still points the right way. The ledger must be exact because thousands of tiny entries add up.
+</TabItem>
+<TabItem label="💾 Cost">
+- **Speed:** 16-bit Tensor Core throughput is about 2× TF32 and 16× plain FP32 on an A100. End-to-end training is typically 2–3× faster than FP32, since not everything is a matmul.
+- **Activations:** halved, which is often the difference between fitting a batch or not at long sequence lengths.
+- **State:** unchanged at about 16 bytes per parameter (7B → 112 GB, 70B → 1.12 TB). Reduce it with [ZeRO/FSDP](/pretraining/systems/zero-fsdp/), 8-bit optimizers, or by training only a small adapter ([PEFT](/fine-tuning/peft/peft-overview/)).
+</TabItem>
+<TabItem label="🏭 Production">
+- Default to **BF16 autocast** on Ampere or newer; no scaler needed.
+- Use **FP16 + `torch.amp.GradScaler("cuda")`** only on V100/T4-class GPUs. Watch the number of skipped steps.
+- Keep the loss computation in FP32 (autocast does this) and compute cross-entropy on FP32 logits for large vocabularies.
+- Frameworks: DeepSpeed and Megatron keep BF16 params plus an FP32 master copy in the optimizer; FSDP has a `MixedPrecision` policy for parameter, reduce and buffer dtypes. Reduce gradients in FP32 when you can.
+- FP8 training (H100 and newer, Transformer Engine) pushes the same idea further with per-tensor scaling; see [FP8](/foundations/numerics/fp8/).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Walk me through mixed-precision training."** Matmuls and activations in BF16 for speed and memory; master weights, Adam states, loss and reductions in FP32 for accuracy; FP16 additionally needs dynamic loss scaling because its range is too narrow for small gradients. BF16 avoids that because it has FP32's exponent range.
+
+**"Why can't you just store the weights in BF16?"** Updates are around $10^{-6}$ while BF16's spacing near a typical weight is around $10^{-3}$, so updates round to nothing. The model silently stops learning.
+
+**"Training is stable in BF16 but NaN in FP16 — diagnosis?"** A range problem specific to FP16: an overflow in activations or in scaled gradients. Not an optimisation bug, so lowering the clip threshold will not fix it; use dynamic loss scaling, FP32 for sensitive ops, or BF16.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+model = model.cuda()                       # parameters stay FP32: they ARE the master weights
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+
+# BF16: no scaler needed
+for batch in dataloader:
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        logits = model(batch["input_ids"])
+        loss = causal_lm_loss(logits, batch["input_ids"])   # autocast keeps the loss in FP32
+    loss.backward()                         # .grad accumulates in FP32
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+# FP16: dynamic loss scaling
+scaler = torch.amp.GradScaler("cuda")      # torch.cuda.amp.GradScaler() is the deprecated spelling
+for batch in dataloader:
+    with torch.autocast(device_type="cuda", dtype=torch.float16):
+        loss = causal_lm_loss(model(batch["input_ids"]), batch["input_ids"])
+    scaler.scale(loss).backward()
+    scaler.unscale_(optimizer)              # unscale BEFORE clipping, or you clip scaled gradients
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    scaler.step(optimizer)                  # skips the step if any gradient is Inf/NaN
+    scaler.update()                         # halves the scale after an overflow, grows it otherwise
+    optimizer.zero_grad(set_to_none=True)
+```
+
+<Callout variant="updated" title="GradScaler moved to torch.amp" source="PyTorch AMP docs (torch.amp.GradScaler)">
+My notes used `torch.cuda.amp.GradScaler()`. Current PyTorch spells it `torch.amp.GradScaler("cuda")`; the old name still works but is deprecated. I also added the `unscale_` call before gradient clipping, which my notes left out: without it you clip the *scaled* gradients, so the threshold is effectively divided by the scale.
+</Callout>
+
+## Trade-offs and comparisons
+
+| Setup | Speed | Memory | Stability | When |
+| --- | --- | --- | --- | --- |
+| Pure FP32 | Slow | 16 B/param + full activations | Best | Debugging, tiny models |
+| FP16 mixed + dynamic loss scaling | Fast | 16 B/param + half activations | Good, needs care | GPUs without BF16 |
+| BF16 mixed | Fast | 16 B/param + half activations | Good | **Default** on Ampere+ |
+| Pure BF16 storage, no master copy | Fast | ~8 B/param | Loses small updates | Only with stochastic rounding or Kahan summation |
+| FP8 (Transformer Engine) | Fastest | Lower activations | Needs per-tensor scaling | H100+ large-scale pretraining |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Missing FP32 master weights in a hand-written loop">
+Loss falls normally at first, then the model plateaus below the FP32 baseline. No NaNs, nothing obviously wrong. Check that the optimizer updates FP32 weights.
+</Callout>
+
+<Callout variant="gotcha" title="Treating an FP16 NaN as an exploding gradient">
+If the same setup is stable in FP32 or BF16, the NaN is a range problem. More aggressive gradient clipping will not fix it, because the overflow happens before clipping. Re-run in FP32 for a short test to confirm, then use dynamic loss scaling, keep softmax and norms in FP32, or switch to BF16.
+</Callout>
+
+<Callout variant="gotcha" title="Clipping scaled gradients">
+With FP16 and a GradScaler, call `scaler.unscale_(optimizer)` before `clip_grad_norm_`. Otherwise the clip threshold applies to gradients that are thousands of times too large.
+</Callout>
+
+<Callout variant="gotcha" title="Expecting a memory miracle">
+Mixed precision halves activations, not optimizer state. A 7B model with Adam still needs about 112 GB of state.
+</Callout>

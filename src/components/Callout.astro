@@ -1,26 +1,49 @@
 ---
 /**
  * <Callout variant="gotcha" title="Mask before softmax">…</Callout>
- * Variants: note | tip | gotcha | formula. Gotcha and formula callouts stay
- * visible in Quick Revise mode.
+ *
+ * Variants
+ *   note | tip | gotcha | formula       teaching callouts
+ *   corrected   ✎ Corrected: my notes said X, the right answer is Y (always give `source`)
+ *   conflict    ⚖ Resolved conflict: two notes disagreed, this is the correct version
+ *   updated     ↻ Updated practice: outdated advice replaced by current best practice
+ *   verify      ❓ Needs verification: not confident, check before relying on it
+ *
+ * gotcha, formula, corrected, conflict, updated and verify stay visible in
+ * Quick Revise and are collected on the Gotcha Log page.
  */
 interface Props {
-	variant?: 'note' | 'tip' | 'gotcha' | 'formula';
+	variant?: 'note' | 'tip' | 'gotcha' | 'formula' | 'corrected' | 'conflict' | 'updated' | 'verify';
 	title?: string;
+	/** Paper / doc the correction is based on. */
+	source?: string;
 }
-const { variant = 'note', title } = Astro.props;
-const defaults = { note: 'Note', tip: 'Tip', gotcha: 'Gotcha', formula: 'Key formula' } as const;
-const keep = variant === 'gotcha' || variant === 'formula';
+const { variant = 'note', title, source } = Astro.props;
+const defaults = {
+	note: 'Note',
+	tip: 'Tip',
+	gotcha: 'Gotcha',
+	formula: 'Key formula',
+	corrected: '✎ Corrected',
+	conflict: '⚖ Resolved conflict',
+	updated: '↻ Updated practice',
+	verify: '❓ Needs verification',
+} as const;
+const keep = variant !== 'note' && variant !== 'tip';
 const icons: Record<string, string> = {
 	note: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/>',
 	tip: '<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.2 1 2V16h5.2v-.2c0-.8.4-1.5 1-2A6 6 0 0 0 12 3Z"/>',
 	gotcha: '<path d="M12 3.5 2.8 19.5h18.4L12 3.5Z"/><path d="M12 10v4.5M12 17.2v.01"/>',
 	formula: '<path d="M17 5H7l5.5 7L7 19h10"/>',
+	corrected: '<path d="M4 20h4L19 9l-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/>',
+	conflict: '<path d="M12 4v16M7 20h10M5 8h14"/><path d="m5 8-2.5 6a3 3 0 0 0 5 0L5 8ZM19 8l-2.5 6a3 3 0 0 0 5 0L19 8Z"/>',
+	updated: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>',
+	verify: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.3 2.4c-.5.2-.8.7-.8 1.2v.4M12 16.5v.01"/>',
 };
 const label = title ?? defaults[variant];
 ---
 
-<aside class={`callout callout-${variant}`} data-qr-keep={keep ? '' : undefined} aria-label={label}>
+<aside class={`callout callout-${variant}`} data-qr-keep={keep ? '' : undefined} aria-label={`${defaults[variant]}: ${label}`}>
 	<div class="callout-head">
 		<svg
 			class="callout-icon"
@@ -39,4 +62,5 @@ const label = title ?? defaults[variant];
 		{title && <span class="callout-title">{title}</span>}
 	</div>
 	<div class="callout-body"><slot /></div>
+	{source && <p class="callout-source">Source: {source}</p>}
 </aside>

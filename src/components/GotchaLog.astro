@@ -1,0 +1,6 @@
+---
+import GotchaLog from './GotchaLog';
+import { withBase } from '../data/notes';
+---
+
+<GotchaLog client:load src={withBase('/gotchas.json')} />
