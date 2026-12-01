@@ -11,10 +11,10 @@ review_interval_days: 7
 sidebar:
   order: 3
 tldr:
-  - A stack of blocks, each `x + MHA(LN(x))` followed by `x + FFN(LN(x))` (pre-LN form).
-  - No recurrence, so positions must be injected (sinusoidal, learned, RoPE or ALiBi).
+  - "A stack of blocks, each `x + MHA(LN(x))` followed by `x + FFN(LN(x))` (pre-LN form)."
+  - "No recurrence, so positions must be injected (sinusoidal, learned, RoPE or ALiBi)."
   - "Encoder: bidirectional self-attention. Decoder: causal self-attention, plus cross-attention when there is an encoder."
-  - Cost is dominated by attention's $O(n^2 d)$ for long inputs and by the FFN's $O(n d^2)$ for short ones.
+  - "Cost is dominated by attention's $O(n^2 d)$ for long inputs and by the FFN's $O(n d^2)$ for short ones."
 ---
 
 import RelatedTopics from '../../../../components/RelatedTopics.astro';

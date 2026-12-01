@@ -1,0 +1,94 @@
+---
+title: Activation Functions
+description: The non-linearity between linear layers — sigmoid, tanh, ReLU and its variants, GELU and Swish — and what each one does to gradients.
+tags: [architecture, activations, basics]
+level: beginner
+prerequisites: []
+related: [foundations/building-blocks/swiglu, foundations/optimization/vanishing-exploding-gradients, foundations/optimization/weight-initialization]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 21
+stub: true
+sidebar:
+  order: 2
+tldr:
+  - "Without a non-linearity, any stack of linear layers collapses into one linear map. Activations are what make depth useful."
+  - "**Sigmoid/tanh** saturate: gradients vanish for large |x|. Sigmoid's gradient is at most 0.25."
+  - "**ReLU** max(0, x): cheap, gradient 1 for x > 0, but units stuck at x < 0 get zero gradient ('dying ReLU'). **Leaky ReLU / ELU** keep a small negative slope."
+  - "**GELU** x·Φ(x) (BERT, GPT-2) and **Swish/SiLU** x·σ(x) are smooth and slightly non-monotonic; Swish is the gate inside SwiGLU (LLaMA)."
+key_formulas:
+  - label: GELU and Swish (SiLU)
+    tex: \mathrm{GELU}(x)=x\,\Phi(x),\qquad \mathrm{Swish}(x)=x\,\sigma(x)
+quick_gotchas:
+  - "Dying ReLU is usually caused by a too-high learning rate or a big negative bias; fix with a lower LR, better init or Leaky ReLU."
+  - "Sigmoid outputs are never zero-centred, which slows learning in the next layer; tanh is centred."
+coverage:
+  covered: [definition]
+  added: [motivation, visual, tradeoffs, failure-modes]
+  thin: [math, code]
+sources:
+  - deep_learning_topics_index.md § 1 Neural Building Blocks (topic list)
+  - llm_basic/06_llm_architecture_comparision.ipynb § Why activation functions matter in FFN layers, § Comparison ReLU → GELU → GLU → SwiGLU
+references:
+  - title: Nair & Hinton (2010). Rectified Linear Units Improve Restricted Boltzmann Machines
+  - title: Hendrycks & Gimpel (2016). Gaussian Error Linear Units (GELUs)
+    url: https://arxiv.org/abs/1606.08415
+  - title: Ramachandran, Zoph & Le (2017). Searching for Activation Functions
+    url: https://arxiv.org/abs/1710.05941
+practice:
+  recall:
+    - q: Why do neural networks need non-linear activation functions?
+      a: "Composing linear maps gives a linear map: $W_2(W_1x)=(W_2W_1)x$. Without non-linearities a deep network is no more expressive than a single linear layer."
+    - q: What is the 'dying ReLU' problem?
+      a: "A ReLU unit whose input is negative for every example outputs 0 and has gradient 0, so its incoming weights never update again. Common causes: too-high learning rate, large negative bias. Fixes: lower LR, careful init, Leaky ReLU/ELU/GELU."
+    - q: What is the maximum gradient of the sigmoid, and why does it matter?
+      a: "0.25, at x = 0. Through many sigmoid layers gradients shrink by at least 4× per layer, one cause of vanishing gradients in deep networks."
+changelog:
+  - date: 2026-12-01
+    summary: New stub built from the topic index and the activation comparison in the architecture notebook.
+    sections: []
+---
+
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+
+<Added>
+A short page for a peripheral concept. My notes list activation functions in the topic index and compare ReLU, GELU and Swish only as a lead-in to SwiGLU.
+</Added>
+
+## What it is
+
+An activation function is the non-linear function applied between linear layers. A linear layer followed by another linear layer is still linear, $W_2(W_1x)=(W_2W_1)x$, so without activations a 100-layer network could only learn what a single layer can. The activation is where the network's ability to model curved, complex relationships comes from.
+
+<FunctionPlot
+	client:visible
+	x={[-4, 4]}
+	y={[-1.5, 4]}
+	xLabel="x"
+	yLabel="activation(x)"
+	params={[{ id: 'a', label: 'Leaky ReLU negative slope', min: 0, max: 0.3, step: 0.01, value: 0.05 }]}
+	curves={[
+		{ label: 'Sigmoid', expr: '1/(1+exp(-x))' },
+		{ label: 'Tanh', expr: 'tanh(x)' },
+		{ label: 'ReLU', expr: 'max(0, x)' },
+		{ label: 'Leaky ReLU', expr: 'x > 0 ? x : a*x' },
+		{ label: 'GELU', expr: '0.5*x*(1+tanh(sqrt(2/PI)*(x+0.044715*x*x*x)))' },
+		{ label: 'Swish / SiLU', expr: 'x/(1+exp(-x))' },
+	]}
+	caption="Sigmoid and tanh flatten out on both sides, which is why their gradients vanish. ReLU is flat for every negative input. GELU and Swish are smooth near zero and dip slightly below zero."
+/>
+
+## The main families
+
+| Activation | Formula | Gradient behaviour | Typical use |
+| --- | --- | --- | --- |
+| Sigmoid | $1/(1+e^{-x})$ | At most 0.25; vanishes for large $\lvert x\rvert$ | Output gates, binary probabilities |
+| Tanh | $\tanh x$ | At most 1; vanishes for large $\lvert x\rvert$ | RNN/LSTM cells |
+| ReLU | $\max(0,x)$ | 1 for $x>0$, 0 for $x<0$ | CNNs, original Transformer |
+| Leaky ReLU / ELU | small slope or $\alpha(e^x-1)$ for $x<0$ | Never exactly 0 | When dying ReLU is a problem |
+| GELU | $x\,\Phi(x)$ | Smooth, slightly negative dip | BERT, GPT-2, ViT |
+| Swish / SiLU | $x\,\sigma(x)$ | Smooth, unbounded above | Gate inside [SwiGLU](/foundations/building-blocks/swiglu/) |
+
+## Why it matters
+
+The activation decides how gradients flow backward. Saturating functions (sigmoid, tanh) shrink gradients in deep stacks, which is one source of [vanishing gradients](/foundations/optimization/vanishing-exploding-gradients/). ReLU fixed that for positive inputs but can leave units permanently "dead". Modern LLMs mostly use gated variants such as SwiGLU, which add an input-dependent gate on top of a smooth activation.

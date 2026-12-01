@@ -1,0 +1,311 @@
+---
+title: Class Imbalance (Weighted and Focal Loss)
+description: When one class dominates, models learn to ignore the rare one. How to spot it, and how class weights, resampling, focal loss and better metrics fix it.
+tags: [losses, data, evaluation]
+level: intermediate
+prerequisites: [foundations/losses/cross-entropy, evaluation/training-metrics/classification-metrics]
+related: [foundations/losses/dice-iou-loss, debugging/data/label-noise]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 4
+tldr:
+  - "With 99 negatives per positive, always predicting 'negative' scores 99% accuracy. The loss gives the rare class almost no gradient, so the model may never learn it."
+  - "**Diagnose** with per-class precision/recall and the confusion matrix, never aggregate accuracy. If recall falls with class frequency, imbalance is the cause."
+  - "**Class weights**: multiply each example's loss by $w_c$. Inverse frequency, sklearn's balanced $n/(C\\cdot n_c)$, or the effective number $(1-\\beta)/(1-\\beta^{n_c})$ (Cui et al., 2019). Binary: `pos_weight = n_neg / n_pos`."
+  - "**Focal loss** $-\\alpha_t(1-p_t)^\\gamma\\log p_t$ down-weights *easy* examples dynamically: at $p_t=0.9$, γ = 2 cuts the loss 100×. Weights fix class frequency; focal fixes easy-vs-hard."
+  - "Also: resample (oversample rare / undersample common), move the decision threshold, and report PR-AUC."
+key_formulas:
+  - label: Focal loss
+    tex: \mathrm{FL}(p_t)=-\alpha_t\,(1-p_t)^{\gamma}\log p_t
+  - label: Class-balanced weight from the effective number of samples
+    tex: w_c=\frac{1-\beta}{1-\beta^{n_c}},\qquad \beta\in[0,1)
+quick_gotchas:
+  - Weighting or resampling shifts predicted probabilities; recalibrate or re-pick the threshold afterwards.
+  - Oversampling duplicates rare examples and can overfit them; check minority validation performance.
+  - Do not conclude "the model cannot learn this class" before trying reweighting or resampling.
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual, intuition, production]
+  thin: []
+sources:
+  - re/Loss_functions/Chapter_2.md § 6 Weighted loss, § 7 Focal loss, § 9 decision tree, § 11 (interview questions)
+  - Issues_and_Debugging/02_data.md § B2 Class imbalance
+references:
+  - title: Lin et al. (2017). Focal Loss for Dense Object Detection (RetinaNet)
+    url: https://arxiv.org/abs/1708.02002
+  - title: Cui et al. (2019). Class-Balanced Loss Based on Effective Number of Samples
+    url: https://arxiv.org/abs/1901.05555
+  - title: Chawla et al. (2002). SMOTE — Synthetic Minority Over-sampling Technique
+    url: https://arxiv.org/abs/1106.1813
+  - title: Menon et al. (2021). Long-tail learning via logit adjustment
+    url: https://arxiv.org/abs/2007.07314
+  - title: Saito & Rehmsmeier (2015). The Precision-Recall Plot Is More Informative than the ROC Plot on Imbalanced Datasets
+    url: https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0118432
+practice:
+  recall:
+    - q: How do you diagnose that class imbalance is hurting a model?
+      a: "Break metrics down per class (precision, recall, F1, confusion matrix). High aggregate accuracy with very low minority recall, and performance that tracks class frequency, confirms it."
+    - q: Give three ways to set class weights.
+      a: "Inverse frequency $1/n_c$; sklearn-balanced $n/(C\\cdot n_c)$; effective number of samples $(1-\\beta)/(1-\\beta^{n_c})$ (Cui et al., 2019), which grows less than linearly because extra samples of a class overlap."
+    - q: Write focal loss and explain γ and α.
+      a: "$-\\alpha_t(1-p_t)^\\gamma\\log p_t$. γ ≥ 0 down-weights easy examples (high $p_t$); γ = 0 is plain CE, γ = 2 is the paper's default. α balances the positive and negative classes. They fix different problems: γ the easy/hard imbalance, α the class-frequency imbalance."
+    - q: Why is accuracy a bad metric under heavy imbalance, and what do you use instead?
+      a: "A constant majority prediction gets accuracy equal to the majority share (99% on a 1:99 split). Use per-class recall and precision, F1, balanced accuracy, and PR-AUC, which is more informative than ROC-AUC when positives are rare."
+  grill:
+    - q: You have 1,000 positives and 100,000 negatives. Walk me through your plan.
+      a: "Baseline with BCEWithLogitsLoss and pos_weight = 100; evaluate on PR-AUC and recall at the precision the product needs, on a validation set with the real class ratio. If many negatives are trivially easy, try focal loss (γ = 2, tune α). Consider undersampling negatives for speed. Finally pick the decision threshold on validation data and recalibrate probabilities if they are consumed downstream."
+    - q: In RetinaNet, α = 0.25 for positives — less weight on the rare class. Why?
+      a: "Focal loss's γ term already removes most of the loss from the huge number of easy negatives. After that, positives would dominate, so the best α for positives turned out to be below 0.5. It shows α and γ interact and must be tuned together."
+  breakit:
+    - title: 99.4% accurate fraud model catches nothing
+      symptoms: "A fraud classifier reports 99.4% validation accuracy. In production, fraud analysts see almost no alerts. Fraud is 0.6% of transactions."
+      postmortem: "The model learned to predict 'legitimate' for nearly everything; accuracy equalled the majority share. Per-class recall on fraud was about 3%. The loss gave fraud cases almost no weight, and model selection used accuracy. Fix: class weights or focal loss, select models by PR-AUC or recall at a fixed precision, tune the decision threshold for the alert budget, and monitor per-class metrics."
+      root_cause: Extreme class imbalance plus accuracy-based model selection.
+  runit:
+    - prompt: "Focal loss with γ = 2: by what factor is the loss of an easy example with $p_t = 0.9$ reduced compared with plain cross-entropy?"
+      code: |
+        import math
+        for pt in (0.9, 0.5, 0.1):
+            ce = -math.log(pt)
+            fl = (1 - pt) ** 2 * ce
+            print(f"p_t={pt}: CE={ce:.4f} FL={fl:.4f} factor={ce/fl:.1f}x")
+        print(round(1 / (1 - 0.9) ** 2))
+      answer: 100
+      tolerance: 0.01
+      explain: "(1 − 0.9)² = 0.01, so the loss is 100× smaller. A hard example with p_t = 0.1 keeps 81% of its loss. Training focuses on the examples it gets wrong."
+  explain:
+    prompt: Explain how to handle a heavily imbalanced classification problem, in two minutes.
+    script: |
+      First, notice it. Aggregate accuracy hides imbalance: predicting the majority class on a 1:99 split is 99% accurate and useless. Look at per-class recall and precision, the confusion matrix and PR-AUC.
+
+      Then fix the training signal. The simplest lever is class weights, for example pos_weight equal to the ratio of negatives to positives, so mistakes on the rare class cost more. You can also resample: oversample the rare class or undersample the common one. Focal loss goes further: it multiplies the loss by one minus the predicted probability of the true class, raised to gamma, so examples the model already gets right contribute almost nothing and the gradient goes to the hard ones. Weights fix how often a class appears; focal loss fixes how easy its examples are. They combine well.
+
+      Finally, decide at the end: pick the decision threshold on a validation set with the real class ratio, and recalibrate the probabilities if anyone uses them as probabilities, because weighting and resampling distort them.
+changelog:
+  - date: 2026-12-01
+    summary: Merged the weighted-loss and focal-loss sections with debugging chapter B2; corrected the effective-number citation; added focal and weight calculators, threshold moving and PR-AUC.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Real datasets are rarely balanced. Fraud is 0.1% of transactions, a disease shows up in 5% of scans, and in object detection almost every candidate box is background. With standard cross-entropy, every example counts equally, so the common class contributes almost all of the gradient. The model can reach low loss and high accuracy by leaning towards the majority class, without ever learning to recognise the rare one. And because aggregate accuracy looks excellent, nobody notices.
+
+## The key idea
+
+Change what the optimisation pays attention to, and change how you judge the result. During training, make rare-class mistakes more expensive (**class weights**, **resampling**) or make easy, already-solved examples cheaper (**focal loss**). During evaluation, use **per-class** metrics and choose the decision threshold deliberately.
+
+## How it works
+
+### Diagnosing it
+
+My debugging notes are clear on the order of operations: before concluding "the model cannot learn this class", check whether the class just never gets enough gradient.
+
+<Mermaid
+	client:visible
+	caption="Confirm imbalance before changing the architecture."
+	chart={`flowchart TD
+    A["High aggregate accuracy,<br/>users report misses"] --> B["Per-class precision / recall<br/>and confusion matrix"]
+    B --> C{"Minority recall much worse,<br/>and errors go INTO the majority class?"}
+    C -- Yes --> D{"Does performance track<br/>class frequency?"}
+    D -- Yes --> E["Imbalance confirmed:<br/>reweight / resample / focal loss"]
+    D -- No --> F["Class may be intrinsically hard:<br/>check labels and features"]
+    C -- No --> F`}
+/>
+
+The **confirming experiment** compares per-class performance with class frequency. If the rarest classes are the worst ones, and their errors land in the majority class, imbalance is the driver. If a rare class does fine and a common one does badly, the problem is something else (label noise, missing features).
+
+### Class weights
+
+Multiply each example's loss by a weight for its class:
+
+$$
+\mathcal L=-\frac1n\sum_{i}w_{y_i}\log\hat y_{i,y_i}
+$$
+
+Common choices:
+
+- **Inverse frequency:** $w_c=1/n_c$.
+- **Balanced (sklearn):** $w_c=\dfrac{n}{C\cdot n_c}$, so a perfectly balanced dataset gets weight 1 everywhere.
+- **Effective number of samples:** $w_c=\dfrac{1-\beta}{1-\beta^{n_c}}$ with $\beta$ close to 1 (e.g. 0.999). The idea: extra examples of a class overlap with ones you already have, so their value grows less than linearly. For small $n_c$ this behaves like inverse frequency; for large $n_c$ it saturates.
+
+<Callout variant="corrected" title="The effective-number weighting is by Cui et al., not He et al." source="Cui, Jia, Lin, Song & Belongie (2019), CVPR: Class-Balanced Loss Based on Effective Number of Samples">
+My notes attributed the effective-number formula to "He et al., 2019". The paper is by Cui et al. (2019).
+</Callout>
+
+<Calculator
+	client:visible
+	title="Class weights for a binary problem"
+	inputs={[
+		{ id: 'neg', label: 'Negatives n₀', min: 100, max: 1000000, value: 100000, log: true },
+		{ id: 'pos', label: 'Positives n₁', min: 10, max: 100000, value: 1000, log: true },
+		{ id: 'b', label: 'β (effective number)', min: 0.9, max: 0.9999, step: 0.0001, value: 0.999 },
+	]}
+	outputs={[
+		{ label: 'pos_weight = n₀ / n₁', expr: 'neg/pos', digits: 1, main: true },
+		{ label: 'Balanced weight, positive class', expr: '(neg+pos)/(2*pos)', digits: 2 },
+		{ label: 'Balanced weight, negative class', expr: '(neg+pos)/(2*neg)', digits: 3 },
+		{ label: 'Effective-number ratio w₁ / w₀', expr: '((1-b)/(1-pow(b,pos)))/((1-b)/(1-pow(b,neg)))', digits: 2 },
+	]}
+	caption="With 1,000 vs 100,000 and β = 0.999, inverse frequency says 'weight positives 100×' but the effective number says only about 1.6×: once a class has a few thousand examples, more of them add little new information."
+/>
+
+In PyTorch: `nn.BCEWithLogitsLoss(pos_weight=torch.tensor([n_neg / n_pos]))` for binary or multi-label, `nn.CrossEntropyLoss(weight=class_weights)` for multi-class.
+
+### Resampling
+
+| Approach | Pros | Cons |
+| --- | --- | --- |
+| Weighted loss | No data duplication, one line of code | Adjusts the loss only; very large weights make training noisy |
+| Oversample the minority | The model sees rare cases more often | Repeats the same examples, can overfit them |
+| Undersample the majority | Faster training | Throws away majority information |
+| SMOTE (synthetic points) | More minority variety | Interpolated points can be unrealistic, esp. for text/images |
+
+A practical default from my notes: start with a weighted loss; if that is not enough, add oversampling.
+
+### Focal loss: easy vs hard, not common vs rare
+
+Weights are static: every example of a class gets the same boost, whether the model already handles it or not. But even within a class, most examples can be **easy**. In object detection, RetinaNet evaluates about 100,000 candidate boxes per image; nearly all are obvious background. Each contributes a little loss, and together they drown the few hard examples.
+
+**Focal loss** (Lin et al., 2017) scales the cross-entropy by how wrong the model still is:
+
+$$
+\mathrm{FL}(p_t)=-\alpha_t\,(1-p_t)^{\gamma}\log p_t,\qquad p_t=\begin{cases}\hat y & y=1\\ 1-\hat y & y=0\end{cases}
+$$
+
+$p_t$ is the probability the model gives the true class. With $\gamma=2$:
+
+| Example | $p_t$ | Modulating factor $(1-p_t)^2$ | Effect |
+| --- | --- | --- | --- |
+| Easy | 0.9 | 0.01 | loss cut 100× |
+| Uncertain | 0.5 | 0.25 | loss cut 4× |
+| Hard | 0.1 | 0.81 | loss nearly unchanged |
+
+$\gamma=0$ is plain cross-entropy; larger γ focuses harder. **α** additionally balances the two classes. In RetinaNet the best setting was $\gamma=2$ with $\alpha=0.25$ for positives: γ already removes so much loss from easy negatives that positives needed *less* than half the weight. α and γ interact and should be tuned together.
+
+<FunctionPlot
+	client:visible
+	title="Focal loss vs. probability of the true class"
+	x={[0.01, 1]}
+	y={[0, 4]}
+	xLabel="p_t (probability given to the true class)"
+	yLabel="loss"
+	params={[{ id: 'g', label: 'γ (focusing)', min: 0, max: 5, step: 0.1, value: 2 }]}
+	curves={[
+		{ label: 'Cross-entropy (γ = 0)', expr: '-log(x)' },
+		{ label: 'Focal loss (your γ)', expr: '-pow(1-x, g)*log(x)' },
+		{ label: 'Focal γ = 0.5', expr: '-pow(1-x, 0.5)*log(x)', dash: true, hidden: true },
+		{ label: 'Focal γ = 5', expr: '-pow(1-x, 5)*log(x)', dash: true, hidden: true },
+	]}
+	caption="To the right (easy, well-classified examples) focal loss is nearly zero; to the left (hard examples) it stays close to cross-entropy. Raise γ to push more of the training signal onto the hard cases."
+/>
+
+| | Weighted loss | Focal loss |
+| --- | --- | --- |
+| Fixes | Class-frequency imbalance (static) | Easy/hard imbalance (dynamic) |
+| Weight depends on | The class | The model's current confidence on that example |
+| Combine? | Yes: α (class balance) + γ (hard-example focus) | |
+
+<Added>
+### Thresholds, calibration and logit adjustment
+
+Training changes are only half the job. A classifier outputs a score; *you* choose the threshold that turns it into a decision. Under heavy imbalance the default 0.5 is rarely right. Pick the threshold on a validation set that has the real class ratio, using the precision/recall trade-off the product needs (for example, "at most 200 alerts per day").
+
+Reweighting and resampling also **distort predicted probabilities**: a model trained with `pos_weight=100` over-predicts the positive class. If downstream code treats outputs as probabilities, recalibrate (Platt scaling or isotonic regression) on unweighted validation data. **Logit adjustment** (Menon et al., 2021) is a principled alternative for long-tailed data: subtract $\tau\log\pi_c$ (the log class prior) from the logits, either in the loss during training or at prediction time.
+</Added>
+
+## A worked example
+
+1,000 positives, 100,000 negatives.
+
+1. **Baseline**: plain BCE. Accuracy 99.0%, positive recall 4%. The aggregate number is meaningless.
+2. **pos_weight = 100**: each positive now counts like 100 negatives in the loss. Recall jumps, precision drops, and the outputs are no longer calibrated probabilities.
+3. **Focal loss** (γ = 2, α tuned): most of the 100,000 easy negatives contribute almost nothing, so the gradient comes from hard negatives and positives.
+4. **Decide**: choose the threshold that gives the precision the business can afford, and report PR-AUC plus recall at that precision.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Weights shift the decision boundary.** Training BCE with positive weight $w$ makes the optimal output $\hat y^*=\frac{w\,p}{w\,p+(1-p)}$ where $p$ is the true probability. Reweighting is equivalent to changing the prior: the model predicts positive more often, by design.
+
+**Focal loss gradient.** $\frac{\partial\mathrm{FL}}{\partial\log p_t}=-(1-p_t)^\gamma+\gamma\,p_t(1-p_t)^{\gamma-1}\log p_t$: both terms vanish as $p_t\to1$, so easy examples stop pulling.
+</TabItem>
+<TabItem label="🧠 Intuition">
+A teacher grading 100 easy questions and 1 hard one: plain cross-entropy spends almost all its feedback on the easy ones because there are so many. Class weights say "the rare topic matters more". Focal loss says "stop giving feedback on questions the student already gets right".
+</TabItem>
+<TabItem label="🏭 Production">
+- Fraud, abuse and anomaly detection: weighted loss or focal loss, PR-AUC for selection, threshold tuned to the review budget.
+- Dense detection and segmentation: focal loss (RetinaNet) and Dice loss (see [Dice and IoU loss](/foundations/losses/dice-iou-loss/)).
+- LLM fine-tuning for classification: check label distribution of the fine-tuning set; balance or weight it, and evaluate per class.
+- Monitor per-class metrics in production; class ratios drift.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How does focal loss differ from weighted loss?"** Weighted loss fixes class frequency with a static per-class weight. Focal loss reweights each example by $(1-p_t)^\gamma$ based on the model's current confidence, so easy examples, whatever their class, stop dominating. They are complementary.
+
+**"Why not accuracy?"** On a 1:99 split, a constant majority prediction scores 99%. Use per-class recall/precision, F1, balanced accuracy and PR-AUC.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch, torch.nn.functional as F
+
+def focal_loss(logits, targets, gamma=2.0, alpha=0.25):
+    bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    p_t = torch.exp(-bce)                       # probability of the true class
+    loss = (1 - p_t) ** gamma * bce
+    if alpha is not None:
+        alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+        loss = alpha_t * loss
+    return loss.mean()
+
+logits = torch.tensor([4.0, -3.0, 0.2, -0.5])     # easy pos, easy neg, unsure pos, hard pos
+targets = torch.tensor([1.0, 0.0, 1.0, 1.0])
+print("BCE  ", F.binary_cross_entropy_with_logits(logits, targets, reduction="none").round(decimals=3))
+print("focal", focal_loss(logits, targets, alpha=None).item())
+
+weighted = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor([100.0]))
+print("weighted", weighted(logits, targets).item())
+```
+
+Expected output: BCE per example `[0.018, 0.049, 0.598, 0.974]`; mean focal loss `0.1247`; weighted BCE `39.77`. Per example, the focal terms are about `[0.000006, 0.0001, 0.121, 0.377]`: the two easy examples contribute almost nothing, the hard positive dominates.
+
+## Trade-offs and comparisons
+
+| Situation | First try |
+| --- | --- |
+| Binary, moderate imbalance | `pos_weight` in BCE |
+| Multi-class, imbalanced | Class weights in CrossEntropyLoss |
+| Severe imbalance, many easy negatives (detection) | Focal loss (γ ≈ 2, tune α) |
+| Segmentation with tiny foreground | Dice + CE, or focal + Dice |
+| Long-tailed, many classes | Effective-number weights, logit adjustment |
+| Need calibrated probabilities | Train as above, then recalibrate on unweighted validation data |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Selecting models by accuracy">
+Aggregate accuracy rewards ignoring the rare class. Use PR-AUC, per-class recall and F1 for model selection and reporting.
+</Callout>
+
+<Callout variant="gotcha" title="Weighted outputs used as probabilities">
+After reweighting or resampling, predicted probabilities are biased towards the boosted class. Recalibrate before anyone thresholds or averages them.
+</Callout>
+
+<Callout variant="gotcha" title="Concluding the model lacks capacity">
+"It just can't learn this class" is often wrong. Try reweighting or resampling first; then look at labels and features.
+</Callout>
+
+<Callout variant="gotcha" title="Validation set with a different class ratio">
+If you rebalance the validation set too, thresholds and precision numbers will not transfer to production. Keep validation at the real ratio.
+</Callout>

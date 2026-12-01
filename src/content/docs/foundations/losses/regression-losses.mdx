@@ -1,0 +1,316 @@
+---
+title: Regression Losses (MSE, MAE, Huber)
+description: Squared, absolute and Huber loss — what each assumes about the noise, how each behaves near the optimum and around outliers, and which one to pick.
+tags: [losses, regression, basics]
+level: beginner
+prerequisites: [foundations/losses/cross-entropy]
+related: [foundations/optimization/learning-rate-schedules, foundations/regularization/l1-l2-elastic-net]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 2
+tldr:
+  - "**MSE** $\\frac1n\\sum(y-\\hat y)^2$: quadratic penalty, gradient proportional to the error, very sensitive to outliers. Best constant prediction = **mean**. MLE under **Gaussian** noise."
+  - "**MAE** $\\frac1n\\sum|y-\\hat y|$: linear penalty, constant-size gradient, robust. Best constant = **median**. MLE under **Laplace** noise. Not differentiable at 0 (subgradient)."
+  - "**Huber** (δ): quadratic for |error| ≤ δ, linear beyond. Smooth near the optimum like MSE, bounded gradient for outliers like MAE."
+  - "With a fixed learning rate, MSE's steps shrink near the optimum; MAE's do not, so MAE bounces around the minimum unless the learning rate decays."
+  - "MSE is in squared units; report **RMSE** (same units as the target, always ≥ MAE) or MAE."
+key_formulas:
+  - label: Huber loss
+    tex: 'L_\delta(e)=\begin{cases}\tfrac12 e^2 & |e|\le\delta\\ \delta\,(|e|-\tfrac12\delta) & |e|>\delta\end{cases},\quad e=y-\hat y'
+  - label: Gradients with respect to the prediction
+    tex: \frac{\partial\,\mathrm{MSE}}{\partial\hat y}=-2e,\qquad \frac{\partial\,\mathrm{MAE}}{\partial\hat y}=-\mathrm{sign}(e),\qquad \frac{\partial L_\delta}{\partial\hat y}=-\mathrm{clip}(e,-\delta,\delta)
+quick_gotchas:
+  - PyTorch SmoothL1Loss(beta) = HuberLoss(delta=beta) / beta. Same shape, different scale.
+  - MSE is convex in the prediction, not in a deep network's weights.
+  - Choose δ around the typical size of normal errors; errors bigger than that are treated as outliers.
+coverage:
+  covered: [definition, intuition, math, tradeoffs, interview, failure-modes]
+  added: [visual, code, production, cost]
+  thin: []
+sources:
+  - re/Loss_functions/Chapter_1.md § 1–4, § 7–8
+  - re/Loss_functions/Chapter_1a.md § A Interpretability, § B Subgradients, § C Probabilistic basis, § D Convergence
+references:
+  - title: Huber (1964). Robust Estimation of a Location Parameter
+  - title: Girshick (2015). Fast R-CNN (smooth L1 for box regression)
+    url: https://arxiv.org/abs/1504.08083
+  - title: Mnih et al. (2015). Human-level control through deep reinforcement learning (DQN error clipping ≈ Huber)
+    url: https://www.nature.com/articles/nature14236
+  - title: PyTorch docs — HuberLoss, SmoothL1Loss
+    url: https://pytorch.org/docs/stable/generated/torch.nn.SmoothL1Loss.html
+practice:
+  recall:
+    - q: Which constant prediction minimises MSE, and which minimises MAE?
+      a: "MSE: the mean. MAE: the median. This is why MAE is robust: one huge outlier moves the mean a lot but the median barely."
+    - q: Which noise assumption makes MSE the maximum-likelihood loss, and which makes MAE?
+      a: "Gaussian noise gives MSE ($-\\log p\\propto(y-\\hat y)^2$). Laplace noise, which has heavier tails, gives MAE ($-\\log p\\propto|y-\\hat y|$)."
+    - q: Write the Huber loss and say what δ controls.
+      a: "$\\tfrac12e^2$ for $|e|\\le\\delta$, $\\delta(|e|-\\tfrac12\\delta)$ otherwise. δ is the error size where the loss switches from quadratic to linear: small δ behaves like MAE, large δ like MSE."
+    - q: Why can MAE oscillate near the minimum with a fixed learning rate?
+      a: "Its gradient has constant magnitude (±1) regardless of how close you are, so every step has the same size η and keeps jumping over the minimum. MSE's gradient shrinks with the error, so its steps shrink too."
+    - q: What is a subgradient and what does PyTorch use for |x| at 0?
+      a: "Any slope g with $f(x)\\ge f(x_0)+g(x-x_0)$ for all x, i.e. a line that touches the function and stays below it. For |x| at 0 any g in [−1, 1] works; PyTorch uses 0."
+  grill:
+    - q: Is the MSE loss value interpretable to a stakeholder?
+      a: "Not directly: it is in squared units ($ squared for prices) and changes 100× if you rescale the target by 10. Report RMSE (same units as the target, weights large errors more) or MAE ('off by $X on average'). Note RMSE ≥ MAE always, with equality only when all errors have the same size."
+    - q: Your house-price model does badly on a few luxury homes. What loss changes would you consider?
+      a: "The residuals are heavy-tailed, so MSE lets a few huge errors dominate training. Switch to Huber (δ near the typical error) or MAE, or predict log price so errors become relative. Also check whether those homes are data errors, and evaluate on the slice separately."
+  breakit:
+    - title: Box regression diverges early in training
+      symptoms: "An object detector trained with MSE on box offsets shows huge loss spikes in the first few hundred steps, a few anchors with enormous errors dominate the loss, and training sometimes goes to NaN. Lowering the learning rate makes it stable but very slow."
+      postmortem: "MSE's gradient grows linearly with the error, so early anchors with very large localisation errors produce huge gradients that swamp everything else and overshoot. Switch to smooth L1 / Huber, which caps the gradient magnitude at δ for large errors while staying quadratic near zero. This is why Fast R-CNN and SSD use smooth L1."
+      root_cause: Unbounded MSE gradients from a few large-error examples.
+  runit:
+    - prompt: "Targets are [10, 12, 11, 13, 50]. What constant prediction minimises MAE, and what is the MAE there? Enter the MAE."
+      code: |
+        import numpy as np
+        y = np.array([10., 12, 11, 13, 50])
+        print("mean:", y.mean(), " MSE at mean:", ((y - y.mean())**2).mean())
+        med = np.median(y)
+        print("median:", med)
+        print(np.abs(y - med).mean())
+      answer: 8.4
+      tolerance: 0.01
+      explain: "The median, 12, minimises MAE: errors 2, 0, 1, 1, 38 average to 8.4. The mean, 19.2, is dragged up by the outlier 50 and is a bad prediction for the four normal values."
+  explain:
+    prompt: Compare MSE, MAE and Huber in two minutes.
+    script: |
+      MSE squares each error, so big errors count much more than small ones. Its gradient is proportional to the error: big steps when far away, small steps near the answer. The best constant prediction under MSE is the mean, and MSE is what you get from maximum likelihood with Gaussian noise. Its weakness is outliers: one huge error dominates the loss and the gradient.
+
+      MAE takes the absolute error. Every unit of error counts the same, so outliers have limited influence; the best constant is the median, and it corresponds to Laplace noise, which has heavier tails. But its gradient is always plus or minus one, so near the optimum it keeps taking full-size steps and bounces around unless you decay the learning rate. It also has a kink at zero, handled with a subgradient.
+
+      Huber combines them: quadratic for errors smaller than delta, linear beyond. So it is smooth and self-slowing near the optimum like MSE, and robust to outliers like MAE. That is why detectors use smooth L1 for boxes and DQN clips its TD errors. For reporting, use RMSE or MAE, because MSE is in squared units.
+changelog:
+  - date: 2026-12-01
+    summary: Merged the regression sections and the four-part appendix of the loss-function notes; fixed the summary table, hinge subgradient and convexity wording; added plots, verified examples and code.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+In regression the model predicts a number (a price, a temperature, a bounding-box offset) and you need to score how far off it is. The obvious score is the error $e=y-\hat y$, but you cannot just average errors: positive and negative ones cancel. So you need a penalty that is always positive and grows with the size of the error. The question is *how fast* it should grow. That choice decides how much a few large errors matter, how training behaves near the answer, and what the model ends up predicting.
+
+## The key idea
+
+There are two basic shapes. **Squared error** grows quadratically, so large errors dominate. **Absolute error** grows linearly, so every unit of error counts the same. Each corresponds to an assumption about the noise in your data, and each gives a different "best guess": the mean for squared error, the median for absolute error. **Huber loss** joins them: squared for small errors, absolute for large ones.
+
+## How it works
+
+### Mean squared error (MSE, L2 loss)
+
+$$
+\mathrm{MSE}=\frac1n\sum_{i=1}^{n}(y_i-\hat y_i)^2,\qquad \frac{\partial\,\mathrm{MSE}}{\partial\hat y_i}=-\frac2n(y_i-\hat y_i)
+$$
+
+An error of 2 costs 4; an error of 4 costs 16. The gradient is **proportional to the error**: far from the target the model takes big steps, near it small ones. MSE is smooth everywhere and convex in the prediction (with a single minimum for a linear model; for a deep network the loss surface in weight space is still non-convex). It is **very sensitive to outliers**, because one large error contributes its square.
+
+### Mean absolute error (MAE, L1 loss)
+
+$$
+\mathrm{MAE}=\frac1n\sum_{i=1}^{n}|y_i-\hat y_i|,\qquad \frac{\partial\,\mathrm{MAE}}{\partial\hat y_i}=-\frac1n\,\mathrm{sign}(y_i-\hat y_i)
+$$
+
+Every unit of error costs the same, so outliers have bounded influence. The gradient has **constant magnitude**: training does not speed up for big errors or slow down near the answer. It is not differentiable at zero error, which is handled with a subgradient (below).
+
+### Mean vs. median: what each loss predicts
+
+If the model can only output one constant, MSE is minimised by the **mean** of the targets and MAE by the **median**. That is the cleanest way to see robustness. Move the outlier below and watch the two optima.
+
+<Calculator
+	client:visible
+	title="Best constant prediction for targets 10, 11, 12, 13 and one outlier"
+	inputs={[{ id: 'o', label: 'Outlier value', min: 0, max: 200, step: 1, value: 50 }]}
+	outputs={[
+		{ label: 'Mean (minimises MSE)', expr: '(10+11+12+13+o)/5', digits: 2, main: true },
+		{ label: 'Median (minimises MAE)', expr: '[10,11,12,13,o].sort((a,b)=>a-b)[2]', digits: 2, main: true },
+		{ label: 'RMSE at the mean', expr: 'sqrt(([10,11,12,13,o].map(v => (v - (46+o)/5)**2).reduce((a,b)=>a+b))/5)', digits: 2 },
+		{ label: 'MAE at the median', expr: '([10,11,12,13,o].map(v => abs(v - [10,11,12,13,o].sort((a,b)=>a-b)[2])).reduce((a,b)=>a+b))/5', digits: 2 },
+	]}
+	caption="With the outlier at 50, the mean jumps to 19.2 (worse than every normal value) while the median stays at 12. Push the outlier to 200 and the mean follows it; the median does not move."
+/>
+
+### Huber loss (smooth L1)
+
+$$
+L_\delta(e)=\begin{cases}\tfrac12e^2 & |e|\le\delta\\[2pt] \delta\,\big(|e|-\tfrac12\delta\big) & |e|>\delta\end{cases}
+\qquad
+\frac{\partial L_\delta}{\partial\hat y}=-\mathrm{clip}(e,-\delta,\delta)
+$$
+
+For small errors Huber behaves like MSE: smooth, with gradients that shrink near zero. For errors beyond $\delta$ it behaves like MAE: linear, with the gradient capped at $\delta$. The $-\tfrac12\delta$ term makes the two pieces meet smoothly at $|e|=\delta$, so the first derivative is continuous everywhere. **δ** sets the trade-off: small δ is close to MAE (robust, slow near the optimum), large δ is close to MSE (fast, outlier-sensitive). A good heuristic is to set δ near the typical size of "normal" errors.
+
+<FunctionPlot
+	client:visible
+	title="Loss and gradient vs. error"
+	x={[-4, 4]}
+	xLabel="error e = y − ŷ"
+	yLabel="value"
+	params={[{ id: 'd', label: 'Huber δ', min: 0.2, max: 3, step: 0.1, value: 1 }]}
+	curves={[
+		{ label: 'MSE ½e² (scaled)', expr: '0.5*x*x' },
+		{ label: 'MAE |e|', expr: 'abs(x)' },
+		{ label: 'Huber', expr: 'abs(x) <= d ? 0.5*x*x : d*(abs(x) - 0.5*d)' },
+		{ label: 'MSE gradient', expr: 'x', dash: true, hidden: true },
+		{ label: 'MAE gradient', expr: 'sign(x)', dash: true, hidden: true },
+		{ label: 'Huber gradient', expr: 'max(-d, min(d, x))', dash: true, hidden: true },
+	]}
+	caption="Turn on the gradient curves: MSE's gradient grows without limit, MAE's is ±1 everywhere (with a jump at 0), Huber's follows MSE up to ±δ and then stays flat."
+/>
+
+<Callout variant="note" title="Huber vs PyTorch's SmoothL1Loss">
+`SmoothL1Loss(beta=b)` equals `HuberLoss(delta=b) / b`: the same shape scaled so the linear part has slope 1. Object-detection code usually says "smooth L1"; the two are interchangeable up to that constant factor (which changes the effective learning rate).
+</Callout>
+
+### Choosing a loss = choosing a noise model
+
+[Cross-entropy](/foundations/losses/cross-entropy/) showed that most losses are a negative log-likelihood. For regression:
+
+**Gaussian noise → MSE.** If $y=\hat y+\varepsilon$ with $\varepsilon\sim\mathcal N(0,\sigma^2)$, then $-\log p(y\mid x)=\frac{(y-\hat y)^2}{2\sigma^2}+\text{const}$. Minimising that is minimising squared error. Using MSE means *assuming* light-tailed, Gaussian residuals.
+
+**Laplace noise → MAE.** If $p(y\mid x)=\frac1{2b}e^{-|y-\hat y|/b}$, then $-\log p=\frac{|y-\hat y|}{b}+\text{const}$. The Laplace distribution has heavier tails: large deviations are much more likely than under a Gaussian, so the right loss does not panic about them.
+
+**Huber** is the negative log-likelihood of a distribution with a Gaussian centre and Laplace tails, which is exactly "mostly clean data, occasional outliers".
+
+So: clean data with rare flukes → MSE; regular large outliers → MAE; unsure → Huber, with δ as the dial.
+
+### Subgradients: training through the kink
+
+$|x|$ has no derivative at 0: the slope is −1 on the left and +1 on the right. A **subgradient** at a point $x_0$ is any slope $g$ such that
+
+$$
+f(x)\ge f(x_0)+g\,(x-x_0)\quad\text{for all }x
+$$
+
+i.e. a line that touches $f$ at $x_0$ and stays below it everywhere. For $|x|$ at 0, every $g\in[-1,1]$ works; elsewhere the only subgradient is the ordinary derivative. Frameworks just pick one: PyTorch returns 0 for `abs` at 0 and for ReLU at 0. Subgradient descent still converges for convex functions, the kink is usually at the minimum anyway, and landing exactly on it in floating point is very unlikely.
+
+| Function | Kink at | Valid subgradients there |
+| --- | --- | --- |
+| $\lvert x\rvert$ (MAE, L1 penalty) | 0 | $[-1,1]$ ($[-\lambda,\lambda]$ for $\lambda\lvert w\rvert$) |
+| ReLU | 0 | $[0,1]$ (PyTorch uses 0) |
+| Hinge $\max(0,1-m)$ | margin $m=1$ | $[-1,0]$ with respect to $m$ |
+| Huber | — | smooth, no kink |
+
+<Callout variant="corrected" title="Where the hinge loss has its kink" source="Hinge loss definition: max(0, 1 − m), m = y·f(x)">
+My notes listed the hinge loss as non-differentiable at "margin = 0" with subgradients in $[0,1]$. The kink of $\max(0,1-m)$ is at margin $m=1$, and the subgradients with respect to $m$ there are $[-1,0]$.
+</Callout>
+
+The alternative is to smooth the kink: Huber or pseudo-Huber for MAE, softplus $\log(1+e^x)$ for ReLU. Smooth versions are cleaner mathematically but change the loss slightly.
+
+### Convergence near the optimum
+
+<Added>
+Gradient descent on one parameter with target $w^*=3$, starting at 0.1, fixed learning rate 0.3:
+
+| Step | 1 | 2 | 3 | 4 | 5 | … | 10 | 11 | 12 | 13 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| MSE ($w-3$)² | 1.84 | 2.54 | 2.81 | 2.93 | 2.97 | … | 3.00 | 3.00 | 3.00 | 3.00 |
+| MAE $\lvert w-3\rvert$ | 0.40 | 0.70 | 1.00 | 1.30 | 1.60 | … | 3.10 | 2.80 | 3.10 | 2.80 |
+</Added>
+
+**MSE** takes big steps when far away and smaller steps as the error shrinks: it settles on 3.0 by itself. Its danger is the opposite end: a learning rate that suits small errors can overshoot badly when an error is huge, because the step is proportional to the error.
+
+**MAE** takes the same 0.3 step every time. It crawls in steadily, then **bounces** between 2.8 and 3.1 forever, because the gradient never shrinks.
+
+**Huber** gets both right: bounded steps far away (no explosion), shrinking steps near the optimum (no bouncing). Learning-rate decay and adaptive optimizers such as Adam reduce both problems in practice, which is why the theoretical difference matters less with modern training setups.
+
+### Reporting: interpretability
+
+MAE is in the target's units: "on average the price is off by \$20,000" makes sense to anyone. MSE is in **squared** units ("400 million squared dollars") and its scale changes 100× if you multiply the targets by 10. Report **RMSE** $=\sqrt{\mathrm{MSE}}$ when you want the target's units with extra weight on large errors; note that $\mathrm{RMSE}\ge\mathrm{MAE}$ always, with equality only when every error has the same size. A common split: train on MSE or Huber, report MAE or RMSE.
+
+## A worked example
+
+Targets $[10, 12, 11, 13, 50]$, where 50 is an outlier.
+
+- The **mean** is 19.2. Predicting it gives MSE 238.2 (RMSE 15.4) and MAE 12.3. It is wrong for every normal point.
+- The **median** is 12. Predicting it gives MAE 8.4, and is right about the four normal points.
+- **Huber** with δ = 1 also chooses 12.0: the outlier contributes only a linear, capped penalty, so it cannot drag the answer away.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Why the mean minimises MSE.** $\frac{d}{dc}\sum_i(y_i-c)^2=-2\sum_i(y_i-c)=0\Rightarrow c=\bar y$.
+
+**Why the median minimises MAE.** $\frac{d}{dc}\sum_i|y_i-c|=-\#\{y_i>c\}+\#\{y_i<c\}$. It is zero (or changes sign) when as many points lie above $c$ as below it, which is the median.
+
+**Quantile loss.** Weighting the two sides differently, $\rho_\tau(e)=e\,(\tau-\mathbb 1[e<0])$, makes the minimiser the $\tau$-quantile. MAE is the case $\tau=0.5$ (up to a factor 2). This is how prediction intervals are trained.
+</TabItem>
+<TabItem label="🧠 Intuition">
+MSE is a strict teacher who punishes big mistakes enormously: the class works hard on its worst student, even if that student is an outlier who will never improve. MAE treats every mistake equally and is happy with the "typical" answer. Huber is strict about small mistakes but refuses to obsess over a hopeless case.
+</TabItem>
+<TabItem label="💾 Cost">
+All three are $O(n)$ and negligible next to the model. The real cost is indirect: MSE with outliers can force a smaller learning rate (slower training) or cause divergence; MAE can need learning-rate decay to converge precisely.
+</TabItem>
+<TabItem label="🏭 Production">
+- **Object detection** box regression: smooth L1 / Huber (Fast R-CNN, SSD), or IoU-based losses.
+- **Reinforcement learning**: DQN's error clipping is equivalent to a Huber loss on the TD error.
+- **Forecasting with skewed targets**: predict log values, or use quantile loss for intervals.
+- **Reward models and regression heads in LLMs**: MSE is common when targets are bounded scores; check the residual distribution.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"When would you choose Huber over MSE?"** When the targets are noisy or have outliers: Huber keeps MSE's smooth, self-slowing convergence for normal errors but caps the influence of large ones.
+
+**"MSE vs MAE: which converges faster?"** MSE is faster far from the optimum (bigger gradients) and settles cleanly near it; MAE has constant-size steps, steady far away but oscillating near the optimum unless the learning rate decays.
+
+**"What does minimising MSE vs MAE estimate?"** The conditional mean vs the conditional median.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch, torch.nn as nn
+
+pred = torch.tensor([12.0, 12.0, 12.0, 12.0, 12.0])
+y = torch.tensor([10.0, 12.0, 11.0, 13.0, 50.0])
+print("MSE  ", nn.MSELoss()(pred, y).item())
+print("MAE  ", nn.L1Loss()(pred, y).item())
+print("Huber", nn.HuberLoss(delta=1.0)(pred, y).item())
+print("SmoothL1(beta=2) * 2 =", 2 * nn.SmoothL1Loss(beta=2.0)(pred, y).item(),
+      " Huber(delta=2) =", nn.HuberLoss(delta=2.0)(pred, y).item())
+
+x = torch.tensor(0.0, requires_grad=True)
+torch.abs(x).backward()
+print("subgradient PyTorch uses for |x| at 0:", x.grad.item())
+```
+
+Expected output: `MSE 290.0`, `MAE 8.4`, `Huber 8.0`, then `SmoothL1(beta=2) * 2 = 15.4  Huber(delta=2) = 15.4` (up to float rounding), then `0.0`.
+
+## Trade-offs and comparisons
+
+| | MSE | MAE | Huber |
+| --- | --- | --- | --- |
+| Penalty | Quadratic | Linear | Quadratic → linear at δ |
+| Outlier sensitivity | High | Low | Low |
+| Best constant prediction | Mean | Median | Between (robust mean) |
+| Smooth at 0 | Yes | No (subgradient) | Yes |
+| Gradient near optimum | Shrinks → settles | Constant → oscillates | Shrinks → settles |
+| Units of the value | Squared | Target's | Mixed |
+| Noise model | Gaussian | Laplace | Gaussian centre, Laplace tails |
+| Typical use | Clean regression | Robust regression, medians | Noisy regression, detection, DQN |
+
+<Callout variant="corrected" title="Summary-table fix" source="Formatting">
+The summary table in my losses chapter had a broken MAE row (the `|y − ŷ|` pipes split the columns). The table above is the corrected version, with the noise-model row added.
+</Callout>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Reporting MSE to humans">
+MSE is in squared units and depends quadratically on the target's scale. Report RMSE or MAE.
+</Callout>
+
+<Callout variant="gotcha" title="MSE with heavy-tailed targets">
+A few extreme targets dominate both the loss and the gradient, and can cause loss spikes or NaNs. Use Huber, MAE, or a log transform.
+</Callout>
+
+<Callout variant="gotcha" title="MAE without learning-rate decay">
+Constant-size gradients make MAE bounce around the optimum. Decay the learning rate, or use Huber.
+</Callout>

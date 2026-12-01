@@ -1,0 +1,75 @@
+---
+title: Backpropagation and Autograd
+description: The forward pass computes a single loss; the backward pass applies the chain rule from the loss back to every parameter, and the optimizer nudges each one downhill.
+tags: [training, basics]
+level: beginner
+prerequisites: []
+related: [foundations/building-blocks/residual-connections, foundations/optimization/sgd-and-momentum, pretraining/systems/gradient-checkpointing]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 21
+stub: true
+sidebar:
+  order: 5
+tldr:
+  - "Forward pass: compute the loss, a single number, and remember the intermediate values."
+  - "Backward pass: walk the computation graph in reverse, applying the chain rule at every op, to get ∂loss/∂parameter for every parameter."
+  - "The optimizer then updates each parameter using its gradient (for AdamW, also running averages of past gradients)."
+  - "Backward costs about 2× the forward FLOPs, and needs the stored activations, which is why activation memory matters (and why gradient checkpointing exists)."
+key_formulas:
+  - label: Chain rule through a layer y = f(x; W)
+    tex: \frac{\partial\mathcal L}{\partial W}=\frac{\partial\mathcal L}{\partial y}\frac{\partial y}{\partial W},\qquad \frac{\partial\mathcal L}{\partial x}=\frac{\partial\mathcal L}{\partial y}\frac{\partial y}{\partial x}
+quick_gotchas:
+  - "Gradients accumulate in .grad; forgetting optimizer.zero_grad() adds this step's gradients to the last step's."
+  - "Activations from the forward pass must be kept for backward, so activation memory grows with batch size and sequence length."
+coverage:
+  covered: [definition, code, interview]
+  added: [math, cost, intuition]
+  thin: [visual]
+sources:
+  - LLM_Training/Chapter_03/lesson_01.md § 6 The backward pass — what actually happens
+  - deep_learning_topics_index.md § The learning loop
+references:
+  - title: Rumelhart, Hinton & Williams (1986). Learning representations by back-propagating errors
+  - title: Baydin et al. (2018). Automatic Differentiation in Machine Learning — a Survey
+    url: https://arxiv.org/abs/1502.05767
+practice:
+  recall:
+    - q: Describe what happens in `loss.backward()`.
+      a: "Autograd walks the recorded computation graph from the scalar loss back to the inputs, applying the chain rule at each op (matmul, softmax, LayerNorm…), and accumulates ∂loss/∂parameter into each parameter's .grad."
+    - q: One-line mental model of training?
+      a: "The forward pass computes a number (the loss); the backward pass computes, for every parameter, how much the loss would change if you nudged it; the optimizer nudges every parameter in the direction that lowers the loss."
+    - q: Roughly how expensive is the backward pass compared with the forward pass?
+      a: "About twice the FLOPs: for each matmul you need the gradient with respect to the input and the gradient with respect to the weight. So a training step is ≈ 3× a forward pass (the 6·N·tokens rule)."
+changelog:
+  - date: 2026-12-01
+    summary: New stub from the decoder-block lesson.
+    sections: []
+---
+
+import Added from '../../../../components/Added.astro';
+
+## What it is
+
+Training needs, for every parameter, the answer to one question: *if I change this parameter slightly, how does the loss change?* That is the gradient $\partial\mathcal L/\partial\theta$. **Backpropagation** computes all of these gradients at once, by applying the chain rule backward through the network. **Autograd** (PyTorch's automatic differentiation) does this for you: during the forward pass it records every operation, and `loss.backward()` replays them in reverse.
+
+My training notes lay out the actual chain:
+
+1. **The loss is a scalar**, for example cross-entropy averaged over positions and batch.
+2. **Autograd walks the graph backward** from the loss, applying the chain rule at every matmul, softmax and normalisation, computing $\partial\mathcal L/\partial(\text{tensor})$ at each step.
+3. **Every learnable parameter** accumulates its gradient $\partial\mathcal L/\partial\theta$ in `.grad` as the backward pass reaches it.
+4. **The optimizer** (for example AdamW) combines each gradient with its running statistics and updates the parameter in place.
+
+```python
+logits = model(input_ids)                  # forward: compute and remember intermediates
+loss = causal_lm_loss(logits, input_ids)   # a single number
+loss.backward()                            # backward: chain rule → every param.grad
+optimizer.step()                           # update parameters from their gradients
+optimizer.zero_grad()                      # clear .grad, or the next step adds to it
+```
+
+<Added>
+## Why it matters
+
+The backward pass reuses intermediate values from the forward pass (for a linear layer $y=xW$, $\partial\mathcal L/\partial W = x^\top\,\partial\mathcal L/\partial y$ needs the input $x$). So every activation must be stored until backward reaches it. That stored-activation memory grows with batch size, sequence length and depth, and is often the largest memory cost in training; [gradient checkpointing](/pretraining/systems/gradient-checkpointing/) trades recomputation for it. In FLOPs, the backward pass costs about twice the forward pass, which is where the "training ≈ 6 × parameters × tokens FLOPs" rule comes from. And the chain rule's long products are exactly why [residual connections](/foundations/building-blocks/residual-connections/) and careful initialization matter.
+</Added>

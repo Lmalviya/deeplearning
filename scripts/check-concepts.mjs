@@ -46,6 +46,11 @@ for (const f of files) {
 		errors.push(`${slug}: invalid frontmatter YAML (${/** @type {Error} */ (e).message.split('\n')[0]})`);
 	}
 	pages.set(slug, { file: f, src, body: m ? src.slice(m[0].length) : src, data });
+	// Lint: string lists (tldr, quick_gotchas, tags…) must be strings, not accidental mappings.
+	for (const key of ['tldr', 'quick_gotchas', 'tags', 'sources', 'prerequisites', 'related'])
+		for (const [i, v] of (/** @type {any} */ (data)[key] ?? []).entries())
+			if (typeof v !== 'string')
+				errors.push(`${slug}: ${key}[${i}] is not a string. Quote list items that contain ": " (got ${JSON.stringify(v).slice(0, 80)})`);
 }
 const areaIds = new Set(AREAS.map((a) => a.id));
 const isConceptPage = (/** @type {string} */ slug) => areaIds.has(slug.split('/')[0]) && slug.split('/').length === 3;

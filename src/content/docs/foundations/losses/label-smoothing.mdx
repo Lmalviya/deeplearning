@@ -1,0 +1,201 @@
+---
+title: Label Smoothing
+description: Replace one-hot targets with slightly soft ones so the model stops pushing logits towards infinity — better calibration and generalisation, at a small cost in likelihood.
+tags: [losses, regularization]
+level: beginner
+prerequisites: [foundations/losses/cross-entropy]
+related: [foundations/regularization/bias-variance, fine-tuning/objectives/knowledge-distillation, foundations/building-blocks/softmax]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 21
+sidebar:
+  order: 3
+tldr:
+  - "With one-hot targets, cross-entropy keeps rewarding a bigger gap between the correct logit and the rest, forever. The model becomes overconfident."
+  - "Label smoothing mixes the one-hot target with a uniform distribution: $q=(1-\\varepsilon)\\,\\text{onehot}+\\varepsilon/C$. Typical ε = 0.1."
+  - "Now the loss has a minimum at a **finite** logit gap, $\\log\\frac{1-\\varepsilon+\\varepsilon/C}{\\varepsilon/C}$ (3.6 for ε = 0.1, C = 4)."
+  - "Effects: better calibration and often better accuracy/BLEU; worse perplexity; teachers trained with it make worse distillation teachers."
+  - "`nn.CrossEntropyLoss(label_smoothing=0.1)` uses the ε/C convention (true class gets 1 − ε + ε/C)."
+key_formulas:
+  - label: Smoothed target (PyTorch / Szegedy convention)
+    tex: q_c=(1-\varepsilon)\,\mathbb 1[c=y]+\frac{\varepsilon}{C}
+  - label: Smoothed loss
+    tex: \mathcal L_{LS}=(1-\varepsilon)\,\mathrm{CE}(y,p)+\varepsilon\,\mathrm{CE}(u,p),\quad u=\text{uniform}
+quick_gotchas:
+  - Two conventions exist (ε/C vs ε/(C−1) for wrong classes); state which one you use.
+  - Do not judge a smoothed model by training loss or perplexity alone; its minimum loss is no longer 0.
+  - Avoid label smoothing on a model you will later use as a distillation teacher.
+coverage:
+  covered: [definition, motivation, code, interview]
+  added: [math, visual, intuition, tradeoffs, failure-modes, production]
+  thin: []
+sources:
+  - re/Loss_functions/Chapter_2.md § 5 Label smoothing, § 11 (interview question)
+references:
+  - title: Szegedy et al. (2016). Rethinking the Inception Architecture for Computer Vision (introduces label smoothing)
+    url: https://arxiv.org/abs/1512.00567
+  - title: Vaswani et al. (2017). Attention Is All You Need (ε_ls = 0.1)
+    url: https://arxiv.org/abs/1706.03762
+  - title: Müller, Kornblith & Hinton (2019). When Does Label Smoothing Help?
+    url: https://arxiv.org/abs/1906.02629
+  - title: PyTorch docs — CrossEntropyLoss(label_smoothing)
+    url: https://pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html
+practice:
+  recall:
+    - q: What problem does label smoothing solve?
+      a: "With one-hot targets the cross-entropy keeps decreasing as the correct logit grows relative to the others, so the model is pushed towards infinite logit gaps and overconfident predictions. Label smoothing gives the loss a finite optimum."
+    - q: Write the smoothed target in the PyTorch convention.
+      a: "$q_c=(1-\\varepsilon)\\mathbb 1[c=y]+\\varepsilon/C$: the true class gets $1-\\varepsilon+\\varepsilon/C$ and every other class $\\varepsilon/C$."
+    - q: What does label smoothing do to calibration and to perplexity?
+      a: "Usually improves calibration (confidence matches accuracy better) and can improve accuracy or BLEU, but raises perplexity / log loss, because the model never puts full probability on the right answer. Vaswani et al. noted exactly this for the Transformer."
+  grill:
+    - q: Why might a teacher trained with label smoothing be a worse distillation teacher?
+      a: "Müller et al. (2019) showed label smoothing pulls each class's representations into tight, equally spaced clusters and erases information about which wrong classes are similar. That 'dark knowledge' in the soft outputs is exactly what distillation transfers, so the student learns less from such a teacher."
+  runit:
+    - prompt: "4 classes, logits [4, 1, 0, −1], true class 0. What is the cross-entropy with label_smoothing = 0.1 (PyTorch convention)?"
+      code: |
+        import torch, torch.nn.functional as F
+        z = torch.tensor([[4.0, 1.0, 0.0, -1.0]]); t = torch.tensor([0])
+        print("plain CE:", round(F.cross_entropy(z, t).item(), 4))
+        print(round(F.cross_entropy(z, t, label_smoothing=0.1).item(), 4))
+      answer: 0.3722
+      tolerance: 0.01
+      explain: "Plain CE is only 0.072 because the model is confident and right. With smoothing, the target also asks for 2.5% on each wrong class, and the model gives them very little, so the loss jumps to 0.372. That extra penalty is what stops the logits from growing without limit."
+  explain:
+    prompt: Explain label smoothing in one minute.
+    script: |
+      With a one-hot target, cross-entropy is minimised only when the model gives the correct class probability one, which needs an infinitely large logit gap. So training keeps pushing logits apart and the model becomes overconfident.
+
+      Label smoothing replaces the target with a slightly soft one: most of the mass on the correct class, and a small epsilon, typically 0.1, spread uniformly. Now the best logit gap is finite, so the model stops at a sensible confidence. It usually improves calibration and sometimes accuracy, at the cost of higher perplexity, and it makes the model a worse teacher for distillation because it flattens the information about which wrong classes are close.
+changelog:
+  - date: 2026-12-01
+    summary: Page created from the label-smoothing section of the losses chapter; resolved the ε/(C−1) vs ε/C inconsistency; added the finite-optimum plot and the distillation caveat.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+With a one-hot target, cross-entropy is $-\log p_{\text{true}}$. It only reaches 0 when $p_{\text{true}}=1$, and softmax only gives exactly 1 in the limit of an infinite gap between the correct logit and the rest. So training keeps rewarding bigger and bigger gaps, long after the prediction is already right. The model becomes **overconfident**: it says 99.9% when it is right 90% of the time, its logits grow large, and it can overfit noisy labels.
+
+## The key idea
+
+Stop asking for certainty. Replace the hard target with a slightly soft one: most of the probability on the correct class, a little spread over all classes. Now the best achievable prediction is not "100% on the right class", so the loss has a minimum at a finite logit gap and the model stops pushing.
+
+## How it works
+
+The smoothed target mixes the one-hot vector with a uniform distribution over the $C$ classes:
+
+$$
+q_c=(1-\varepsilon)\,\mathbb 1[c=y]+\frac{\varepsilon}{C}
+$$
+
+With $\varepsilon=0.1$ and $C=4$, the true class gets $0.925$ and each other class $0.025$. The loss is plain cross-entropy against $q$, which splits into two parts:
+
+$$
+\mathcal L_{LS}=(1-\varepsilon)\,\mathrm{CE}(y,p)+\varepsilon\,\mathrm{CE}(u,p)
+$$
+
+The first term is the usual loss; the second asks the prediction to stay close to uniform, which acts as a **regulariser** on confidence. The original Transformer used $\varepsilon=0.1$.
+
+<Callout variant="conflict" title="ε/(C − 1) or ε/C for the wrong classes?">
+My notes give the target as $1-\varepsilon$ for the true class and $\varepsilon/(C-1)$ for each wrong class, but then write the loss with an $\varepsilon/C$ uniform term. These are two different conventions. Both are used:
+- **Uniform mixing** (Szegedy et al., 2016; PyTorch's `label_smoothing`): wrong classes get $\varepsilon/C$, the true class $1-\varepsilon+\varepsilon/C$.
+- **Wrong-classes-only**: wrong classes get $\varepsilon/(C-1)$, the true class exactly $1-\varepsilon$.
+
+They differ only slightly for large $C$. This page uses the uniform-mixing convention, because it is what you get from `nn.CrossEntropyLoss(label_smoothing=ε)`.
+</Callout>
+
+### A finite optimum
+
+Take the case where the correct logit exceeds every other logit by a gap $g$. The plot shows the loss as a function of $g$.
+
+<FunctionPlot
+	client:visible
+	title="Loss vs. logit gap between the correct class and the rest"
+	x={[0, 10]}
+	y={[0, 2]}
+	xLabel="logit gap g"
+	yLabel="loss"
+	params={[
+		{ id: 'eps', label: 'ε', min: 0, max: 0.4, step: 0.01, value: 0.1 },
+		{ id: 'C', label: 'Classes C', min: 2, max: 20, step: 1, value: 4 },
+	]}
+	curves={[
+		{ label: 'Plain cross-entropy', expr: '-(x - log(exp(x) + C - 1))' },
+		{ label: 'With label smoothing', expr: '-(1 - eps + eps/C)*(x - log(exp(x) + C - 1)) + (eps/C)*(C-1)*log(exp(x) + C - 1)' },
+	]}
+	marks={[{ x: 'log((1 - eps + eps/C)/(eps/C))', label: 'LS optimum' }]}
+	caption="Plain cross-entropy keeps falling as the gap grows, so training never stops pushing. With smoothing the loss has a minimum at g* = log((1 − ε + ε/C)/(ε/C)): 3.6 for ε = 0.1, C = 4."
+/>
+
+<Added>
+Setting the derivative to zero gives the optimal gap directly: the softmax output must equal the target, so $e^{g^*}=\frac{1-\varepsilon+\varepsilon/C}{\varepsilon/C}$, i.e. $g^*=\log\frac{1-\varepsilon+\varepsilon/C}{\varepsilon/C}$. For $\varepsilon=0.1$, $C=4$: $g^*=\log(0.925/0.025)=\log 37\approx3.61$. For a 50,000-token vocabulary it is about 13.0. Either way it is finite.
+</Added>
+
+## A worked example
+
+Logits $[4, 1, 0, -1]$, true class 0, so the model is already confident and right ($p_0\approx0.93$).
+
+- **Plain CE:** $0.072$. Small, but still rewards a bigger gap.
+- **Label smoothing, ε = 0.1:** $0.372$. The target also wants 2.5% on each wrong class, and the model gives them almost nothing, so it is penalised. The gradient now pushes the wrong-class logits *up* slightly, and the optimum is reached once the gap is about 3.6.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Gradient.** With soft targets, $\partial\mathcal L/\partial z=p-q$. The correct logit is pushed until $p_y=1-\varepsilon+\varepsilon/C$, not until $p_y=1$.
+
+**Equivalence to a confidence penalty.** $\mathrm{CE}(u,p)=\log C+D_{KL}(u\Vert p)$, so label smoothing adds $\varepsilon\,D_{KL}(u\Vert p)$ to the loss: a penalty on how far the prediction is from uniform. A related regulariser penalises low entropy directly, $-\beta H(p)$.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Telling a student "be 100% sure" makes them stubborn and brittle. Telling them "be about 90% sure, and keep a little doubt for the alternatives" gives more honest confidence, and they cope better when an answer key turns out to be wrong.
+</TabItem>
+<TabItem label="🏭 Production">
+- Common in image classification and in machine translation (Transformer: ε = 0.1).
+- Rarely used for LLM pretraining, where perplexity is the main metric and the data is too large to overfit; some fine-tuning setups use small ε.
+- Do not use it for a model that will serve as a distillation teacher.
+- Re-check calibration (ECE, reliability diagrams) rather than assuming it improved.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What is label smoothing and when would you use it?"** Replace one-hot targets with $(1-\varepsilon)$ one-hot plus $\varepsilon$ uniform, so the loss has a finite optimum and the model does not become overconfident. Use it when training large classifiers or seq2seq models on clean data where overconfidence and calibration matter; avoid it when you need sharp log-likelihoods or a distillation teacher.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch, torch.nn as nn, torch.nn.functional as F
+
+z = torch.tensor([[4.0, 1.0, 0.0, -1.0]]); t = torch.tensor([0])
+eps, C = 0.1, 4
+ls = nn.CrossEntropyLoss(label_smoothing=eps)(z, t)
+q = torch.full((1, C), eps / C); q[0, t] += 1 - eps          # explicit smoothed target
+manual = -(q * F.log_softmax(z, dim=1)).sum()
+print(round(ls.item(), 4), round(manual.item(), 4))
+```
+
+Expected output: `0.3722 0.3722`.
+
+## Trade-offs and comparisons
+
+| | Hard one-hot CE | Label smoothing | Knowledge distillation |
+| --- | --- | --- | --- |
+| Target | One-hot | One-hot + uniform | Teacher's soft distribution |
+| Information in the soft part | None | None (uniform) | Which wrong classes are similar |
+| Calibration | Often overconfident | Better | Depends on teacher |
+| Perplexity / log loss | Best | Worse | — |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Comparing losses across smoothing settings">
+A smoothed model's training loss cannot reach 0; its minimum is the entropy of the smoothed target. Compare models on held-out accuracy and calibration, not on raw training loss.
+</Callout>
+
+<Callout variant="gotcha" title="Using a smoothed model as a teacher">
+Label smoothing erases the relative similarities between wrong classes that make distillation work. Train the teacher without it.
+</Callout>

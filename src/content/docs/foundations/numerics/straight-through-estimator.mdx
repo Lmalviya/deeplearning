@@ -18,10 +18,10 @@ tldr:
   - "Used by quantization-aware training (QAT), binary/ternary nets and VQ-VAE codebooks. **QLoRA does not need it**: it never computes a gradient *of* the quantized weights, only *through* them."
 key_formulas:
   - label: Straight-through estimator
-    tex: \text{forward: } \hat w=Q(w),\qquad \text{backward: } \frac{\partial \mathcal L}{\partial w}\approx\frac{\partial \mathcal L}{\partial \hat w}\cdot\mathbb 1\big[|w|\le c\big]
+    tex: '\text{forward: } \hat w=Q(w),\qquad \text{backward: } \frac{\partial \mathcal L}{\partial w}\approx\frac{\partial \mathcal L}{\partial \hat w}\cdot\mathbb 1\big[|w|\le c\big]'
 quick_gotchas:
-  - STE is a biased approximation, not the true derivative; it works well in practice but can make training noisy near bin edges.
-  - QAT with STE keeps full-precision latent weights and their optimizer states, so it costs as much memory as normal training.
+  - "STE is a biased approximation, not the true derivative; it works well in practice but can make training noisy near bin edges."
+  - "QAT with STE keeps full-precision latent weights and their optimizer states, so it costs as much memory as normal training."
 coverage:
   covered: [definition, motivation, tradeoffs, interview]
   added: [intuition, math, visual, code, cost, failure-modes, production]

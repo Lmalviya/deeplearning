@@ -25,9 +25,9 @@ key_formulas:
   - label: KL-regularised RLHF objective
     tex: \max_{\pi_\theta}\ \mathbb{E}_{x,\,y\sim\pi_\theta}\big[r(x,y)\big]-\beta\,D_{KL}\big(\pi_\theta(\cdot|x)\,\Vert\,\pi_{ref}(\cdot|x)\big)
 quick_gotchas:
-  - KL(P‖Q) ≠ KL(Q‖P). Always say which direction you mean.
-  - The per-token log-ratio is a sample estimate; a single token's term can be negative.
-  - Sequence-level KL grows with response length, so "KL above X nats" thresholds depend on length.
+  - "KL(P‖Q) ≠ KL(Q‖P). Always say which direction you mean."
+  - "The per-token log-ratio is a sample estimate; a single token's term can be negative."
+  - "Sequence-level KL grows with response length, so \"KL above X nats\" thresholds depend on length."
 coverage:
   covered: [definition, motivation, intuition, math, tradeoffs, production, failure-modes, interview]
   added: [visual, code]

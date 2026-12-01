@@ -13,7 +13,7 @@ concepts:
     path: foundations/building-blocks/softmax
     level: beginner
     definition: Turns a vector of scores into a probability distribution; temperature controls how sharp it is.
-    aliases: [softmax function]
+    aliases: [softmax function, log-softmax, log_softmax, log-sum-exp, temperature scaling]
   - id: scaled-dot-product-attention
     title: Scaled Dot-Product Attention
     path: transformers/attention/scaled-dot-product-attention
@@ -74,6 +74,30 @@ concepts:
     level: advanced
     definition: 8-bit floating point (E4M3/E5M2) with per-tensor or per-block scaling for H100-class training and inference.
     aliases: [E4M3, E5M2, FP8 training]
+  - id: swiglu
+    title: GLU and SwiGLU
+    path: foundations/building-blocks/swiglu
+    level: intermediate
+    definition: Gated feed-forward layers where one projection gates another; SwiGLU (Swish gate) is the FFN in LLaMA, Mistral, Qwen and DeepSeek.
+    aliases: [SwiGLU, GLU, gated linear unit, GEGLU, Swish-gated, gated FFN]
+  - id: activation-functions
+    title: Activation Functions
+    path: foundations/building-blocks/activation-functions
+    level: beginner
+    definition: The non-linearities between linear layers (sigmoid, tanh, ReLU, GELU, Swish) and their effect on gradients.
+    aliases: [activation function, ReLU, GELU, Swish, SiLU, Leaky ReLU, dying ReLU, dead neurons, sigmoid, tanh]
+  - id: residual-connections
+    title: Residual Connections
+    path: foundations/building-blocks/residual-connections
+    level: beginner
+    definition: "y = x + F(x): the identity path gives gradients a direct route through very deep networks."
+    aliases: [residual connection, skip connection, skip connections, residual stream, residual path]
+  - id: backpropagation
+    title: Backpropagation and Autograd
+    path: foundations/building-blocks/backpropagation
+    level: beginner
+    definition: The chain rule applied backward from the loss to every parameter; autograd does it automatically.
+    aliases: [backpropagation, backprop, backward pass, autograd, automatic differentiation, chain rule]
 missing:
   - term: Lion optimizer
     aliases: [Lion]

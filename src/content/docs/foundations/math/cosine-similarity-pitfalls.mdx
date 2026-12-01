@@ -22,9 +22,9 @@ key_formulas:
   - label: Gauge transform that preserves every dot product
     tex: u\to uD,\quad v\to vD^{-1}\ \Rightarrow\ u\cdot v\ \text{unchanged}
 quick_gotchas:
-  - Never hard-code a cosine threshold such as 0.75 without checking that model's scores on known related and unrelated pairs.
-  - Re-calibrate every threshold when you swap embedding models.
-  - A high cosine between clearly unrelated texts is anisotropy, not a bug in your code.
+  - "Never hard-code a cosine threshold such as 0.75 without checking that model's scores on known related and unrelated pairs."
+  - "Re-calibrate every threshold when you swap embedding models."
+  - "A high cosine between clearly unrelated texts is anisotropy, not a bug in your code."
 coverage:
   covered: [definition, motivation, intuition, math, failure-modes, production]
   added: [visual, code, interview]

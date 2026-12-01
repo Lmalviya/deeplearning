@@ -1,0 +1,328 @@
+---
+title: GLU and SwiGLU
+description: Gated feed-forward layers — one projection proposes values, a second decides how much of each value passes. SwiGLU is the FFN in LLaMA, Mistral, Qwen and DeepSeek.
+tags: [architecture, transformers, activations]
+level: intermediate
+prerequisites: [foundations/building-blocks/activation-functions]
+related: [transformers/architecture/llama-mistral, transformers/architecture/transformer, transformers/architecture/mixture-of-experts]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 3
+tldr:
+  - "A standard FFN applies one activation to one projection: $\\text{act}(xW_1)W_2$. A **gated** FFN multiplies two projections: one is the gate, one the value."
+  - "**GLU**: $(xW)\\otimes\\sigma(xV)$, a sigmoid gate in (0, 1) per dimension. **SwiGLU**: $\\text{Swish}(xW_1)\\otimes(xV)$, where Swish $= x\\sigma(x)$ (also called **SiLU**)."
+  - "The gate makes the FFN **input-dependent per dimension**: each token switches dimensions on or off."
+  - "Three matrices instead of two, so $d_{ff}$ shrinks to $\\tfrac{8}{3}d$ to keep parameters (and FLOPs) equal: LLaMA-2-7B uses 11,008 for $d=4096$."
+  - "Shazeer (2020) found GEGLU and SwiGLU the best of eight FFN variants, nearly tied. There is no theory for why; it is empirical."
+key_formulas:
+  - label: SwiGLU feed-forward block
+    tex: '\mathrm{FFN}_{\mathrm{SwiGLU}}(x)=\big(\mathrm{Swish}(xW_1)\otimes xV\big)W_2,\qquad \mathrm{Swish}(z)=z\,\sigma(z)'
+  - label: Hidden size that keeps parameters equal to a 4d FFN
+    tex: 3\,d\,d_{ff}=2\,d\,(4d)\ \Rightarrow\ d_{ff}=\tfrac{8}{3}d
+quick_gotchas:
+  - "In LLaMA code the matrices are w1 (gate), w3 (up/value) and w2 (down): `w2(silu(w1(x)) * w3(x))`."
+  - "Equal parameter count means equal FLOPs; SwiGLU is not more expensive than a 4d FFN when d_ff = 8d/3."
+  - "Swish still saturates for large negative inputs; only the positive side is unbounded."
+coverage:
+  covered: [definition, motivation, intuition, math, tradeoffs, failure-modes]
+  added: [visual, code, cost, production, interview]
+  thin: []
+sources:
+  - llm_basic/06_llm_architecture_comparision.ipynb § SwiGLU Activation Function
+  - llm_basic/assets/06_llm_arch_com/glu_architecture_clear.svg, standard_ffn_vs_swiglu.svg
+references:
+  - title: Dauphin et al. (2017). Language Modeling with Gated Convolutional Networks (GLU)
+    url: https://arxiv.org/abs/1612.08083
+  - title: Ramachandran, Zoph & Le (2017). Searching for Activation Functions (Swish)
+    url: https://arxiv.org/abs/1710.05941
+  - title: Hendrycks & Gimpel (2016). Gaussian Error Linear Units (GELU; also defines SiLU)
+    url: https://arxiv.org/abs/1606.08415
+  - title: Shazeer (2020). GLU Variants Improve Transformer
+    url: https://arxiv.org/abs/2002.05202
+  - title: Touvron et al. (2023). Llama 2 (FFN dimension 11,008 for 7B)
+    url: https://arxiv.org/abs/2307.09288
+practice:
+  recall:
+    - q: Write the GLU and SwiGLU feed-forward blocks.
+      a: "GLU: $[(xW)\\otimes\\sigma(xV)]W_2$. SwiGLU: $[\\text{Swish}(xW_1)\\otimes(xV)]W_2$ with $\\text{Swish}(z)=z\\,\\sigma(z)$. One projection is the gate, the other the value, multiplied element-wise, then projected back down."
+    - q: Why is the SwiGLU hidden size $\tfrac83 d$ instead of $4d$?
+      a: "SwiGLU has three $d\\times d_{ff}$ matrices instead of two. To match the parameters of a $4d$ FFN, $3\\,d\\,d_{ff}=2\\,d\\,(4d)$, so $d_{ff}=\\tfrac83 d$, then rounded to a hardware-friendly multiple (11,008 for $d=4096$ in LLaMA-2-7B)."
+    - q: What does the gate add that ReLU or GELU cannot do?
+      a: "Input-dependent, per-dimension control. ReLU/GELU transform each dimension by the same fixed function of its own value. With a gate, a separate learned projection decides, for this token, how much of each value dimension passes."
+    - q: Where is Swish's minimum, and what is its derivative at 0?
+      a: "Minimum ≈ −0.278 at $x\\approx-1.278$. Derivative at 0 is 0.5 (sigmoid's derivative at 0 is 0.25)."
+  grill:
+    - q: "A teammate says SwiGLU is slower because it has a third matrix. Is that right?"
+      a: "Not if $d_{ff}=\\tfrac83 d$: three matrices of size $d\\times\\tfrac83 d$ have exactly the same parameters and matmul FLOPs ($8d^2$ per token) as two of size $d\\times4d$. Implementations fuse the gate and up projections into one matmul. The only extra work is the element-wise Swish and multiply, which is negligible. Models like LLaMA-3 do use a larger ratio (3.5×), and that is more compute, by choice."
+    - q: Why might GLU's sigmoid gate train worse than Swish?
+      a: "Sigmoid saturates on both sides, so a strongly open or strongly closed gate has near-zero gradient. Swish grows linearly for large positive inputs, so open gates keep a healthy gradient. Both still saturate on the negative side, which is mostly fine: a closed gate is intentional, and the value path still gets gradient."
+  breakit:
+    - title: Converted checkpoint outputs garbage
+      symptoms: "After converting a LLaMA-style checkpoint to a custom implementation, perplexity is near random. Attention weights load fine; the MLP was written as `down(silu(up(x)) * gate(x))`."
+      postmortem: "The gate and value projections were swapped. LLaMA applies SiLU to `gate_proj` (w1) and multiplies by `up_proj` (w3): `down_proj(silu(gate_proj(x)) * up_proj(x))`. Applying SiLU to the wrong projection gives a completely different function even though every shape matches. Fix the mapping and verify against reference logits on a few prompts."
+      root_cause: Gate and value (up) projections swapped when mapping checkpoint weights.
+  runit:
+    - prompt: "A model has $d=4096$. Using $d_{ff}=\\tfrac83 d$ rounded up to a multiple of 256, how many parameters does one SwiGLU FFN block have (three matrices, no biases)?"
+      code: |
+        import math
+        d = 4096
+        d_ff = math.ceil(8 * d / 3 / 256) * 256
+        print("d_ff =", d_ff, "  standard 4d FFN params:", 2 * d * 4 * d)
+        print(3 * d * d_ff)
+      answer: 135266304
+      tolerance: 0.001
+      explain: "8 × 4096 / 3 = 10,922.7, rounded up to 11,008 (LLaMA-2-7B's value). 3 × 4096 × 11,008 = 135,266,304 parameters, slightly more than the 134,217,728 of a standard 4d FFN because of the rounding."
+  explain:
+    prompt: Explain SwiGLU and why modern LLMs use it, in two minutes.
+    script: |
+      Every transformer block has a feed-forward layer: project the token up, apply an activation, project back down. With ReLU or GELU, each hidden dimension goes through the same fixed function of its own value.
+
+      A gated linear unit adds a second projection of the same input that acts as a gate. You multiply the two element-wise: one projection says what to write, the other says how much of it to let through, and that decision depends on the token. In the original GLU the gate is a sigmoid. SwiGLU uses Swish, which is x times sigmoid of x, so the gate does not saturate for large positive values and keeps a healthy gradient.
+
+      Because there are now three matrices instead of two, models shrink the hidden size from 4d to about 8/3 d, which keeps parameters and FLOPs the same. LLaMA-2-7B uses 11,008 for a width of 4,096. Shazeer tested eight feed-forward variants and the gated ones won, with GEGLU and SwiGLU nearly tied. There is no deep theory behind Swish specifically; it is the empirically best choice, and it became the standard in LLaMA, Mistral, Qwen and DeepSeek.
+changelog:
+  - date: 2026-12-01
+    summary: Page created from the architecture notebook; corrected the FLOPs limitation and the Shazeer result; added activation plots, FFN calculator, code and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+After attention, every transformer block has a **feed-forward network** (FFN) that processes each token on its own:
+
+$$
+\mathrm{FFN}(x)=\mathrm{act}(xW_1)\,W_2
+$$
+
+$W_1$ ($d\times d_{ff}$) projects the token up to a wider hidden size, usually $d_{ff}=4d$; $W_2$ projects it back down. The activation is the only non-linearity. Without it, the two matrices would collapse into one linear map.
+
+The original Transformer used **ReLU**, $\max(0,z)$. It is fast but has "dead neurons": a unit that always receives negative input outputs 0 and gets 0 gradient, so it can stop learning for good. **GELU**, $z\,\Phi(z)$, smooths this out and is used in BERT and GPT-2. But ReLU and GELU share a deeper limitation: every hidden dimension goes through **the same fixed function of its own value**. There is no way for the token to say "for me, dimension 17 matters and dimension 42 does not".
+
+## The key idea
+
+Add a **gate**. Compute two projections of the same input. One produces **values**: what each hidden dimension wants to say. The other produces **gates**: how much of each value should pass. Multiply them element-wise. Now the network learns both *what to say* and *whether to say it*, separately for every token.
+
+## How it works
+
+### GLU: a sigmoid gate
+
+The **gated linear unit** (Dauphin et al., 2017):
+
+$$
+\mathrm{GLU}(x)=(xW)\otimes\sigma(xV)
+$$
+
+- $xW$ is the **value** path, a plain linear projection with no activation.
+- $xV$ is the **gate** path, a separate projection with its own weights.
+- $\sigma$ is the sigmoid, a fixed function with no parameters that squashes each number into $(0,1)$.
+- $\otimes$ multiplies element-wise: output dimension $i$ is $(xW)_i\cdot\sigma(xV)_i$.
+
+For each dimension, a large positive $(xV)_i$ gives a gate near 1 (the value passes), a large negative one gives a gate near 0 (the value is suppressed), and around 0 the gate is half open. Because $V$ is learned and the gate depends on $x$, different tokens open different dimensions. The full block adds a down-projection: $[(xW)\otimes\sigma(xV)]W_2$, three matrices in total.
+
+**No dead neurons.** In ReLU, a negative input gives exactly zero gradient. In GLU the value path gets gradient no matter what the gate does, the sigmoid never outputs exactly 0, and a gate that is closed for one token can be open for the next. A near-zero gate means "irrelevant for this token", which is the intended behaviour, not a failure.
+
+**The weakness: sigmoid saturates.** $\sigma'(z)=\sigma(z)(1-\sigma(z))$ is nearly zero when $|z|$ is large, so strongly open or strongly closed gates learn slowly.
+
+### Swish (SiLU): a self-gated activation
+
+$$
+\mathrm{Swish}(z)=z\,\sigma(z)=\frac{z}{1+e^{-z}}
+$$
+
+Swish uses the input as both value and gate. It is smooth everywhere, **unbounded above** (it grows like $z$ for large positive inputs, so it does not saturate there), and **non-monotonic**: it dips to about −0.278 at $z\approx-1.278$ before returning to 0. Its derivative at 0 is 0.5. Swish with this exact form is also called **SiLU** (sigmoid-weighted linear unit), which is the name PyTorch uses.
+
+<FunctionPlot
+	client:visible
+	title="Activations and their gradients"
+	x={[-5, 5]}
+	y={[-1.2, 5]}
+	xLabel="input z"
+	yLabel="output"
+	curves={[
+		{ label: 'ReLU', expr: 'max(0, x)' },
+		{ label: 'GELU (tanh approx.)', expr: '0.5*x*(1+tanh(sqrt(2/PI)*(x+0.044715*x*x*x)))' },
+		{ label: 'Swish / SiLU', expr: 'x/(1+exp(-x))' },
+		{ label: 'Sigmoid (GLU gate)', expr: '1/(1+exp(-x))' },
+		{ label: 'Sigmoid gradient', expr: 'exp(-x)/((1+exp(-x))**2)', dash: true, hidden: true },
+		{ label: 'Swish gradient', expr: '(1+exp(-x)+x*exp(-x))/((1+exp(-x))**2)', dash: true, hidden: true },
+	]}
+	caption="Turn on the two gradient curves. The sigmoid's gradient dies on both sides; Swish's gradient approaches 1 for large positive inputs and only dies on the negative side. Hover near z = −1.28 to see Swish's small negative dip."
+/>
+
+### SwiGLU: Swish as the gate
+
+Shazeer (2020) replaced the sigmoid gate with Swish:
+
+$$
+\mathrm{FFN}_{\mathrm{SwiGLU}}(x)=\big(\mathrm{Swish}(xW_1)\otimes xV\big)W_2
+$$
+
+$W_1$ is the gate projection (Swish applied), $V$ is the value projection (kept linear), $W_2$ projects back down. In LLaMA's code these are `w1` (`gate_proj`), `w3` (`up_proj`) and `w2` (`down_proj`):
+
+```python
+def ffn(x):                      # LLaMA / Mistral / Qwen MLP
+    return w2(F.silu(w1(x)) * w3(x))
+```
+
+<Mermaid
+	client:visible
+	caption="Standard FFN vs. SwiGLU FFN. SwiGLU adds a parallel gate projection and shrinks the hidden size to keep the parameter count equal."
+	chart={`flowchart LR
+    subgraph STD["Standard FFN (d_ff = 4d)"]
+      x1["x (d)"] --> up1["W₁: d → 4d"] --> act["GELU / ReLU"] --> down1["W₂: 4d → d"]
+    end
+    subgraph SWI["SwiGLU FFN (d_ff ≈ 8d/3)"]
+      x2["x (d)"] --> g["W₁ (gate): d → 8d/3"] --> s["Swish"]
+      x2 --> v["V (value): d → 8d/3"]
+      s --> m(("⊗"))
+      v --> m
+      m --> down2["W₂: 8d/3 → d"]
+    end`}
+/>
+
+| | GLU (sigmoid gate) | SwiGLU (Swish gate) |
+| --- | --- | --- |
+| Gate range | $(0,1)$ | about $(-0.28,\infty)$ |
+| Gate at input 0 | 0.5 | 0 |
+| Saturates for large positive input | Yes | No |
+| Saturates for large negative input | Yes | Yes (gradient → 0) |
+| Dead neurons | No | No |
+
+<Callout variant="corrected" title="What Shazeer (2020) actually found" source="Shazeer (2020), GLU Variants Improve Transformer, Table 1">
+My notebook said Shazeer "tested eight GLU variants and SwiGLU consistently achieved the lowest perplexity". The paper compared **eight feed-forward variants**: three ungated (ReLU, GELU, Swish) and five gated (GLU, Bilinear, ReGLU, GEGLU, SwiGLU). The gated variants beat the ungated ones, and **GEGLU and SwiGLU were the best, nearly tied**. SwiGLU's popularity owes as much to PaLM and LLaMA adopting it as to a clear win over GEGLU.
+</Callout>
+
+### Keeping the parameter count fixed
+
+SwiGLU has three $d\times d_{ff}$ matrices instead of two. To match a standard FFN with $d_{ff}=4d$:
+
+$$
+3\,d\,d_{ff}^{\text{new}}=2\,d\,(4d)\quad\Longrightarrow\quad d_{ff}^{\text{new}}=\tfrac83 d
+$$
+
+In practice this is rounded to a multiple of 64 or 256 for hardware efficiency.
+
+| Model | $d$ | $d_{ff}$ | $d_{ff}/d$ |
+| --- | --- | --- | --- |
+| LLaMA-2-7B | 4,096 | 11,008 | ≈ 2.69 (≈ 8/3) |
+| LLaMA-3-8B | 4,096 | 14,336 | 3.5 |
+| Mistral-7B | 4,096 | 14,336 | 3.5 |
+| DeepSeek-V3 (dense layers) | 7,168 | 18,432 | ≈ 2.57 |
+
+LLaMA-3 and Mistral deliberately use a larger ratio than 8/3, spending more parameters on the FFN.
+
+<Calculator
+	client:visible
+	title="Standard FFN vs SwiGLU: parameters and FLOPs per token"
+	inputs={[
+		{ id: 'd', label: 'Model width d', min: 512, max: 16384, value: 4096, log: true },
+		{ id: 'r', label: 'SwiGLU ratio d_ff / d', min: 2, max: 4, step: 0.0833, value: 2.6667 },
+	]}
+	outputs={[
+		{ label: 'Standard FFN (4d) params', expr: '2*d*4*d', format: 'params' },
+		{ label: 'SwiGLU d_ff (rounded to 256)', expr: 'ceil(r*d/256)*256', format: 'int' },
+		{ label: 'SwiGLU params', expr: '3*d*ceil(r*d/256)*256', format: 'params', main: true },
+		{ label: 'SwiGLU / standard (params = FLOPs ratio)', expr: '3*ceil(r*d/256)*256/(8*d)', format: 'x' },
+	]}
+	caption="At ratio 8/3 the SwiGLU block costs the same as a 4d FFN (ratio ≈ 1.00×, a little more after rounding). Each parameter is used once per token in a multiply-add, so matmul FLOPs ≈ 2 × parameters for both."
+/>
+
+## A worked example
+
+Take a tiny FFN with a 2-dimensional hidden layer, input $x$ fixed, and projections that give $xW_1=[2.0,\,-3.0]$ (gate) and $xV=[1.5,\,4.0]$ (value).
+
+1. **Gate.** $\mathrm{Swish}(2.0)=2.0\cdot\sigma(2.0)=2.0\times0.881=1.762$. $\mathrm{Swish}(-3.0)=-3.0\times0.047=-0.142$.
+2. **Multiply by values.** Dimension 1: $1.762\times1.5=2.642$. Dimension 2: $-0.142\times4.0=-0.569$.
+3. **Result.** The large value 4.0 in dimension 2 was almost switched off by its gate, while dimension 1 passed through amplified.
+
+A plain ReLU FFN would only look at each value's own sign; here a *separate* projection decided that dimension 2 does not matter for this token.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Gradients through a gated unit.** For $h=\mathrm{Swish}(a)\cdot b$ with $a=xW_1$, $b=xV$:
+
+$$
+\frac{\partial h}{\partial b}=\mathrm{Swish}(a),\qquad \frac{\partial h}{\partial a}=b\cdot\mathrm{Swish}'(a),\qquad \mathrm{Swish}'(a)=\sigma(a)\big(1+a(1-\sigma(a))\big)
+$$
+
+The value path's gradient is the gate itself, so it is non-zero whenever the gate is open. The gate path's gradient is scaled by the value. Products like this make the FFN a **second-order** (multiplicative) interaction of the input, which plain activations cannot express in one layer.
+</TabItem>
+<TabItem label="🧠 Intuition">
+A plain FFN is a row of light switches that each flip on their own wire's voltage. A gated FFN gives every bulb a dimmer controlled by a separate circuit that reads the whole room. The same bulb can be bright for one token and off for the next, based on what that token is about.
+</TabItem>
+<TabItem label="💾 Cost">
+With $d_{ff}=\tfrac83 d$, parameters and matmul FLOPs equal a $4d$ FFN: $8d^2$ parameters and about $16d^2$ FLOPs per token. Inference engines fuse `gate_proj` and `up_proj` into one $d\times2d_{ff}$ matmul, so there is no extra kernel launch. The FFN is still the largest part of each block: for LLaMA-2-7B, about 135M of the ≈ 202M parameters per layer (attention is $4d^2\approx67$M).
+</TabItem>
+<TabItem label="🏭 Production">
+SwiGLU is the default FFN in LLaMA 1–3, Mistral/Mixtral, Qwen, DeepSeek, PaLM and Gemma (Gemma uses GEGLU). In MoE models each expert is a small SwiGLU FFN. When writing or converting implementations, match the projection names exactly: `down(silu(gate(x)) * up(x))`.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What is SwiGLU and why do LLMs use it?"** A gated FFN: one projection passed through Swish acts as a per-dimension gate on a second linear projection, then a down-projection. Gating gives input-dependent control over which hidden dimensions matter, and Swish avoids the sigmoid's saturation on the positive side. Empirically GEGLU/SwiGLU gave the best perplexity in Shazeer's comparison, and the hidden size is cut to 8d/3 so cost stays the same.
+
+**"Why 11,008 in LLaMA-2-7B?"** $\tfrac83\times4096=10{,}923$, rounded up to a multiple of 256 = 11,008.
+</TabItem>
+</Tabs>
+
+## Code
+
+<Added>
+A SwiGLU block in PyTorch with a parameter check.
+
+```python
+import torch, torch.nn as nn, torch.nn.functional as F
+
+class SwiGLU(nn.Module):
+    def __init__(self, d, d_ff=None, multiple_of=256):
+        super().__init__()
+        d_ff = d_ff or multiple_of * ((int(8 * d / 3) + multiple_of - 1) // multiple_of)
+        self.gate = nn.Linear(d, d_ff, bias=False)   # w1
+        self.up = nn.Linear(d, d_ff, bias=False)     # w3 (value)
+        self.down = nn.Linear(d_ff, d, bias=False)   # w2
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+ffn = SwiGLU(4096)
+print(ffn.gate.out_features, sum(p.numel() for p in ffn.parameters()))
+print(ffn(torch.randn(2, 5, 4096)).shape)
+```
+
+Expected output: `11008 135266304`, then `torch.Size([2, 5, 4096])`.
+</Added>
+
+## Trade-offs and comparisons
+
+| | ReLU FFN | GELU FFN | GLU FFN | SwiGLU FFN |
+| --- | --- | --- | --- | --- |
+| Paths | 1 | 1 | 2 | 2 |
+| Gate | none | none | sigmoid | Swish |
+| Dead neurons | yes | no | no | no |
+| Matrices | 2 | 2 | 3 | 3 |
+| Hidden size for equal params | 4d | 4d | 8d/3 | 8d/3 |
+| Used in | Original Transformer | BERT, GPT-2 | Gated CNN LMs | LLaMA, Mistral, Qwen, DeepSeek |
+
+<Callout variant="corrected" title="SwiGLU does not cost more FLOPs at equal parameters" source="Arithmetic: 3·d·(8d/3) = 2·d·4d = 8d² multiply-adds per token">
+My notebook listed "third weight matrix increases compute — more FLOPs per forward pass even after adjusting d_ff". With $d_{ff}=\tfrac83 d$ the three matrices have exactly the parameters and matmul FLOPs of a standard $4d$ FFN, and the gate and up projections are fused into one matmul in practice. The real remaining costs are small: an extra element-wise multiply, and the hidden activation having to hold two $d_{ff}$-wide tensors during training. Models that use ratio 3.5 (LLaMA-3, Mistral) do spend more, by choice.
+</Callout>
+
+**Honest limitations that remain:** Swish still saturates for large negative gate inputs (a closed gate learns slowly, though this is usually intended), and there is no theory for why Swish beats other gates; the choice is empirical.
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Swapping gate and value when porting weights">
+`down(silu(up(x)) * gate(x))` has the right shapes and the wrong function. Map `gate_proj` → SiLU and `up_proj` → linear, then check logits against the reference.
+</Callout>
+
+<Callout variant="gotcha" title="Copying d_ff = 4d into a SwiGLU block">
+Using $4d$ with three matrices gives 1.5× the FFN parameters and FLOPs. Use about $\tfrac83 d$ unless you deliberately want a bigger FFN.
+</Callout>

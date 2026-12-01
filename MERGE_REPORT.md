@@ -36,3 +36,48 @@ Legend: ✎ corrected · ⚖ resolved conflict · ↻ updated practice · ✦ ad
 - **Merged:** none (missing concept).
 - **✦ Added:** the whole page: decomposition, Eckart–Young, energy, storage cost, worked 2×2 example (verified), rank-k explorer, randomised SVD, links to LoRA/PiSSA/LoftQ/MLA/Linformer, code (output verified).
 - **❓ Verify:** none.
+
+### Floating-Point Formats — `foundations/numerics/floating-point-formats`
+- **Merged:** `Fine_Tuning/Supplemental/Supp_Floating_Point_Formats.md`, `re/Quantization/Lesson_2.md`, `LLM_Training/Chapter_03/lesson_02.md` §2–3.
+- **⚖ Resolved conflict:** the supplement says FP16's training problem is gradient *overflow*; the training lesson says *underflow*. Gradients mainly underflow (fixed by loss scaling); activations overflow (fixed by FP32 for sensitive ops).
+- **✎ Corrected:**
+  - "Values below 6×10⁻⁵ become zero" → FP16 subnormals reach 5.96×10⁻⁸; only values below ≈3×10⁻⁸ become 0 (IEEE 754).
+  - TF32 applies only to FP32 matmuls (not BF16); about 8× FP32 on A100, not 3×; off by default for matmuls since PyTorch 1.12 (A100 whitepaper, PyTorch docs).
+  - "A 7B FP32 model needs two A100-80GB GPUs" → 28 GB fits on one.
+  - BF16 hardware: Ampere+ including RTX 30/40; V100/T4 lack it.
+- **✦ Added:** format explorer (bits, overflow, lost-update demo), ulp formula, memory calculator, verified PyTorch code, Run-it.
+- **❓ Verify:** none.
+
+### Mixed-Precision Training — `foundations/numerics/mixed-precision-training`
+- **Merged:** `Supp_Floating_Point_Formats.md` (mixed precision and memory sections), `LLM_Training/Chapter_03/lesson_02.md`, `Issues_and_Debugging/05_llm_transformer.md` §E3.
+- **✎ Corrected:**
+  - Memory table: mixed precision is ≈16 B/param = **112 GB** for 7B, not ≈70 GB; same as FP32. Savings are activations and speed (ZeRO paper).
+  - "The FP32→BF16 cast is free, just a view" → it is a 2-byte copy.
+  - "BF16 used by GPT-3 onward" → GPT-3 trained on V100s (no BF16), so FP16.
+- **↻ Updated practice:** `torch.cuda.amp.GradScaler()` → `torch.amp.GradScaler("cuda")`; added the missing `scaler.unscale_` before clipping.
+- **✦ Added:** step-through of one mixed-precision step, memory bars (FP32 vs mixed vs pure BF16), "when is an update lost" maths, production notes (DeepSpeed/FSDP/FP8).
+- **❓ Verify:** none.
+
+### Straight-Through Estimator — `foundations/numerics/straight-through-estimator` (new core page)
+- **Merged:** STE paragraph and gradient-of vs gradient-through table from `Fine_Tuning/3_PEFT_Methods/Lesson_3_5.md`.
+- **✎ Corrected:** "STE degrades badly at 4-bit (why QLoRA avoids it)" → STE-based QAT is the standard way to make strong 4-bit models (Gemma 3 QAT, Llama 3.2 QAT+LoRA). QLoRA avoids it for **memory**: QAT needs full-precision latent weights and optimizer states.
+- **✦ Added:** everything else: clipped STE, detach trick, uses (QAT, binary nets, VQ-VAE), plot, verified worked example and code.
+
+### FP8 — `foundations/numerics/fp8` (new stub)
+- **✦ Added:** E4M3/E5M2, scaling, H100 throughput, uses (FA-3, FP8 KV cache, DeepSeek-V3).
+
+### GLU and SwiGLU — `foundations/building-blocks/swiglu`
+- **Merged:** `llm_basic/06_llm_architecture_comparision.ipynb` § SwiGLU (and its two SVG figures).
+- **✎ Corrected:**
+  - "Third matrix increases FLOPs even after adjusting d_ff" → at d_ff = 8d/3, parameters and FLOPs equal a 4d FFN (8d²); gate and up projections are fused in practice.
+  - "Shazeer tested eight GLU variants; SwiGLU consistently lowest" → eight FFN variants (five gated); GEGLU and SwiGLU nearly tied as best (Shazeer 2020).
+- **✦ Added:** SiLU naming, LLaMA w1/w2/w3 mapping, activation/gradient plot, FFN calculator, worked gating example (verified), PyTorch module (verified), breakit (swapped gate/up).
+- **❓ Verify:** none.
+
+### Activation Functions — stub · Residual Connections — stub · Backpropagation and Autograd — stub
+- **Merged:** topic list in `deep_learning_topics_index.md`; `LLM_Training/Chapter_03/lesson_01.md` §5 (residual gradient argument) and §6 (backward pass); `re/Normalization/Appendix.md` (residual).
+- **✦ Added:** plots and calculators, cost notes (backward ≈ 2× forward, activation memory).
+
+### Softmax — `foundations/building-blocks/softmax` (demo stub expanded)
+- **Merged:** existing demo page; `re/Loss_functions/Chapter_2.md` §4 softmax.
+- **✦ Added:** shift invariance proof, log-sum-exp, temperature, Jacobian and saturation, softmax+CE gradient p − y with derivation, worked example and code (verified), interview, production.

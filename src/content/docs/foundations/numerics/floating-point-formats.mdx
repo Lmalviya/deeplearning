@@ -23,9 +23,9 @@ key_formulas:
   - label: Gap between neighbouring numbers near x (relative precision 2^-m)
     tex: \text{ulp}(x)=2^{\lfloor\log_2|x|\rfloor-m}
 quick_gotchas:
-  - FP16 overflows above 65,504; values below ~6×10⁻⁸ become exactly 0.
-  - Weights cast to BF16 cannot absorb updates smaller than about 1/256 of their size.
-  - BF16 needs Ampere-or-newer NVIDIA GPUs (A100, A10G, RTX 30/40, H100) or TPUs; V100 and T4 do not have it.
+  - "FP16 overflows above 65,504; values below ~6×10⁻⁸ become exactly 0."
+  - "Weights cast to BF16 cannot absorb updates smaller than about 1/256 of their size."
+  - "BF16 needs Ampere-or-newer NVIDIA GPUs (A100, A10G, RTX 30/40, H100) or TPUs; V100 and T4 do not have it."
 coverage:
   covered: [definition, motivation, intuition, math, cost, tradeoffs, production, interview]
   added: [visual, code, failure-modes]

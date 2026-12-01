@@ -11,14 +11,14 @@ review_interval_days: 7
 sidebar:
   order: 2
 tldr:
-  - Attention is a **soft dictionary lookup**. A query is compared with every key, the scores go through a softmax, and the result is a weighted average of the values.
+  - "Attention is a **soft dictionary lookup**. A query is compared with every key, the scores go through a softmax, and the result is a weighted average of the values."
   - "Scaled dot-product attention: scores $QK^\\top$ have shape $(n_q, n_k)$. Softmax runs **over keys (the last axis)**, so each query's row sums to 1."
-  - Divide by $\sqrt{d_k}$ because the dot product of two random unit-variance vectors has variance $d_k$. Without it the softmax saturates and its gradients vanish.
+  - "Divide by $\\sqrt{d_k}$ because the dot product of two random unit-variance vectors has variance $d_k$. Without it the softmax saturates and its gradients vanish."
   - "**Self-attention**: Q, K and V all come from the same sequence. **Cross-attention**: Q comes from the decoder, K and V from the encoder."
   - "Masks are applied **before** the softmax by setting blocked scores to $-\\infty$. Causal masks hide the future; padding masks hide pad tokens."
   - "**Multi-head**: $h$ heads of width $d_k = d_{model}/h$ attend in different subspaces, then are concatenated and projected by $W^O$. Parameters: $4d_{model}^2$, whatever $h$ is."
   - "Cost is $O(n^2 d)$ time and $O(n^2)$ memory per head. Long context is expensive (hence FlashAttention, sparse or linear attention, and the KV cache)."
-  - It replaced the fixed-size context vector of seq2seq RNNs (Bahdanau et al., 2014) and became the core of the Transformer (Vaswani et al., 2017).
+  - "It replaced the fixed-size context vector of seq2seq RNNs (Bahdanau et al., 2014) and became the core of the Transformer (Vaswani et al., 2017)."
 key_formulas:
   - label: Scaled dot-product attention
     tex: \mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}+M\right)V

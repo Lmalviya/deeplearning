@@ -22,9 +22,9 @@ key_formulas:
   - label: Eckart–Young (best rank-k error, Frobenius norm)
     tex: \min_{\mathrm{rank}(B)\le k}\lVert A-B\rVert_F=\sqrt{\textstyle\sum_{i>k}\sigma_i^2}
 quick_gotchas:
-  - Low rank means "a few directions explain most of the matrix", not "the matrix has small entries".
-  - A full SVD of a large weight matrix is expensive; use truncated or randomised SVD when you only need the top k.
-  - Random noise is full rank: its singular values are all similar, so no small k approximates it well.
+  - "Low rank means \"a few directions explain most of the matrix\", not \"the matrix has small entries\"."
+  - "A full SVD of a large weight matrix is expensive; use truncated or randomised SVD when you only need the top k."
+  - "Random noise is full rank: its singular values are all similar, so no small k approximates it well."
 coverage:
   covered: []
   added: [definition, motivation, intuition, math, visual, code, cost, tradeoffs, failure-modes, production, interview]

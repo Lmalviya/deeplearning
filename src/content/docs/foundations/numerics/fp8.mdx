@@ -20,8 +20,8 @@ key_formulas:
   - label: Scaled FP8 storage
     tex: x\approx s\cdot\text{fp8}(x/s),\qquad s=\frac{\max|x|}{\text{fp8}_{\max}}
 quick_gotchas:
-  - Needs Hopper (H100/H200) or newer for FP8 Tensor Cores; A100 has none.
-  - Without good scaling, FP8 under/overflows constantly; scaling choice matters more than the format.
+  - "Needs Hopper (H100/H200) or newer for FP8 Tensor Cores; A100 has none."
+  - "Without good scaling, FP8 under/overflows constantly; scaling choice matters more than the format."
 coverage:
   covered: []
   added: [definition, motivation, tradeoffs, production]

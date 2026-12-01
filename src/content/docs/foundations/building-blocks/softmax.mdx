@@ -1,48 +1,249 @@
 ---
 title: Softmax
-description: Turns a vector of real-valued scores into a probability distribution, with temperature controlling how sharp it is.
-tags: [deep-learning, probability]
+description: Turns a vector of scores (logits) into a probability distribution; temperature controls how sharp it is. Used in classifiers, attention and sampling.
+tags: [math, probability, basics]
 level: beginner
 prerequisites: []
-related: [transformers/attention/scaled-dot-product-attention]
+related: [foundations/losses/cross-entropy, transformers/attention/scaled-dot-product-attention, inference/decoding/decoding-strategies, foundations/losses/label-smoothing]
 created: 2026-11-03
-last_reviewed: 2026-11-10
+last_reviewed: 2026-12-01
 review_interval_days: 14
 sidebar:
   order: 1
 tldr:
-  - "$\\mathrm{softmax}(z)_i = e^{z_i} / \\sum_j e^{z_j}$: positive outputs that sum to 1."
-  - Invariant to adding a constant, so subtract $\max(z)$ before exponentiating to avoid overflow.
-  - "Temperature $T$: $\\mathrm{softmax}(z/T)$. $T \\to 0$ approaches argmax and $T \\to \\infty$ approaches uniform."
-  - "Jacobian $\\mathrm{diag}(p) - pp^\\top$ vanishes when $p$ is nearly one-hot. This is why attention scales its scores."
+  - "$\\mathrm{softmax}(z)_i = e^{z_i} / \\sum_j e^{z_j}$: every output is positive and they sum to 1."
+  - "It is a *soft* argmax: the biggest score gets the most probability, but never all of it."
+  - "**Shift-invariant**: adding a constant to every logit changes nothing, so implementations subtract $\\max(z)$ before `exp` to avoid overflow."
+  - "**Temperature** $T$: $\\mathrm{softmax}(z/T)$. $T\\to0$ approaches argmax (one-hot), $T\\to\\infty$ approaches uniform."
+  - "Jacobian $\\partial p/\\partial z=\\mathrm{diag}(p)-pp^\\top$, which vanishes when $p$ is nearly one-hot. Saturated softmaxes stop learning; this is why attention divides by $\\sqrt{d_k}$."
+  - "Paired with cross-entropy, the gradient with respect to the logits is simply $p - y$."
 key_formulas:
   - label: Softmax with temperature
     tex: \mathrm{softmax}(z/T)_i=\frac{e^{z_i/T}}{\sum_j e^{z_j/T}}
+  - label: Jacobian
+    tex: \frac{\partial p_i}{\partial z_j}=p_i(\delta_{ij}-p_j)
+quick_gotchas:
+  - "Never compute exp(z) on raw logits: exp(1000) is inf. Subtract the max first."
+  - "Compute log-probabilities with log_softmax (log-sum-exp), not log(softmax(z)), to avoid log(0)."
+  - "Softmax over the wrong axis still gives numbers in (0, 1); check that the intended axis sums to 1."
+coverage:
+  covered: [definition, intuition, visual, failure-modes]
+  added: [motivation, math, code, cost, production, interview, tradeoffs]
+  thin: []
+sources:
+  - existing demo page deep-learning/softmax.mdx
+  - re/Loss_functions/Chapter_2.md § 4 Softmax
+references:
+  - title: Bridle (1990). Probabilistic interpretation of feedforward classification network outputs
+  - title: Goodfellow, Bengio & Courville (2016). Deep Learning, §6.2.2.3 Softmax units
+    url: https://www.deeplearningbook.org/contents/mlp.html
+  - title: Hinton, Vinyals & Dean (2015). Distilling the Knowledge in a Neural Network (temperature)
+    url: https://arxiv.org/abs/1503.02531
+practice:
+  recall:
+    - q: Write softmax and state two properties of its output.
+      a: "$p_i = e^{z_i}/\\sum_j e^{z_j}$. Every $p_i>0$ and $\\sum_i p_i = 1$, so it is a probability distribution. Larger logits get larger probabilities, in proportion to $e^{z}$."
+    - q: Why do implementations subtract max(z) before exponentiating?
+      a: "Softmax is invariant to adding a constant to all logits, so the result is identical, but the largest exponent becomes $e^0=1$, which cannot overflow. Without it, $e^{1000}$ is inf and the output becomes NaN."
+    - q: What does temperature do?
+      a: "Divide the logits by $T$ before softmax. $T<1$ sharpens the distribution towards the argmax; $T>1$ flattens it towards uniform; $T=1$ leaves it unchanged."
+    - q: What is the gradient of cross-entropy with respect to the logits when combined with softmax?
+      a: "$\\partial\\mathcal L/\\partial z = p - y$: the predicted probabilities minus the one-hot target. Simple, bounded, and never vanishes while the prediction is wrong."
+  grill:
+    - q: Why does attention divide by $\sqrt{d_k}$, in terms of the softmax Jacobian?
+      a: "Dot products of $d_k$-dimensional unit-variance vectors have variance $d_k$. Large logits make the softmax nearly one-hot, and its Jacobian $\\mathrm{diag}(p)-pp^\\top$ is then nearly zero, so gradients to Q and K vanish. Dividing by $\\sqrt{d_k}$ restores unit variance, i.e. a sensible temperature."
+    - q: You see NaN in training only for very long sequences in an attention layer. Softmax suspects?
+      a: "Fully masked rows: if every key in a row is masked with −inf, softmax computes 0/0. Also FP16 overflow of large logits. Use a large finite negative mask value or handle empty rows, keep softmax in FP32, and use the max-subtraction trick."
+  runit:
+    - prompt: "Logits z = [2.0, 1.0, 0.1]. What is the probability of the first class at temperature T = 0.5?"
+      code: |
+        import numpy as np
+        def softmax(z, T=1.0):
+            z = np.asarray(z, float) / T
+            e = np.exp(z - z.max())
+            return e / e.sum()
+        print("T=1:  ", softmax([2.0, 1.0, 0.1]).round(4))
+        print("T=0.5:", softmax([2.0, 1.0, 0.1], 0.5).round(4))
+        print(round(float(softmax([2.0, 1.0, 0.1], 0.5)[0]), 4))
+      answer: 0.8638
+      tolerance: 0.01
+      explain: "At T = 1 the first class gets 0.659. Halving the temperature doubles the logit gaps (4, 2, 0.2), so the first class rises to 0.864: lower temperature, sharper distribution."
+  explain:
+    prompt: Explain softmax and temperature in two minutes.
+    script: |
+      Softmax turns a list of scores into probabilities. You exponentiate each score and divide by the sum, so everything is positive and adds up to one. Bigger scores get more probability, in proportion to e to the score, but never all of it, which is why it is called a soft argmax.
+
+      Two practical facts. It does not care about adding a constant to every score, so we subtract the largest score first to keep the exponentials from overflowing. And for the log-probabilities we use log-softmax, which is computed stably with the log-sum-exp trick.
+
+      Temperature divides the scores before the softmax. Low temperature makes the gaps larger, so the distribution becomes peaked, close to argmax. High temperature flattens it towards uniform. That is the knob in sampling, in distillation, and in attention, where dividing by the square root of d_k keeps the softmax from saturating. A saturated softmax has an almost-zero Jacobian, so gradients stop flowing.
+changelog:
+  - date: 2026-12-01
+    summary: Expanded the demo stub into a full page; merged the softmax section of the losses chapter; added derivation, code and practice.
+    sections: []
 ---
 
 import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
 import SoftmaxTemperature from '../../../../components/SoftmaxTemperature';
-import RelatedTopics from '../../../../components/RelatedTopics.astro';
-import Backlinks from '../../../../components/Backlinks.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-:::note[Stub]
-This note is a short stub. It exists so that linking, backlinks and the knowledge graph have something to connect to.
-:::
+## The problem
 
-## Intuition
+Many models end with a list of raw scores, called **logits**: one per class, per vocabulary token, or per key in attention. Logits can be any real numbers, negative or huge, and they do not add up to anything in particular. But you usually need probabilities: to compute a likelihood-based loss, to sample the next token, or to take a weighted average. You need a function that turns arbitrary scores into a valid probability distribution, keeps their order, and is differentiable so the model can learn through it.
 
-Softmax is a "soft" argmax. Instead of putting all the probability on the largest score, it shares probability out in proportion to $e^{\text{score}}$, so larger scores win more but never everything.
+## The key idea
 
-<SoftmaxTemperature client:visible logits={[3.0, 1.5, 0.8, 0.1, -0.6, -1.2]} />
+Make every score positive by exponentiating it, then divide by the total so they sum to 1:
 
-## Gotchas
+$$
+\mathrm{softmax}(z)_i=\frac{e^{z_i}}{\sum_j e^{z_j}}
+$$
+
+Exponentiation keeps the order (bigger score, bigger result) and exaggerates differences: a logit that is larger by 1 gets $e\approx2.7$ times more weight. Softmax is a "soft" argmax. The largest score wins most of the probability but never all of it, and every option keeps a little, which is what makes it differentiable.
+
+## How it works
+
+### Shift invariance and the max trick
+
+Adding the same constant $c$ to every logit changes nothing, because $e^{c}$ cancels between the top and the bottom:
+
+$$
+\frac{e^{z_i+c}}{\sum_j e^{z_j+c}}=\frac{e^{c}e^{z_i}}{e^{c}\sum_j e^{z_j}}=\frac{e^{z_i}}{\sum_j e^{z_j}}
+$$
+
+Implementations use this to stay safe: subtract $\max(z)$ first. The largest exponent becomes $e^0=1$, so nothing overflows (in FP32, $e^{89}$ is already infinity), and the result is mathematically identical.
+
+For log-probabilities, never compute `log(softmax(z))`, because tiny probabilities round to 0 and $\log 0=-\infty$. Use the **log-sum-exp** form directly:
+
+$$
+\log\mathrm{softmax}(z)_i=z_i-\Big(m+\log\sum_j e^{z_j-m}\Big),\qquad m=\max_j z_j
+$$
+
+which is what `torch.log_softmax` and `F.cross_entropy` do internally.
+
+### Temperature
+
+Divide the logits by a temperature $T>0$ before the softmax:
+
+$$
+\mathrm{softmax}(z/T)_i=\frac{e^{z_i/T}}{\sum_j e^{z_j/T}}
+$$
+
+A small $T$ stretches the gaps between logits, so the distribution concentrates on the largest one; as $T\to0$ it becomes argmax. A large $T$ shrinks the gaps, so the distribution flattens; as $T\to\infty$ it becomes uniform. Temperature appears in [sampling](/inference/decoding/decoding-strategies/) (creativity vs determinism), in [knowledge distillation](/fine-tuning/objectives/knowledge-distillation/) (softer teacher targets), in contrastive losses, and implicitly in attention, where dividing by $\sqrt{d_k}$ is a fixed temperature.
+
+<SoftmaxTemperature
+	client:visible
+	logits={[3.0, 1.5, 0.8, 0.1, -0.6, -1.2]}
+	labels={['mat', 'rug', 'sofa', 'floor', 'moon', 'idea']}
+	caption="Next-token logits for “the cat sat on the ___”. Drag the temperature: low values put almost everything on “mat” (and would give near-zero gradients), high values spread probability onto “moon” and “idea”."
+/>
+
+### The Jacobian, and why saturation kills learning
+
+The derivative of output $i$ with respect to logit $j$ is
+
+$$
+\frac{\partial p_i}{\partial z_j}=p_i(\delta_{ij}-p_j)\qquad\text{or in matrix form}\qquad J=\mathrm{diag}(p)-pp^\top
+$$
+
+When $p$ is nearly one-hot, say $p\approx(1,0,0)$, every entry of $J$ is close to zero: $p_1(1-p_1)\approx0$ and $p_ip_j\approx0$. A **saturated** softmax passes almost no gradient back to its logits. This is why the [attention](/transformers/attention/scaled-dot-product-attention/) score is scaled by $1/\sqrt{d_k}$: without it the logits grow with $d_k$, the softmax saturates, and the query and key projections stop learning.
+
+### Softmax with cross-entropy
+
+Combined with the [cross-entropy](/foundations/losses/cross-entropy/) loss $\mathcal L=-\log p_y$, the Jacobian collapses into something remarkably simple:
+
+$$
+\frac{\partial\mathcal L}{\partial z}=p-y
+$$
+
+where $y$ is the one-hot target. The gradient is "what you predicted minus what was right". It stays large while the prediction is wrong, even though the softmax alone might be saturated, which is why classification heads always pair the two and why frameworks fuse them into one numerically stable op.
+
+## A worked example
+
+Logits $z=[2.0,\;1.0,\;0.1]$.
+
+1. Subtract the max (2.0): $[0,\;-1.0,\;-1.9]$.
+2. Exponentiate: $[1,\;0.368,\;0.150]$. Sum: $1.518$.
+3. Divide: $p=[0.659,\;0.242,\;0.099]$.
+
+Now $T=0.5$: the logits become $[4,\;2,\;0.2]$, the shifted exponents $[1,\;0.135,\;0.022]$, and $p=[0.864,\;0.117,\;0.019]$. Halving the temperature moved the top class from 66% to 86%.
+
+If the true class is the second one, the cross-entropy gradient at $T=1$ is $p-y=[0.659,\;-0.758,\;0.099]$: push the first logit down, the second up hard, the third down a little.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Derivation of $p-y$.** $\mathcal L=-\log p_y=-z_y+\log\sum_j e^{z_j}$. Then $\partial\mathcal L/\partial z_k=-\delta_{ky}+e^{z_k}/\sum_je^{z_j}=p_k-y_k$.
+
+**Softmax as maximum entropy.** Among all distributions with a fixed expected score $\sum_ip_iz_i$, the one with maximum entropy is $p\propto e^{z/T}$, with $T$ the Lagrange multiplier. Softmax is the "least committed" distribution consistent with the scores.
+
+**The Gumbel trick.** $\arg\max_i(z_i+g_i)$ with i.i.d. Gumbel noise $g_i$ samples exactly from $\mathrm{softmax}(z)$, the basis of Gumbel-softmax relaxations.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Think of an election where each candidate's vote share is proportional to $e^{\text{popularity}}$. A slightly more popular candidate wins noticeably more, a much more popular one wins almost everything, but nobody gets exactly zero. Temperature is how polarised the voters are: cold voters all pick the favourite, hot voters spread out.
+</TabItem>
+<TabItem label="💾 Cost">
+Softmax over $V$ entries is $O(V)$: one max, one exp and one sum per entry. For a 128K-token vocabulary at every position of a long batch this is real memory traffic; the logits tensor alone is $\text{batch}\times\text{seq}\times V$ (for 8 × 4,096 × 128K in FP32: 17 GB), which is why LLM training code computes the loss in chunks or fuses it with the output projection. In attention, FlashAttention avoids materialising the softmax matrix by computing it in tiles with an "online" running max and sum.
+</TabItem>
+<TabItem label="🏭 Production">
+- Use `F.cross_entropy(logits, target)` on raw logits; it applies log-softmax internally. Do not apply softmax first.
+- Keep softmax in FP32 under mixed precision (autocast does this).
+- For sampling, apply temperature to logits before softmax, then top-k/top-p filtering.
+- For attention masks, use a large finite negative value or handle fully masked rows to avoid 0/0.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why softmax plus cross-entropy?"** Softmax turns logits into a distribution; cross-entropy is its negative log-likelihood. Together the gradient is $p-y$: simple, bounded and non-vanishing while the model is wrong, and computable in a numerically stable fused form.
+
+**"What happens at very low temperature?"** The softmax approaches argmax and saturates; its Jacobian goes to zero, so learning through it stalls. For sampling, it becomes greedy decoding.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import numpy as np
+
+def softmax(z, T=1.0, axis=-1):
+    z = np.asarray(z, float) / T
+    z = z - z.max(axis=axis, keepdims=True)          # shift invariance: no overflow
+    e = np.exp(z)
+    return e / e.sum(axis=axis, keepdims=True)
+
+def log_softmax(z, axis=-1):
+    m = z.max(axis=axis, keepdims=True)
+    return z - (m + np.log(np.exp(z - m).sum(axis=axis, keepdims=True)))
+
+z = np.array([2.0, 1.0, 0.1])
+p = softmax(z)
+print(p.round(3), softmax(z, T=0.5).round(3))
+print(softmax(np.array([1000.0, 999.0])).round(3))   # naive exp would overflow
+J = np.diag(p) - np.outer(p, p)
+print(J.round(3))
+print((p - np.array([0, 1, 0])).round(3))            # cross-entropy gradient for class 1
+```
+
+Expected output: `[0.659 0.242 0.099] [0.864 0.117 0.019]`, then `[0.731 0.269]`, then the 3×3 Jacobian (diagonal `0.225 0.184 0.089`), then `[ 0.659 -0.758  0.099]`.
+
+## Trade-offs and comparisons
+
+| | Softmax | Sigmoid (per class) | Argmax |
+| --- | --- | --- | --- |
+| Output | One distribution over all classes | Independent probability per class | One-hot |
+| Classes | Mutually exclusive | Multi-label | — |
+| Differentiable | Yes | Yes | No |
+| Typical use | Multi-class heads, LM output, attention | Multi-label, binary heads, GLU gates | Greedy decoding, evaluation |
+
+## Gotchas and failure modes
 
 <Callout variant="gotcha" title="Overflow">
-`np.exp(1000)` is `inf`. Always compute `np.exp(z - z.max())`; the result is mathematically identical.
+`np.exp(1000)` is `inf`, and `inf/inf` is NaN. Always compute `np.exp(z - z.max())`; the result is mathematically identical.
 </Callout>
 
-## Connections
+<Callout variant="gotcha" title="Softmax before cross_entropy">
+`F.cross_entropy` expects raw logits. Feeding it probabilities applies softmax twice, which flattens the distribution and weakens the gradients. Training still runs, just worse.
+</Callout>
 
-<RelatedTopics />
-
-<Backlinks />
+<Callout variant="gotcha" title="The wrong axis">
+Softmax over the batch axis or the query axis still returns numbers in (0, 1). Assert that the intended axis sums to 1.
+</Callout>

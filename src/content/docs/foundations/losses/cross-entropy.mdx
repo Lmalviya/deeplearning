@@ -1,0 +1,332 @@
+---
+title: Cross-Entropy and Negative Log-Likelihood
+description: The standard classification and language-modelling loss — the negative log-probability of the right answer — and why it is maximum likelihood in disguise.
+tags: [losses, probability, basics]
+level: beginner
+prerequisites: [foundations/building-blocks/softmax]
+related: [foundations/math/kl-divergence, foundations/losses/label-smoothing, foundations/losses/class-imbalance, pretraining/objectives/causal-language-modeling, evaluation/training-metrics/perplexity]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 7
+sidebar:
+  order: 1
+tldr:
+  - "**Entropy** $H(P)=-\\sum P\\log P$: the average surprise of a distribution. 1 bit for a fair coin, 0 for a certain outcome."
+  - "**Cross-entropy** $H(P,Q)=-\\sum P\\log Q$: the average cost of encoding $P$'s outcomes with $Q$'s code. $H(P,Q)=H(P)+KL(P\\Vert Q)$, so minimising it minimises KL."
+  - "With one-hot labels it is just $-\\log Q(\\text{true class})$: only the probability of the right answer matters."
+  - "**Binary** CE (sigmoid, one output; also multi-label) and **categorical** CE (softmax, mutually exclusive classes) both have gradient **prediction − target** with respect to the logits."
+  - "It *is* maximum likelihood: Gaussian noise → MSE, Laplace → MAE, Bernoulli → BCE, Categorical → CE."
+  - "Always feed raw logits to `CrossEntropyLoss` / `BCEWithLogitsLoss`; they use the stable log-sum-exp internally. `NLLLoss` expects log-probabilities."
+key_formulas:
+  - label: Cross-entropy and its decomposition
+    tex: H(P,Q)=-\sum_x P(x)\log Q(x)=H(P)+D_{KL}(P\Vert Q)
+  - label: Binary cross-entropy (stable form on logit z)
+    tex: \mathrm{BCE}(z,y)=\max(z,0)-zy+\log\!\big(1+e^{-|z|}\big)
+  - label: Gradient with respect to logits
+    tex: \frac{\partial\mathcal L}{\partial z}=\hat y-y
+quick_gotchas:
+  - Never apply softmax (or sigmoid) before CrossEntropyLoss (or BCEWithLogitsLoss).
+  - NLLLoss expects log-probabilities, not probabilities; feeding probabilities trains silently and badly.
+  - Softmax CE assumes exactly one correct class. For multi-label use per-class sigmoid + BCE.
+coverage:
+  covered: [definition, math, intuition, code, tradeoffs, interview, failure-modes]
+  added: [visual, motivation, cost, production]
+  thin: []
+sources:
+  - re/Loss_functions/Chapter_2.md § 1–4, § 11 (interview questions)
+  - re/Loss_functions/Chapter_1.md § 1 What is a loss, § 5 NLL, § 8 (interview questions)
+  - re/Loss_functions/Chapter_1a.md § C Probabilistic basis
+references:
+  - title: Shannon (1948). A Mathematical Theory of Communication
+  - title: Goodfellow, Bengio & Courville (2016). Deep Learning, §5.5 Maximum likelihood estimation
+    url: https://www.deeplearningbook.org/contents/ml.html
+  - title: PyTorch docs — CrossEntropyLoss, NLLLoss, BCEWithLogitsLoss
+    url: https://pytorch.org/docs/stable/nn.html#loss-functions
+practice:
+  recall:
+    - q: Define entropy and cross-entropy.
+      a: "Entropy $H(P)=-\\sum_x P(x)\\log P(x)$ is the average surprise (bits or nats) of outcomes from $P$. Cross-entropy $H(P,Q)=-\\sum_x P(x)\\log Q(x)$ is the average cost of encoding outcomes from $P$ using a code built for $Q$."
+    - q: Why does minimising cross-entropy also minimise KL divergence?
+      a: "$H(P,Q)=H(P)+D_{KL}(P\\Vert Q)$. The data distribution $P$ does not depend on the model, so $H(P)$ is a constant, and the two objectives differ only by that constant."
+    - q: What does cross-entropy reduce to with one-hot labels?
+      a: "$-\\log Q(y_{\\text{true}})$, the negative log-probability the model gives the correct class. The other classes' probabilities matter only through the normalisation."
+    - q: When do you use BCE and when categorical CE?
+      a: "Categorical CE (softmax) when exactly one class is correct (mutually exclusive). BCE (independent sigmoid per output) for binary problems and for multi-label problems where several classes can be true at once."
+    - q: Which noise or outcome distribution gives which loss under maximum likelihood?
+      a: "Gaussian → MSE, Laplace → MAE, Bernoulli → BCE, Categorical → cross-entropy, Poisson → Poisson NLL."
+    - q: What is the difference between nn.CrossEntropyLoss and nn.NLLLoss?
+      a: "CrossEntropyLoss takes raw logits and applies log_softmax then NLL internally. NLLLoss takes log-probabilities that you computed yourself (with log_softmax) and returns −log p of the target."
+  grill:
+    - q: Why is cross-entropy preferred over MSE on softmax probabilities for classification?
+      a: "With MSE on probabilities, the gradient with respect to the logits includes the softmax Jacobian, which vanishes when the model is confidently wrong (saturated), so learning stalls exactly when it is most needed. Cross-entropy's gradient is $p-y$, large whenever the prediction is wrong. CE is also the maximum-likelihood loss for categorical outcomes."
+    - q: "1,000 positives vs 100,000 negatives: what loss do you start with?"
+      a: "BCEWithLogitsLoss with pos_weight ≈ 100 (negatives/positives) as a first step, then consider focal loss for hard examples or resampling. Evaluate with precision/recall and PR-AUC, not accuracy, which would be 99% for an always-negative model."
+  breakit:
+    - title: Loss decreases but accuracy is stuck at chance
+      symptoms: "A 10-class classifier's loss falls from 2.30 to about 2.0 and then crawls. Accuracy stays near 10%. The model ends in `nn.Softmax(dim=1)` and the loss is `nn.CrossEntropyLoss()`."
+      postmortem: "Softmax was applied twice: once in the model and again inside CrossEntropyLoss. Probabilities in [0, 1] used as logits give a nearly uniform second softmax, so the loss can only move from 2.30 (ln 10) by a little and gradients are tiny. Fix: remove the final Softmax and feed raw logits. Apply softmax only at inference when you need probabilities."
+      root_cause: Softmax applied before a loss that already includes log_softmax.
+  runit:
+    - prompt: "A 4-class model outputs logits [2.0, 0.5, −1.0, 0.0] and the true class is index 1. What is the cross-entropy loss (natural log)?"
+      code: |
+        import numpy as np
+        z = np.array([2.0, 0.5, -1.0, 0.0]); y = 1
+        logp = z - (z.max() + np.log(np.exp(z - z.max()).sum()))   # log_softmax
+        print("probabilities:", np.exp(logp).round(3))
+        print("gradient p - y:", (np.exp(logp) - np.eye(4)[y]).round(3))
+        print(round(float(-logp[y]), 4))
+      answer: 1.8423
+      tolerance: 0.01
+      explain: "Softmax gives p ≈ [0.710, 0.158, 0.035, 0.096]. The loss is −ln(0.158) ≈ 1.84. A uniform guess would score ln 4 ≈ 1.39, so this confident prediction for the wrong class is worse than guessing."
+  explain:
+    prompt: Explain cross-entropy loss from first principles in two minutes.
+    script: |
+      Entropy measures how surprising outcomes from a distribution are on average: one bit for a fair coin, zero for something certain. Cross-entropy asks how surprising the real outcomes are when you judge them with the model's distribution. You average minus log of the probability the model gave to what actually happened.
+
+      With one-hot labels that is just minus log of the probability of the correct class. A confident correct answer costs almost nothing; a confident wrong answer costs a lot, without limit as the probability goes to zero.
+
+      Cross-entropy equals the data's own entropy plus the KL divergence from the data to the model. The entropy is fixed, so minimising cross-entropy is minimising KL, and it is exactly maximum likelihood. The same idea gives MSE for Gaussian noise and MAE for Laplace noise.
+
+      In practice you pair it with softmax for one-correct-class problems or with a sigmoid per output for binary and multi-label problems. In both cases the gradient with respect to the logits is simply prediction minus target, and you always hand the loss raw logits so the library can use the stable log-sum-exp form.
+changelog:
+  - date: 2026-12-01
+    summary: Merged the entropy, cross-entropy, BCE, NLL and MLE sections from three loss-function notes; added plots, verified code and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A **loss function** measures how far a model's predictions are from the truth, and training means minimising it. (A *loss* is the error on one example, the *cost* is the average over the data, and the *objective* is what you actually optimise, which may add regularisation.) For classification, and for language models predicting the next token, the model outputs **probabilities**. You need a loss that rewards putting high probability on what actually happened, punishes confident mistakes hard, is differentiable, and is numerically stable. You also want a principled reason to pick it, not a guess.
+
+## The key idea
+
+Score the model by **how surprised it is by the truth**. Surprise is $-\log(\text{probability})$: an event you gave probability 1 costs 0, probability 0.5 costs 0.69 nats (1 bit), probability 0.01 costs 4.6 nats. Averaging that surprise over the data is **cross-entropy**. It turns out to be exactly maximum likelihood, and it is the same idea as KL divergence with the constant part removed.
+
+## How it works
+
+### Entropy: the average surprise
+
+$$
+H(P)=-\sum_x P(x)\log P(x)
+$$
+
+Entropy measures how uncertain a distribution is. It is high when probability is spread out and low when it is concentrated.
+
+| Distribution | Entropy (bits) |
+| --- | --- |
+| $[0.5,\ 0.5]$ | 1 (maximum for two outcomes) |
+| $[0.9,\ 0.1]$ | 0.47 |
+| $[1,\ 0]$ | 0 (no uncertainty) |
+
+<Calculator
+	client:visible
+	title="Entropy of a two-outcome distribution"
+	inputs={[{ id: 'p', label: 'Probability of outcome A', min: 0.001, max: 0.999, step: 0.001, value: 0.9 }]}
+	outputs={[
+		{ label: 'Entropy (bits)', expr: '-(p*log2(p) + (1-p)*log2(1-p))', digits: 3, main: true },
+		{ label: 'Entropy (nats)', expr: '-(p*log(p) + (1-p)*log(1-p))', digits: 3 },
+		{ label: 'Surprise if A happens', expr: '-log(p)', digits: 3, note: 'nats' },
+		{ label: 'Surprise if B happens', expr: '-log(1-p)', digits: 3, note: 'nats' },
+	]}
+	caption="At p = 0.5 entropy peaks at 1 bit. Entropy is the probability-weighted average of the two surprises."
+/>
+
+### Cross-entropy: judging the truth with the model's distribution
+
+$$
+H(P,Q)=-\sum_x P(x)\log Q(x)
+$$
+
+$P$ is the true distribution (the labels) and $Q$ is the model's prediction. In coding terms, it is the average number of bits (or nats) needed to encode outcomes from $P$ using a code built for $Q$. It splits neatly:
+
+$$
+H(P,Q)=H(P)+D_{KL}(P\Vert Q)
+$$
+
+$H(P)$ does not depend on the model, so **minimising cross-entropy is the same as minimising the [KL divergence](/foundations/math/kl-divergence/) from the data to the model**.
+
+**With one-hot labels**, which is the usual case, all terms but one vanish:
+
+$$
+H(P,Q)=-\log Q(y_{\text{true}})
+$$
+
+Only the probability given to the correct answer matters. The other classes are pushed down indirectly, because the probabilities must sum to 1.
+
+### Cross-entropy is maximum likelihood
+
+Given i.i.d. data, maximum likelihood picks the parameters that make the observed labels most probable: maximise $\prod_i p_\theta(y_i\mid x_i)$. Taking minus the log turns the product into a sum (and avoids underflow from multiplying many small numbers) without moving the optimum:
+
+$$
+\mathrm{NLL}(\theta)=-\sum_i\log p_\theta(y_i\mid x_i)
+$$
+
+This **negative log-likelihood** is cross-entropy with one-hot labels. Choosing a loss is therefore choosing an assumption about how the data were generated:
+
+| Assumed distribution of the target | Maximum-likelihood loss | Typical use |
+| --- | --- | --- |
+| Gaussian noise around the prediction | MSE | Regression with clean data |
+| Laplace (heavy-tailed) noise | MAE | Regression with outliers |
+| Bernoulli | Binary cross-entropy | Binary and multi-label classification |
+| Categorical | Cross-entropy / NLL | Multi-class classification, next-token prediction |
+| Poisson | Poisson NLL | Count data |
+
+The regression cases are worked through on the [regression losses](/foundations/losses/regression-losses/) page.
+
+### Binary cross-entropy
+
+For a binary label $y\in\{0,1\}$ and predicted probability $\hat y=\sigma(z)$ from a single logit $z$:
+
+$$
+\mathrm{BCE}=-\big[y\log\hat y+(1-y)\log(1-\hat y)\big]
+$$
+
+The two terms handle the two cases: when $y=1$ the loss is $-\log\hat y$, large if $\hat y$ is near 0; when $y=0$ it is $-\log(1-\hat y)$, large if $\hat y$ is near 1.
+
+| Prediction $\hat y$ | True $y$ | Loss |
+| --- | --- | --- |
+| 0.9 | 1 | $-\ln0.9=0.105$ (confident and right) |
+| 0.5 | 1 | $-\ln0.5=0.693$ (unsure) |
+| 0.1 | 1 | $-\ln0.1=2.303$ (confident and wrong) |
+
+The gradient with respect to the logit is simply $\partial\mathrm{BCE}/\partial z=\hat y-y$: the sigmoid's derivative cancels against the log. For **multi-label** problems (several classes can be true at once), give each class its own sigmoid and BCE; there is no competition between classes.
+
+**Stability.** Computing `log(sigmoid(z))` fails for large $|z|$: the sigmoid rounds to exactly 0 or 1 and the log becomes $-\infty$. The stable form works directly on the logit:
+
+$$
+\mathrm{BCE}(z,y)=\max(z,0)-zy+\log\!\big(1+e^{-|z|}\big)
+$$
+
+which is what `BCEWithLogitsLoss` computes.
+
+### Categorical cross-entropy (softmax + CE)
+
+For $C$ mutually exclusive classes, the model outputs logits $z$, [softmax](/foundations/building-blocks/softmax/) turns them into $\hat y$, and
+
+$$
+\mathrm{CE}=-\sum_{c=1}^{C}y_c\log\hat y_c=-\log\hat y_{\text{true}},\qquad \frac{\partial\mathrm{CE}}{\partial z_c}=\hat y_c-y_c
+$$
+
+Again the gradient is "prediction minus target": $\hat y_c-1$ for the correct class, $\hat y_c$ for the others. Over a batch the loss is averaged. Language models use exactly this at every position, with $C$ equal to the vocabulary size (for example 128,000 for LLaMA-3).
+
+Why not MSE on the probabilities? The plot shows the loss as a function of the probability given to the correct class.
+
+<FunctionPlot
+	client:visible
+	title="Loss vs. probability of the correct class"
+	x={[0.005, 1]}
+	y={[0, 5]}
+	xLabel="probability given to the correct class"
+	yLabel="loss"
+	curves={[
+		{ label: 'Cross-entropy −log p', expr: '-log(x)' },
+		{ label: 'Squared error (1 − p)²', expr: '(1-x)**2' },
+		{ label: 'CE gradient magnitude |∂/∂p|', expr: '1/x', dash: true, hidden: true },
+	]}
+	caption="Cross-entropy grows without limit as the correct class's probability goes to 0, so confident mistakes are punished hard. Squared error tops out at 1, and through a saturated softmax its gradient almost vanishes exactly when the model is confidently wrong."
+/>
+
+### Which PyTorch function takes what
+
+| Function | Input | What it does |
+| --- | --- | --- |
+| `CrossEntropyLoss` | raw logits `(N, C)`, class indices | `log_softmax` then NLL, fused and stable |
+| `NLLLoss` | log-probabilities | returns $-\log p_{\text{target}}$ |
+| `BCEWithLogitsLoss` | raw logits, 0/1 targets | sigmoid + BCE, stable form |
+| `BCELoss` | probabilities | BCE only; less stable (clamps the log) |
+
+**Rule of thumb:** always give PyTorch losses raw logits and let them handle the softmax or sigmoid.
+
+## A worked example
+
+Four classes, logits $z=[2.0,\ 0.5,\ -1.0,\ 0.0]$, true class index 1.
+
+1. Softmax: $\hat y\approx[0.710,\ 0.158,\ 0.035,\ 0.096]$.
+2. Loss: $-\ln 0.158\approx1.84$. A uniform guess would cost $\ln4\approx1.39$, so this confident-but-wrong prediction is *worse than guessing*.
+3. Gradient on the logits: $\hat y-y\approx[0.710,\ -0.842,\ 0.035,\ 0.096]$. Push class 0 down hard, class 1 up hard, the others down slightly.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Gradient of categorical CE.** $\mathcal L=-z_y+\log\sum_je^{z_j}$, so $\partial\mathcal L/\partial z_k=-\mathbb 1[k=y]+\hat y_k$.
+
+**Gradient of BCE.** With $\hat y=\sigma(z)$ and $\sigma'=\sigma(1-\sigma)$: $\partial\mathcal L/\partial z=-y(1-\hat y)+(1-y)\hat y=\hat y-y$.
+
+**Why log?** Log is monotonic, so it does not move the maximum of the likelihood; it turns products into sums, which are numerically stable; and it maps $(0,1]$ to $(-\infty,0]$, giving gradients that grow as the model becomes confidently wrong.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Cross-entropy is a weather forecaster's score. If the forecaster said 90% rain and it rained, the penalty is small. If they said 1% rain and it poured, the penalty is huge. A forecaster who always says 50% is never humiliated but never rewarded either. The only way to score well on average is to give honest, sharp probabilities.
+</TabItem>
+<TabItem label="💾 Cost">
+For a language model the loss itself is cheap, but its input is not: the logits tensor is batch × sequence × vocabulary. For 8 × 4,096 × 128,000 in FP32 that is about 17 GB, plus the same again for its gradient. Large-vocabulary training therefore computes the loss in chunks or fuses it with the final projection (for example "cut cross-entropy" or Liger kernels) so the full logits never exist at once.
+</TabItem>
+<TabItem label="🏭 Production">
+- Use `ignore_index=-100` to mask padding and prompt tokens in language-model training (see [instruction tuning](/fine-tuning/objectives/instruction-tuning/)).
+- Compute the loss in FP32 under mixed precision.
+- Report cross-entropy in nats; perplexity is $e^{\text{CE}}$ (see [perplexity](/evaluation/training-metrics/perplexity/)).
+- For imbalanced classes, add class weights or use focal loss ([class imbalance](/foundations/losses/class-imbalance/)); for overconfidence, add [label smoothing](/foundations/losses/label-smoothing/).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"BCE vs CE?"** BCE: one sigmoid per output, independent decisions, so binary and multi-label. CE: one softmax over all classes, exactly one correct class. Softmax forces probabilities to sum to 1, which encodes mutual exclusivity.
+
+**"Explain the link between MLE and cross-entropy."** Maximising $\prod p(y_i\mid x_i)$ equals minimising $-\sum\log p(y_i\mid x_i)$, the NLL. For a categorical model that is cross-entropy with one-hot targets. So cross-entropy loss *is* maximum likelihood.
+
+**"Why give logits rather than probabilities to the loss?"** Numerical stability (log-sum-exp avoids overflow and log(0)) and speed (fused kernel).
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch, torch.nn as nn, torch.nn.functional as F
+
+logits = torch.tensor([[2.0, 0.5, -1.0, 0.0]])
+target = torch.tensor([1])
+ce = nn.CrossEntropyLoss()(logits, target)
+nll = nn.NLLLoss()(F.log_softmax(logits, dim=1), target)
+print(ce.item(), nll.item())                     # identical
+
+# Binary / multi-label: stable BCE from logits
+z = torch.tensor([3.0, -2.0, 50.0])
+y = torch.tensor([1.0, 0.0, 0.0])
+print(nn.BCEWithLogitsLoss(reduction="none")(z, y))
+manual = z.clamp(min=0) - z * y + torch.log1p(torch.exp(-z.abs()))
+print(manual)                                    # same numbers, no overflow at z = 50
+```
+
+Expected output: `1.8423... 1.8423...`, then `tensor([4.8587e-02, 1.2693e-01, 5.0000e+01])` twice.
+
+## Trade-offs and comparisons
+
+| Loss | Task | Output layer | Handles imbalance | Key hyperparameter |
+| --- | --- | --- | --- | --- |
+| BCE | Binary, multi-label | sigmoid per output | No (add `pos_weight`) | — |
+| Categorical CE | Multi-class | softmax | No (add class weights) | — |
+| CE + label smoothing | Multi-class, overconfident models | softmax | No | ε |
+| Focal loss | Dense prediction, severe imbalance | sigmoid / softmax | Yes, dynamically | γ, α |
+| MSE / MAE / Huber | Regression | linear | — | δ (Huber) |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Double softmax">
+A model ending in `nn.Softmax` fed into `nn.CrossEntropyLoss` applies softmax twice. Training runs, the loss barely moves, accuracy stays low. Output raw logits.
+</Callout>
+
+<Callout variant="gotcha" title="Probabilities into NLLLoss">
+`NLLLoss` expects log-probabilities. Feeding probabilities (positive numbers) makes the loss negative and meaningless, with no error raised.
+</Callout>
+
+<Callout variant="gotcha" title="Softmax for multi-label targets">
+If an example can belong to several classes, softmax forces them to compete for one unit of probability. Use per-class sigmoid with BCE.
+</Callout>
+
+<Callout variant="gotcha" title="Judging an imbalanced model by loss or accuracy">
+A model that always predicts the majority class can have low loss and 99% accuracy on a 1:99 split. Evaluate with precision, recall, F1 and PR-AUC.
+</Callout>

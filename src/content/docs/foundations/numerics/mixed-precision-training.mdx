@@ -22,9 +22,9 @@ key_formulas:
   - label: Training memory with Adam (bytes per parameter)
     tex: \underbrace{2}_{\text{bf16 w}}+\underbrace{2}_{\text{bf16 grad}}+\underbrace{4}_{\text{fp32 master}}+\underbrace{8}_{\text{Adam } m,v}=16
 quick_gotchas:
-  - No FP32 master copy → loss looks fine early, then the model stops improving.
-  - FP16 NaN that disappears in FP32 or BF16 is a range problem, not an exploding-gradient problem; clipping alone will not fix it.
-  - Mixed precision does not shrink optimizer memory; use ZeRO/FSDP, 8-bit optimizers or PEFT for that.
+  - "No FP32 master copy → loss looks fine early, then the model stops improving."
+  - "FP16 NaN that disappears in FP32 or BF16 is a range problem, not an exploding-gradient problem; clipping alone will not fix it."
+  - "Mixed precision does not shrink optimizer memory; use ZeRO/FSDP, 8-bit optimizers or PEFT for that."
 coverage:
   covered: [definition, motivation, intuition, code, failure-modes, tradeoffs, interview, cost]
   added: [visual, math, production]
