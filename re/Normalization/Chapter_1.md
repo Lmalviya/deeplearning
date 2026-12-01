@@ -145,6 +145,7 @@ Each row is self-contained. No cross-sample dependency.
 ```
 
 γ and β are still size V — one per feature — but now learned across all tokens and all samples.
+(γ and β update by gradient descent along with other parameters)
 
 ### Why This Works for Transformers
 

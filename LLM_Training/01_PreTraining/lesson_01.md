@@ -89,6 +89,9 @@ Why? Two reasons, and both matter in an interview:
 
 **The known downside — exposure bias:** at inference time, the model *does* condition on its own previous outputs, not ground truth. If it makes a mistake early in generation, it's now in a distribution it never saw during training, and errors can compound. This is a real, named problem — bring it up unprompted in interviews, it signals depth.
 
+```
+Scheduled sampling is a training technique for sequence-generating machine learning models that gradually mixes ground-truth data with the model's own predictions to fix training-versus-testing discrepancies. (Do not use Scheduled sampling in llm training because it will slow down the training process, and also it is not effective in large language models.)
+```
 > Production note: at scale, exposure bias is rarely solved with training-time tricks like scheduled sampling — it's just not worth the throughput cost. Instead it's handled downstream: better decoding strategies (nucleus/top-p sampling, beam search variants), and later training stages (SFT, RLHF/DPO) which do train against distributions closer to the model's own outputs and partially correct for this.
 
 **Made concrete — a full worked pass through one sentence.**
@@ -184,7 +187,22 @@ def causal_lm_loss(logits, input_ids, ignore_index=-100):
 1. **Padding must be masked out of the loss.** If sequences in a batch are padded to equal length, the pad tokens must not contribute to the loss — set their label to `ignore_index=-100` (PyTorch's convention), otherwise the model wastes capacity learning to predict padding.
 2. **Numerical stability.** `F.cross_entropy` internally does a fused log-softmax, avoiding computing `softmax` then `log` separately (which is numerically unstable at scale, especially in fp16). Never hand-roll `log(softmax(x))` in production code.
 3. **Loss is computed in fp32** even under mixed-precision (bf16/fp16) training. The matmuls run in reduced precision, but the final loss reduction is upcast — otherwise you get silent precision loss that shows up as noisy, hard-to-reproduce loss curves.
-4. **Logit growth is a real failure mode at scale.** Nothing in the plain cross-entropy loss stops the raw logits from growing very large over long training runs — the softmax is shift-invariant, so the model can drift toward huge logit magnitudes without the loss objecting, and that drift causes instability (loss spikes, precision issues in fp16/bf16). Large-scale training runs (PaLM is a published example) add an auxiliary **z-loss** term, `z_loss = 1e-4 * log(Σ exp(logits))²`, purely to keep the logits' scale bounded. It's a small addition to the code but a real thing to mention if asked "how would you stabilize a large training run."
+4. **Logit growth is a real failure mode at scale.** 
+Logit growth causes training instability and loss spikes in large models because standard cross-entropy loss does not penalize large logit values. 
+```
+Why Logits Grow 
+
+• Shift invariance: Softmax outputs the same values if you add a constant to every logit. 
+• Unbounded drift: The model can increase logit sizes during long training runs without changing the prediction probabilities or increasing the loss. 
+• Numerical instability: Huge numbers break half-precision formats ( or ), causing overflow, underflow, and sudden loss spikes. 
+
+The Z-Loss Solution 
+
+• Auxiliary penalty: Large-scale projects like PaLM add a small penalty called z-loss to the main loss function. 
+• Mathematical formula: $z_{\text{loss}} = 1e^{-4} \times (\log \sum \exp(\text{logits}))^2$ 
+• How it works: It measures the magnitude of the log and penalizes the network if the logit sum grows too large. 
+• Practical benefit: This keeps the logits bounded, protects half-precision math, and prevents sudden training crashes. 
+```
 
 ---
 

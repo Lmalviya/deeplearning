@@ -120,3 +120,13 @@ This is the section that turns "I know what MoE is" into "I understand how train
 1. Why can't you just rely on cross-entropy loss alone to keep MoE routing balanced?
 2. A model has "47B total parameters, 13B active." Explain to a non-ML stakeholder what that actually means for cost and capability.
 3. Your MoE model's aux loss is near zero but you notice 2 of 8 experts have near-zero token counts throughout training. What's the most likely explanation, and what would you check first?
+
+```
+The most likely explanation is a bug or masking issue in the auxiliary loss calculation (or routing implementation) where the loss function falsely calculates perfect balance or ignores the dead experts, while hard constraints or dead initialization actually trap the two experts out of the top-$k$ routing pool. 
+What to Check First 
+
+• The aux loss implementation and masking: Verify whether the code computes the auxiliary/load-balancing loss over the actual routed tokens or if it accidentally excludes the inactive indices, uses a detached tensor, or has a zero-coefficient scaling factor ($\alpha = 0$). 
+• Router logits and gate weights: Inspect the raw router logits before softmax for those two specific experts to see if their weights are permanently saturated, masked, or receiving no gradients due to dead initialization. 
+• Expert capacity and token dropping: Check if a strict capacity factor or hardware/tensor-parallelism bug is dropping or miscounting tokens assigned to those specific expert slots. 
+
+```
