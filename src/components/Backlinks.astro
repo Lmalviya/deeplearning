@@ -1,0 +1,33 @@
+---
+/** "Notes that link here": computed at build time from frontmatter and body links. */
+import { getKnowledgeIndex, type EdgeKind } from '../data/notes';
+import NoteCard from './NoteCard.astro';
+
+interface Props {
+	slug?: string;
+	title?: string;
+}
+const slug = Astro.props.slug ?? Astro.locals.starlightRoute.entry.id;
+const { backlinks } = await getKnowledgeIndex();
+const items = backlinks.get(slug) ?? [];
+const reasonText: Record<EdgeKind, string> = {
+	prerequisite: 'Lists this as a prerequisite',
+	related: 'Lists this as related',
+	link: 'Links here in the text',
+};
+---
+
+<div class="conn-group backlinks not-content">
+	<h3 class="conn-title">{Astro.props.title ?? 'Notes that link here'}</h3>
+	{
+		items.length === 0 ? (
+			<p class="conn-empty">No other note links here yet.</p>
+		) : (
+			<div class="conn-grid">
+				{items.map((b) => (
+					<NoteCard note={b.note} reason={b.kinds.map((k) => reasonText[k]).join('; ')} />
+				))}
+			</div>
+		)
+	}
+</div>

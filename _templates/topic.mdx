@@ -1,0 +1,122 @@
+---
+# Copy this file to src/content/docs/<category>/<slug>.mdx and fill it in.
+# The page URL becomes /<category>/<slug>/ and the slug used in
+# prerequisites/related is "<category>/<slug>".
+title: Topic Name
+description: One-line summary (shown in link previews, cards and search).
+tags: [category, subtopic]
+level: intermediate # beginner | intermediate | advanced
+prerequisites: [] # e.g. [deep-learning/softmax]
+related: [] # e.g. [deep-learning/transformers]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 7
+tldr:
+  - The single most important idea, in one sentence.
+  - The key formula in words, with inline maths like $O(n^2)$.
+  - When to use it, and when not to.
+  - The most common mistake.
+  - "Quote a bullet that contains a colon: like this."
+key_formulas:
+  - label: Main formula
+    tex: y = f(x)
+---
+
+{/* Paths are relative to src/content/docs/<category>/ */}
+import Callout from '../../../components/Callout.astro';
+import CodeRunner from '../../../components/CodeRunner';
+import Exercise from '../../../components/Exercise';
+import Flashcards from '../../../components/Flashcards';
+import StepAnimation from '../../../components/StepAnimation';
+import RelatedTopics from '../../../components/RelatedTopics.astro';
+import Backlinks from '../../../components/Backlinks.astro';
+
+{/* Header, the Quick Revise toggle and the TL;DR are generated from the frontmatter. */}
+
+## Intuition
+
+A plain-language analogy. What problem does this solve, and what would you do without it?
+
+{/* One simple visual: a static figure, an image, or a small component. */}
+
+## Deep dive
+
+### Motivation
+
+### The maths
+
+$$
+y = f(x)
+$$
+
+### Why it works
+
+<Callout variant="formula" title="The one formula to remember">
+$y = f(x)$, and what each symbol means.
+</Callout>
+
+<Callout variant="tip">
+A practical tip.
+</Callout>
+
+## Interactive visualizations
+
+{/* e.g. <SoftmaxTemperature client:visible logits={[2, 1, 0]} /> or a new component */}
+
+## Step by step
+
+{/* <StepAnimation client:visible tokens={[...]} Q={[...]} K={[...]} V={[...]} steps={[{ title, caption }, ...]} />
+    or build a topic-specific stepper with the same Prev/Next/Play pattern. */}
+
+## Runnable code
+
+{/* Put code in src/snippets/<topic>/name.py and import it with ?raw:
+    import mainCode from '../../../snippets/<topic>/main.py?raw'; */}
+
+<CodeRunner client:visible title="main.py" code={`import numpy as np
+
+print(np.arange(5))`} />
+
+## Exercise
+
+<Exercise
+	client:visible
+	title="Exercise title"
+	starter={`# TODO
+`}
+	solution={`print("solution")
+`}
+	hints={['First hint.', 'Second hint.']}
+>
+	Describe the task. Say what "done" looks like (for example, the tests print "All tests passed").
+</Exercise>
+
+## Gotchas
+
+<Callout variant="gotcha" title="Common mistake">
+What goes wrong, why, and how to spot it.
+</Callout>
+
+## Flashcards
+
+<Flashcards
+	client:visible
+	deck="category/slug"
+	cards={[
+		{ q: 'Question 1?', a: 'Answer 1.' },
+		{ q: 'Question 2?', a: 'Answer 2.' },
+		{ q: 'Question 3?', a: 'Answer 3.' },
+		{ q: 'Question 4?', a: 'Answer 4.' },
+		{ q: 'Question 5?', a: 'Answer 5.' },
+	]}
+/>
+
+## Connections
+
+<RelatedTopics />
+
+<Backlinks />
+
+## References
+
+- Author (Year). [Paper title](https://arxiv.org/abs/xxxx.xxxxx).

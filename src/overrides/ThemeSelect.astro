@@ -1,0 +1,111 @@
+---
+/* Starlight's ThemeSelect, except that a reader who never picked a theme
+   gets dark (Starlight's default is to follow the OS). */
+import { Icon } from '@astrojs/starlight/components';
+import Select from '@astrojs/starlight/components/Select.astro';
+---
+
+<starlight-theme-select>
+	{/* TODO: Can we give this select a width that works well for each language’s strings? */}
+	<Select
+		label={Astro.locals.t('themeSelect.accessibleLabel')}
+		options={[
+			{ label: Astro.locals.t('themeSelect.dark'), selected: true, value: 'dark' },
+			{ label: Astro.locals.t('themeSelect.light'), selected: false, value: 'light' },
+			{ label: Astro.locals.t('themeSelect.auto'), selected: false, value: 'auto' },
+		]}
+		width="6.25em"
+	>
+		<Fragment slot="icon">
+			<Icon name="moon" class="sl-theme-icon-dark" />
+			<Icon name="sun" class="sl-theme-icon-light" />
+			<Icon name="laptop" class="sl-theme-icon-auto" />
+		</Fragment>
+	</Select>
+</starlight-theme-select>
+
+{/* Inlined to avoid FOUC. Uses `set:html` to avoid an incorrect type error. */}
+<script
+	is:inline
+	set:html={`(() => {
+		let theme = null;
+		try { theme = localStorage.getItem('starlight-theme'); } catch {}
+		theme = theme === null ? 'dark' : theme || 'auto';
+		document.querySelectorAll('starlight-theme-select select').forEach((s) => { s.value = theme; });
+	})();`}
+></script>
+
+<style>
+	@layer starlight.components {
+		starlight-theme-select:has([value='dark']:not(:checked)) :global(.sl-theme-icon-dark),
+		starlight-theme-select:has([value='light']:not(:checked)) :global(.sl-theme-icon-light),
+		starlight-theme-select:has([value='auto']:not(:checked)) :global(.sl-theme-icon-auto) {
+			display: none;
+		}
+	}
+</style>
+
+<script>
+	type Theme = 'auto' | 'dark' | 'light';
+
+	/** Key in `localStorage` to store color theme preference at. */
+	const storageKey = 'starlight-theme';
+
+	/** Get a typesafe theme string from any JS value (unknown values are coerced to `'auto'`). */
+	const parseTheme = (theme: unknown): Theme =>
+		theme === 'auto' || theme === 'dark' || theme === 'light' ? theme : 'auto';
+
+	/** Load the user’s preference from `localStorage`. */
+	const loadTheme = (): Theme => {
+		let raw: string | null = null;
+		try {
+			raw = localStorage.getItem(storageKey);
+		} catch {
+			/* storage blocked */
+		}
+		// null = never chosen -> dark by default; '' = explicitly chose auto.
+		return raw === null ? 'dark' : parseTheme(raw);
+	};
+
+	/** Store the user’s preference in `localStorage`. */
+	function storeTheme(theme: Theme): void {
+		try {
+			localStorage.setItem(storageKey, theme === 'light' || theme === 'dark' ? theme : '');
+		} catch {
+			/* storage blocked: the choice lasts for this page only */
+		}
+	}
+
+	/** Get the preferred system color scheme. */
+	const getPreferredColorScheme = (): Theme =>
+		matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+
+	/** Update select menu UI, document theme, and local storage state. */
+	function onThemeChange(theme: Theme): void {
+		document
+			.querySelectorAll<HTMLSelectElement>('starlight-theme-select select')
+			.forEach((select) => {
+				select.value = theme;
+			});
+		document.documentElement.dataset.theme = theme === 'auto' ? getPreferredColorScheme() : theme;
+		storeTheme(theme);
+	}
+
+	// React to changes in system color scheme.
+	matchMedia(`(prefers-color-scheme: light)`).addEventListener('change', () => {
+		if (loadTheme() === 'auto') onThemeChange('auto');
+	});
+
+	class StarlightThemeSelect extends HTMLElement {
+		constructor() {
+			super();
+			onThemeChange(loadTheme());
+			this.querySelector('select')?.addEventListener('change', (e) => {
+				if (e.currentTarget instanceof HTMLSelectElement) {
+					onThemeChange(parseTheme(e.currentTarget.value));
+				}
+			});
+		}
+	}
+	customElements.define('starlight-theme-select', StarlightThemeSelect);
+</script>

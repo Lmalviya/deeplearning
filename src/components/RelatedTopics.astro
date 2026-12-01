@@ -1,0 +1,55 @@
+---
+/**
+ * Prerequisite ("Learn first") and related ("Used in") cards, from the
+ * note's frontmatter. Defaults to the current page; pass `slug` to override.
+ */
+import { getKnowledgeIndex } from '../data/notes';
+import NoteCard from './NoteCard.astro';
+
+interface Props {
+	slug?: string;
+}
+const slug = Astro.props.slug ?? Astro.locals.starlightRoute.entry.id;
+const { bySlug } = await getKnowledgeIndex();
+const note = bySlug.get(slug);
+const prereqs = (note?.prerequisites ?? []).flatMap((s) => bySlug.get(s) ?? []);
+const related = (note?.related ?? []).flatMap((s) => bySlug.get(s) ?? []);
+const missing = [...(note?.prerequisites ?? []), ...(note?.related ?? [])].filter((s) => !bySlug.has(s));
+---
+
+<div class="connections not-content">
+	{
+		prereqs.length > 0 && (
+			<div class="conn-group">
+				<h3 class="conn-title">Learn first</h3>
+				<div class="conn-grid">
+					{prereqs.map((n) => (
+						<NoteCard note={n} eyebrow="Prerequisite" direction="back" />
+					))}
+				</div>
+			</div>
+		)
+	}
+	{
+		related.length > 0 && (
+			<div class="conn-group">
+				<h3 class="conn-title">Used in</h3>
+				<div class="conn-grid">
+					{related.map((n) => (
+						<NoteCard note={n} eyebrow="Builds on this" direction="forward" />
+					))}
+				</div>
+			</div>
+		)
+	}
+	{
+		missing.length > 0 && (
+			<p class="conn-missing">
+				Not written yet:{' '}
+				{missing.map((s) => (
+					<code>{s}</code>
+				))}
+			</p>
+		)
+	}
+</div>

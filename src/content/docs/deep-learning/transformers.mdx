@@ -1,0 +1,35 @@
+---
+title: Transformers
+description: A sequence model built entirely from attention and feed-forward blocks, with residual connections and layer norm.
+tags: [deep-learning, nlp, transformers]
+level: advanced
+prerequisites: [deep-learning/attention-mechanism]
+related: []
+created: 2026-11-20
+last_reviewed: 2026-11-24
+review_interval_days: 7
+sidebar:
+  order: 3
+tldr:
+  - A stack of blocks, each `x + MHA(LN(x))` followed by `x + FFN(LN(x))` (pre-LN form).
+  - No recurrence, so positions must be injected (sinusoidal, learned, RoPE or ALiBi).
+  - "Encoder: bidirectional self-attention. Decoder: causal self-attention, plus cross-attention when there is an encoder."
+  - Cost is dominated by attention's $O(n^2 d)$ for long inputs and by the FFN's $O(n d^2)$ for short ones.
+---
+
+import RelatedTopics from '../../../components/RelatedTopics.astro';
+import Backlinks from '../../../components/Backlinks.astro';
+
+:::note[Stub]
+This note is a short stub. It exists so that linking, backlinks and the knowledge graph have something to connect to.
+:::
+
+## Overview
+
+The Transformer (Vaswani et al., 2017) replaces recurrence with [multi-head attention](/deep-learning/attention-mechanism/#multi-head-attention). Each layer lets every token read from every other token in one step. A position-wise feed-forward network then transforms each token independently. Attention weights come from a [softmax](/deep-learning/softmax/) over scaled dot products, which is why the temperature of those scores matters so much in practice.
+
+## Connections
+
+<RelatedTopics />
+
+<Backlinks />

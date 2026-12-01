@@ -1,0 +1,66 @@
+---
+import Default from '@astrojs/starlight/components/MarkdownContent.astro';
+import katex from 'katex';
+import QuickRevise from '../components/QuickRevise';
+import LinkPreviews from '../components/LinkPreviews.astro';
+import { getKnowledgeIndex } from '../data/notes';
+import { inlineMarkup } from '../lib/inline-markup';
+
+const { entry } = Astro.locals.starlightRoute;
+const index = await getKnowledgeIndex();
+const note = index.bySlug.get(entry.id);
+const tldr: string[] = entry.data.tldr ?? [];
+const key_formulas: { label: string; tex: string }[] = entry.data.key_formulas ?? [];
+const formulas = key_formulas.map((f) => ({
+	label: f.label,
+	html: katex.renderToString(f.tex, { displayMode: true, throwOnError: false, strict: 'ignore' }),
+}));
+---
+
+{
+	note ? (
+		<Default>
+			<script is:inline>
+				(() => {
+					let on = false;
+					try {
+						on = localStorage.getItem('fn:quick-revise') === '1';
+					} catch {}
+					if (new URLSearchParams(location.search).get('mode') === 'quick') on = true;
+					if (on) document.documentElement.dataset.quickRevise = '';
+				})();
+			</script>
+			<div class="qr-bar not-content" data-qr-keep>
+				<QuickRevise client:load />
+			</div>
+			{(tldr.length > 0 || formulas.length > 0) && (
+				<section class="tldr" data-qr-keep aria-labelledby="tldr-heading">
+					<h2 id="tldr-heading" class="tldr-title">TL;DR</h2>
+					<ul class="tldr-list">
+						{tldr.map((t) => (
+							<li set:html={inlineMarkup(t)} />
+						))}
+					</ul>
+					{formulas.length > 0 && (
+						<div class="tldr-formulas">
+							{formulas.map((f) => (
+								<figure class="tldr-formula">
+									<div set:html={f.html} />
+									<figcaption>{f.label}</figcaption>
+								</figure>
+							))}
+						</div>
+					)}
+				</section>
+			)}
+			<slot />
+			<LinkPreviews />
+		</Default>
+	) : (
+		<Default>
+			<slot />
+			<LinkPreviews />
+		</Default>
+	)
+}
+

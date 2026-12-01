@@ -1,0 +1,42 @@
+---
+/**
+ * <Callout variant="gotcha" title="Mask before softmax">…</Callout>
+ * Variants: note | tip | gotcha | formula. Gotcha and formula callouts stay
+ * visible in Quick Revise mode.
+ */
+interface Props {
+	variant?: 'note' | 'tip' | 'gotcha' | 'formula';
+	title?: string;
+}
+const { variant = 'note', title } = Astro.props;
+const defaults = { note: 'Note', tip: 'Tip', gotcha: 'Gotcha', formula: 'Key formula' } as const;
+const keep = variant === 'gotcha' || variant === 'formula';
+const icons: Record<string, string> = {
+	note: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/>',
+	tip: '<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.2 1 2V16h5.2v-.2c0-.8.4-1.5 1-2A6 6 0 0 0 12 3Z"/>',
+	gotcha: '<path d="M12 3.5 2.8 19.5h18.4L12 3.5Z"/><path d="M12 10v4.5M12 17.2v.01"/>',
+	formula: '<path d="M17 5H7l5.5 7L7 19h10"/>',
+};
+const label = title ?? defaults[variant];
+---
+
+<aside class={`callout callout-${variant}`} data-qr-keep={keep ? '' : undefined} aria-label={label}>
+	<div class="callout-head">
+		<svg
+			class="callout-icon"
+			viewBox="0 0 24 24"
+			width="18"
+			height="18"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.8"
+			stroke-linecap="round"
+			stroke-linejoin="round"
+			aria-hidden="true"
+			set:html={icons[variant]}
+		/>
+		<span class="callout-kind">{defaults[variant]}</span>
+		{title && <span class="callout-title">{title}</span>}
+	</div>
+	<div class="callout-body"><slot /></div>
+</aside>

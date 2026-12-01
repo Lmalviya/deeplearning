@@ -1,0 +1,49 @@
+---
+/**
+ * Static "soft dictionary lookup" diagram: a query is compared with every
+ * key; the match strengths (weights) blend the values.
+ * <SoftLookup query="…" entries={[{ key, value, weight }]} result="…" />
+ */
+interface Entry {
+	key: string;
+	value: string;
+	weight: number;
+}
+interface Props {
+	query: string;
+	entries: Entry[];
+	result: string;
+	caption?: string;
+}
+const { query, entries, result, caption } = Astro.props;
+const total = entries.reduce((s, e) => s + e.weight, 0) || 1;
+---
+
+<figure class="soft-lookup not-content">
+	<div class="sl-col sl-query">
+		<span class="sl-head">Query</span>
+		<span class="sl-pill is-query">{query}</span>
+	</div>
+	<ol class="sl-col sl-entries" aria-label="Keys, weights and values">
+		{
+			entries.map((e) => {
+				const w = e.weight / total;
+				return (
+					<li class="sl-entry">
+						<span class="sl-key">{e.key}</span>
+						<span class="sl-bar" aria-hidden="true">
+							<span style={`width: ${(w * 100).toFixed(0)}%`} />
+						</span>
+						<span class="sl-weight">{w.toFixed(2)}</span>
+						<span class="sl-value">{e.value}</span>
+					</li>
+				);
+			})
+		}
+	</ol>
+	<div class="sl-col sl-result">
+		<span class="sl-head">Output</span>
+		<span class="sl-pill is-result">{result}</span>
+	</div>
+	{caption && <figcaption class="viz-caption">{caption}</figcaption>}
+</figure>

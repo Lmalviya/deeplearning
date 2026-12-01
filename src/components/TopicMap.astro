@@ -1,0 +1,43 @@
+---
+/** Notes grouped by category folder, ordered beginner → advanced. */
+import { getKnowledgeIndex, humanCategory, type NoteMeta } from '../data/notes';
+
+const { notes } = await getKnowledgeIndex();
+const groups = new Map<string, NoteMeta[]>();
+for (const n of notes) groups.set(n.category, [...(groups.get(n.category) ?? []), n]);
+const levelOrder = { beginner: 0, intermediate: 1, advanced: 2 };
+const rank = (n: NoteMeta) => levelOrder[n.level ?? 'beginner'];
+---
+
+<div class="topic-map not-content">
+	{
+		[...groups].map(([cat, list]) => (
+			<section class="topic-group" aria-labelledby={`cat-${cat}`}>
+				<header class="topic-group-head">
+					<h3 id={`cat-${cat}`}>{humanCategory(cat)}</h3>
+					<span class="topic-count">{list.length} notes</span>
+				</header>
+				<ol class="topic-list">
+					{list
+						.sort((a, b) => rank(a) - rank(b) || a.title.localeCompare(b.title))
+						.map((n) => (
+							<li>
+								<a class="topic-link no-preview" href={n.url}>
+									<span class={`level-badge level-${n.level ?? 'beginner'}`}>
+										<span class="level-dots" aria-hidden="true">
+											<i />
+											<i />
+											<i />
+										</span>
+										<span class="sr-only">{n.level}</span>
+									</span>
+									<span class="topic-name">{n.title}</span>
+									<span class="topic-desc">{n.description}</span>
+								</a>
+							</li>
+						))}
+				</ol>
+			</section>
+		))
+	}
+</div>
