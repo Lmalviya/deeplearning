@@ -1,0 +1,189 @@
+/* ==========================================================================
+   Field Notes theme: "night ink + saffron"
+   One accent (saffron), cool ink neutrals. Dark is the default.
+   Every visualization reads the --fn-* tokens, so they follow the theme.
+   ========================================================================== */
+
+:root {
+	/* --- own tokens (dark) --- */
+	--fn-bg: #12151e;
+	--fn-surface: #191d29;
+	--fn-surface-2: #212636;
+	--fn-border: #2b3143;
+	--fn-border-strong: #3a4157;
+	--fn-text: #e7e4dc;
+	--fn-text-strong: #f5f2ea;
+	--fn-muted: #9aa0b3;
+	--fn-accent: #e9b44c;
+	--fn-accent-strong: #f3cd7f;
+	--fn-accent-soft: rgb(233 180 76 / 0.13);
+	--fn-on-accent: #1a1405;
+	--fn-heat: #e9b44c; /* fill colour for heatmaps / bars */
+	--fn-heat-base: #1d2230; /* "zero" end of sequential scales */
+	--fn-shadow: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 8px 24px -12px rgb(0 0 0 / 0.6);
+
+	/* semantic hues for callouts, desaturated so the accent stays the accent */
+	--fn-note: #7fa6d9;
+	--fn-tip: #6fc3a0;
+	--fn-gotcha: #e57f73;
+	--fn-formula: var(--fn-accent);
+
+	--fn-font-serif: 'Source Serif 4 Variable', 'Iowan Old Style', Georgia, serif;
+	--fn-font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+	--fn-font-mono: 'JetBrains Mono Variable', ui-monospace, 'Cascadia Code', monospace;
+	--fn-radius-sm: 6px;
+	--fn-radius: 10px;
+	--fn-radius-lg: 14px;
+	--fn-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+	/* --- Starlight mapping (dark) --- */
+	--sl-color-accent-low: #3a2d10;
+	--sl-color-accent: #e9b44c;
+	--sl-color-accent-high: #f6dba0;
+	--sl-color-white: #f5f2ea;
+	--sl-color-gray-1: #e7e4dc;
+	--sl-color-gray-2: #c5c7d0;
+	--sl-color-gray-3: #9aa0b3;
+	--sl-color-gray-4: #616880;
+	--sl-color-gray-5: #2b3143;
+	--sl-color-gray-6: #191d29;
+	--sl-color-black: #12151e;
+	--sl-color-bg-nav: #141823;
+	--sl-color-bg-sidebar: #12151e;
+	--sl-color-hairline: #242a3a;
+	--sl-color-hairline-light: #2b3143;
+	--sl-color-hairline-shade: #0d1017;
+
+	--sl-font: var(--fn-font-sans);
+	--sl-font-mono: var(--fn-font-mono);
+	--sl-content-width: 50rem;
+	--sl-text-h1: 2.6rem;
+	--sl-text-h2: 1.7rem;
+	--sl-text-h3: 1.3rem;
+	--sl-line-height-headings: 1.2;
+}
+
+:root[data-theme='light'] {
+	--fn-bg: #f6f7f9;
+	--fn-surface: #ffffff;
+	--fn-surface-2: #eef0f4;
+	--fn-border: #dde1e8;
+	--fn-border-strong: #c3c9d4;
+	--fn-text: #1d2130;
+	--fn-text-strong: #0f121b;
+	--fn-muted: #5a6275;
+	--fn-accent: #94600a;
+	--fn-accent-strong: #6e4600;
+	--fn-accent-soft: rgb(201 138 18 / 0.12);
+	--fn-on-accent: #ffffff;
+	--fn-heat: #d0901a;
+	--fn-heat-base: #f1f2f6;
+	--fn-shadow: 0 1px 2px rgb(16 24 40 / 0.05), 0 8px 24px -14px rgb(16 24 40 / 0.18);
+
+	--fn-note: #3b6aa8;
+	--fn-tip: #1f7f5c;
+	--fn-gotcha: #b6463b;
+
+	--sl-color-accent-low: #f7e7c4;
+	--sl-color-accent: #94600a;
+	--sl-color-accent-high: #4f3300;
+	--sl-color-white: #0f121b;
+	--sl-color-gray-1: #1d2130;
+	--sl-color-gray-2: #363c4d;
+	--sl-color-gray-3: #5a6275;
+	--sl-color-gray-4: #8a91a3;
+	--sl-color-gray-5: #c9ced8;
+	--sl-color-gray-6: #e8ebf0;
+	--sl-color-gray-7: #f1f3f6;
+	--sl-color-black: #f6f7f9;
+	--sl-color-bg-nav: #fbfbfc;
+	--sl-color-bg-sidebar: #f6f7f9;
+	--sl-color-hairline: #e3e6ec;
+	--sl-color-hairline-light: #eceef2;
+	--sl-color-hairline-shade: #d3d8e0;
+}
+
+body {
+	background: var(--fn-bg);
+	color: var(--fn-text);
+	-webkit-font-smoothing: antialiased;
+}
+
+/* Long-form reading: serif body, 18px, ~72ch measure, generous leading. */
+.sl-markdown-content {
+	font-family: var(--fn-font-serif);
+	font-size: 1.125rem;
+	line-height: 1.72;
+	font-optical-sizing: auto;
+}
+.sl-markdown-content :is(p, li, blockquote) {
+	max-width: 72ch;
+}
+.sl-markdown-content :is(h2, h3, h4):not(:where(.not-content *)) {
+	font-family: var(--fn-font-sans);
+	letter-spacing: -0.015em;
+	font-weight: 620;
+}
+.sl-markdown-content h2:not(:where(.not-content *)) {
+	margin-top: 3.25rem;
+	padding-top: 1.25rem;
+	border-top: 1px solid var(--fn-border);
+}
+.sl-markdown-content :is(code, kbd) {
+	font-size: 0.86em;
+}
+.sl-markdown-content :not(pre) > code {
+	background: var(--fn-surface-2);
+	border: 1px solid var(--fn-border);
+	border-radius: 5px;
+	padding: 0.08em 0.35em;
+}
+.sl-markdown-content a {
+	color: var(--fn-accent);
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.18em;
+	text-decoration-color: color-mix(in oklab, var(--fn-accent) 45%, transparent);
+}
+.sl-markdown-content a:hover {
+	text-decoration-color: currentColor;
+}
+.sl-markdown-content strong {
+	color: var(--fn-text-strong);
+	font-weight: 640;
+}
+
+/* KaTeX: keep display maths readable and scrollable on phones. */
+.katex {
+	font-size: 1.08em;
+}
+.katex-display {
+	overflow-x: auto;
+	overflow-y: hidden;
+	padding: 0.4rem 0.1rem;
+}
+
+h1 {
+	font-family: var(--fn-font-sans);
+	letter-spacing: -0.025em;
+}
+
+/* Focus that is always visible on both themes. */
+:focus-visible {
+	outline: 2px solid var(--fn-accent);
+	outline-offset: 2px;
+	border-radius: 4px;
+}
+
+::selection {
+	background: color-mix(in oklab, var(--fn-accent) 35%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.001ms !important;
+		transition-duration: 0.001ms !important;
+		scroll-behavior: auto !important;
+	}
+}

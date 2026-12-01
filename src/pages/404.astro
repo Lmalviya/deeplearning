@@ -1,0 +1,10 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+const base = import.meta.env.BASE_URL;
+---
+
+<StarlightPage frontmatter={{ title: "Page not found", template: "splash", pagefind: false, tableOfContents: false }}>
+	<p>
+		This page does not exist, or it has moved. Go to the <a href={base}>home page</a> or press <kbd>Ctrl</kbd> + <kbd>K</kbd> to search the notes.
+	</p>
+</StarlightPage>

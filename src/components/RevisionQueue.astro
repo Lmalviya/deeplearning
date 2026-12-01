@@ -1,0 +1,19 @@
+---
+/** Feeds note review metadata to the ReviseDashboard island. */
+import { getKnowledgeIndex, summarise, withBase } from '../data/notes';
+import ReviseDashboard from './ReviseDashboard';
+
+interface Props {
+	compact?: boolean;
+	limit?: number;
+}
+const { notes } = await getKnowledgeIndex();
+---
+
+<ReviseDashboard
+	client:visible
+	notes={notes.map(summarise)}
+	compact={Astro.props.compact}
+	limit={Astro.props.limit}
+	moreHref={withBase('/revise/')}
+/>

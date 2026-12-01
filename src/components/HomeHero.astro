@@ -1,0 +1,64 @@
+---
+/** Home hero: what this site is, a search launcher and a few live counts. */
+import { getKnowledgeIndex } from '../data/notes';
+
+interface Props {
+	title: string;
+	lede: string;
+}
+const { notes, edges } = await getKnowledgeIndex();
+const tags = new Set(notes.flatMap((n) => n.tags));
+// A 7×7 "attention pattern" used as the hero mark: strong diagonal, soft spread.
+const cells = Array.from({ length: 49 }, (_, k) => {
+	const i = Math.floor(k / 7);
+	const j = k % 7;
+	const w = Math.min(1, Math.exp(-((i - j) ** 2) / 2.4) * 0.88 + ((i * 7 + j * 3) % 5) * 0.035);
+	return { i, j, w };
+});
+---
+
+<section class="home-hero not-content">
+	<div class="home-hero-text">
+		<h1 id="_top" class="home-title">{Astro.props.title}</h1>
+		<p class="home-lede">{Astro.props.lede}</p>
+		<button type="button" class="home-search" data-open-search>
+			<svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+				<circle cx="11" cy="11" r="6.5"></circle><path d="m20 20-4.2-4.2"></path>
+			</svg>
+			<span>Search notes</span>
+			<kbd>Ctrl K</kbd>
+		</button>
+		<p class="home-stats">
+			<span><b>{notes.length}</b> notes</span>
+			<span><b>{edges.length}</b> connections</span>
+			<span><b>{tags.size}</b> tags</span>
+		</p>
+	</div>
+	<svg class="home-hero-art" viewBox="0 0 214 214" aria-hidden="true">
+		{
+			cells.map(({ i, j, w }) => (
+				<rect
+					x={6 + j * 29}
+					y={6 + i * 29}
+					width="25"
+					height="25"
+					rx="5"
+					style={`fill: color-mix(in oklab, var(--fn-heat) ${Math.round(w * 100)}%, var(--fn-heat-base)); animation-delay: ${(i + j) * 28}ms`}
+				/>
+			))
+		}
+	</svg>
+</section>
+
+<script>
+	document.querySelectorAll<HTMLButtonElement>('[data-open-search]').forEach((btn) => {
+		btn.addEventListener('click', (e) => {
+			// Starlight closes the modal on any outside click that reaches window,
+			// so this click must stop here before opening it.
+			e.stopPropagation();
+			document.querySelector<HTMLButtonElement>('site-search button[data-open-modal]')?.click();
+		});
+	});
+	const kbd = document.querySelector('.home-search kbd');
+	if (kbd && /Mac|iPhone|iPad/.test(navigator.userAgent)) kbd.textContent = '⌘ K';
+</script>

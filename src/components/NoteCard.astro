@@ -1,0 +1,26 @@
+---
+import type { NoteMeta } from '../data/notes';
+interface Props {
+	note: NoteMeta;
+	/** Small caption above the title, e.g. "Prerequisite". */
+	eyebrow?: string;
+	direction?: 'back' | 'forward' | 'none';
+	reason?: string;
+}
+const { note, eyebrow, direction = 'none', reason } = Astro.props;
+---
+
+<a class={`note-card is-${direction} no-preview`} href={note.url}>
+	{
+		eyebrow && (
+			<span class="note-card-eyebrow">
+				{direction === 'back' && '← '}
+				{eyebrow}
+				{direction === 'forward' && ' →'}
+			</span>
+		)
+	}
+	<span class="note-card-title">{note.title}</span>
+	<span class="note-card-desc">{note.description}</span>
+	{reason && <span class="note-card-reason">{reason}</span>}
+</a>

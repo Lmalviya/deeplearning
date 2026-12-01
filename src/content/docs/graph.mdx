@@ -1,0 +1,12 @@
+---
+title: Knowledge graph
+description: How every note connects through prerequisites, related topics and links in the text.
+tableOfContents: false
+pagefind: false
+---
+
+import GraphView from '../../components/GraphView.astro';
+
+Nodes are notes, sized by how many connections they have and coloured by their most distinctive tag. Arrows point from a note to its prerequisites. Small hollow nodes are tags. Click a note to open it.
+
+<GraphView height={540} />

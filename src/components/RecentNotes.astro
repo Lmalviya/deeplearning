@@ -1,0 +1,25 @@
+---
+import { getKnowledgeIndex } from '../data/notes';
+import { formatDate } from '../lib/revision';
+
+interface Props {
+	limit?: number;
+}
+const { notes } = await getKnowledgeIndex();
+const recent = [...notes]
+	.sort((a, b) => (b.created ?? '').localeCompare(a.created ?? '') || a.title.localeCompare(b.title))
+	.slice(0, Astro.props.limit ?? 5);
+---
+
+<ul class="recent-list not-content">
+	{
+		recent.map((n) => (
+			<li>
+				<a class="no-preview" href={n.url}>
+					{n.title}
+				</a>
+				<time datetime={n.created ?? undefined}>{formatDate(n.created)}</time>
+			</li>
+		))
+	}
+</ul>

@@ -1,0 +1,36 @@
+---
+title: Field Notes
+description: A personal, interactive knowledge base for machine learning. Revise in two minutes or study in depth.
+template: splash
+pagefind: false
+tableOfContents: false
+prev: false
+next: false
+---
+
+import HomeHero from '../../components/HomeHero.astro';
+import TopicMap from '../../components/TopicMap.astro';
+import RevisionQueue from '../../components/RevisionQueue.astro';
+import RecentNotes from '../../components/RecentNotes.astro';
+
+<HomeHero
+	title="Field Notes"
+	lede="Machine learning notes you can revise in two minutes or study for an hour. Every topic has a TL;DR, the maths, live visualizations and code that runs in your browser."
+/>
+
+<div class="home-grid not-content">
+	<section class="home-panel home-topics" aria-labelledby="topics-heading">
+		<h2 id="topics-heading">Topic map</h2>
+		<TopicMap />
+	</section>
+	<aside class="home-side">
+		<section class="home-panel" aria-labelledby="due-heading">
+			<h2 id="due-heading">Due for revision</h2>
+			<RevisionQueue compact limit={4} />
+		</section>
+		<section class="home-panel" aria-labelledby="recent-heading">
+			<h2 id="recent-heading">Recently added</h2>
+			<RecentNotes />
+		</section>
+	</aside>
+</div>

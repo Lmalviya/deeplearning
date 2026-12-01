@@ -1,0 +1,48 @@
+---
+title: Softmax
+description: Turns a vector of real-valued scores into a probability distribution, with temperature controlling how sharp it is.
+tags: [deep-learning, probability]
+level: beginner
+prerequisites: []
+related: [deep-learning/attention-mechanism]
+created: 2026-11-03
+last_reviewed: 2026-11-10
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "$\\mathrm{softmax}(z)_i = e^{z_i} / \\sum_j e^{z_j}$: positive outputs that sum to 1."
+  - Invariant to adding a constant, so subtract $\max(z)$ before exponentiating to avoid overflow.
+  - "Temperature $T$: $\\mathrm{softmax}(z/T)$. $T \\to 0$ approaches argmax and $T \\to \\infty$ approaches uniform."
+  - "Jacobian $\\mathrm{diag}(p) - pp^\\top$ vanishes when $p$ is nearly one-hot. This is why attention scales its scores."
+key_formulas:
+  - label: Softmax with temperature
+    tex: \mathrm{softmax}(z/T)_i=\frac{e^{z_i/T}}{\sum_j e^{z_j/T}}
+---
+
+import Callout from '../../../components/Callout.astro';
+import SoftmaxTemperature from '../../../components/SoftmaxTemperature';
+import RelatedTopics from '../../../components/RelatedTopics.astro';
+import Backlinks from '../../../components/Backlinks.astro';
+
+:::note[Stub]
+This note is a short stub. It exists so that linking, backlinks and the knowledge graph have something to connect to.
+:::
+
+## Intuition
+
+Softmax is a "soft" argmax. Instead of putting all the probability on the largest score, it shares probability out in proportion to $e^{\text{score}}$, so larger scores win more but never everything.
+
+<SoftmaxTemperature client:visible logits={[3.0, 1.5, 0.8, 0.1, -0.6, -1.2]} />
+
+## Gotchas
+
+<Callout variant="gotcha" title="Overflow">
+`np.exp(1000)` is `inf`. Always compute `np.exp(z - z.max())`; the result is mathematically identical.
+</Callout>
+
+## Connections
+
+<RelatedTopics />
+
+<Backlinks />

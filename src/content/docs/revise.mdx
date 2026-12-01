@@ -1,0 +1,12 @@
+---
+title: Revision queue
+description: Every note sorted by when it is next due for review.
+tableOfContents: false
+pagefind: false
+---
+
+import RevisionQueue from '../../components/RevisionQueue.astro';
+
+Each note is due `review_interval_days` after it was last reviewed. Pressing **Mark as revised** (here or on a note) saves today's date in this browser, and that date overrides the note's `last_reviewed` frontmatter. Opening a note from this list starts it in **Quick revise** mode.
+
+<RevisionQueue />

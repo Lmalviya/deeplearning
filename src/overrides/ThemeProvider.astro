@@ -1,0 +1,18 @@
+---
+/* Same as Starlight's ThemeProvider, but dark is the default for readers who
+   never chose a theme. Choosing "Auto" stores '' and follows the OS. */
+---
+
+<script is:inline>
+	(() => {
+		let stored = null;
+		try {
+			stored = localStorage.getItem('starlight-theme');
+		} catch {}
+		const theme =
+			stored === null
+				? 'dark'
+				: stored || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+		document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+	})();
+</script>
