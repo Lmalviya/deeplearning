@@ -1,0 +1,187 @@
+---
+title: GloVe
+description: Global Vectors — fit word vectors so that their dot products reproduce the log of how often words co-occur across the whole corpus, with a weighting that ignores noise and caps frequent pairs.
+tags: [nlp, embeddings]
+level: intermediate
+prerequisites: [nlp/text-representation/word2vec]
+related: [nlp/text-representation/fasttext, foundations/math/svd-low-rank]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 3
+tldr:
+  - "Word2Vec learns from local windows one sample at a time; **GloVe** first counts a global co-occurrence matrix $X$, then fits vectors to it."
+  - "Insight: **ratios** of co-occurrence probabilities carry meaning. P(solid | ice) / P(solid | steam) ≈ 8.9; P(water | ice) / P(water | steam) ≈ 1.36."
+  - "Objective: weighted least squares, $w_i^\\top\\tilde w_j+b_i+\\tilde b_j\\approx\\log X_{ij}$."
+  - "Weight $f(X_{ij})=\\min\\big((X_{ij}/100)^{0.75},1\\big)$: zero pairs ignored, rare pairs trusted little, frequent pairs capped."
+  - "Final vector = $w+\\tilde w$. Quality is similar to Word2Vec when hyperparameters are matched."
+key_formulas:
+  - label: GloVe loss
+    tex: 'J=\sum_{i,j}f(X_{ij})\big(w_i^\top\tilde w_j+b_i+\tilde b_j-\log X_{ij}\big)^2'
+  - label: Weighting function
+    tex: 'f(x)=\min\big((x/x_{max})^{\alpha},\,1\big),\quad x_{max}=100,\ \alpha=0.75'
+quick_gotchas:
+  - "Only non-zero co-occurrences are trained on (log 0 is undefined; f(0) = 0)."
+  - "Building X needs a pass over the whole corpus and memory for a sparse V×V matrix."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, interview]
+  added: [visual, cost, failure-modes]
+  thin: [production]
+sources:
+  - llm_basic/03_glove_fasttext.ipynb § 1 GloVe, § 3 Q1, Q2, Q5
+references:
+  - title: Pennington, Socher & Manning (2014). GloVe — Global Vectors for Word Representation
+    url: https://nlp.stanford.edu/pubs/glove.pdf
+  - title: Levy, Goldberg & Dagan (2015). Improving Distributional Similarity with Lessons Learned from Word Embeddings
+    url: https://aclanthology.org/Q15-1016/
+practice:
+  recall:
+    - q: What does GloVe fit, and how is it different from Word2Vec's objective?
+      a: "It fits word and context vectors so that $w_i^\\top\\tilde w_j+b_i+\\tilde b_j\\approx\\log X_{ij}$, the log of a global co-occurrence count, with weighted least squares. Word2Vec instead predicts context words from local windows, sample by sample."
+    - q: What does the weighting function f(X) do?
+      a: "f(0) = 0 so zero pairs contribute nothing (and log 0 is never needed); small counts get small weight because they are noisy; weights are capped at 1 above x_max = 100 so very frequent pairs like ('the', 'cat') do not dominate. α = 0.75 smooths the ramp."
+    - q: How is the final GloVe word vector formed?
+      a: "As the sum of the word's main and context vectors, $w_i+\\tilde w_i$, which combines the two roles; using only $w_i$ also works."
+  grill:
+    - q: Is GloVe better than Word2Vec?
+      a: "The GloVe paper reported slightly better analogy scores, but Levy, Goldberg & Dagan (2015) showed that with matched hyperparameters (window, subsampling, context smoothing) the methods perform similarly. Both are implicitly factorising (log) co-occurrence statistics; choose by available pretrained vectors and infrastructure."
+  runit:
+    - prompt: "With x_max = 100 and α = 0.75, what weight does GloVe give a word pair that co-occurs 10 times?"
+      code: |
+        def f(x, xmax=100, alpha=0.75):
+            return min((x / xmax) ** alpha, 1.0) if x > 0 else 0.0
+        print([round(f(x), 3) for x in (0, 1, 10, 50, 100, 200)])
+        print(round(f(10), 3))
+      answer: 0.178
+      tolerance: 0.01
+      explain: "(10/100)^0.75 = 0.178. One co-occurrence gets 0.032, fifty get 0.595, and anything at or above 100 is capped at 1."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the GloVe section of the notebook; corrected the co-occurrence matrix, the ratio notation and the 'batch training' row; added the PMI view and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Word2Vec](/nlp/text-representation/word2vec/) only ever sees a few words at a time inside a sliding window. It never looks at the corpus-wide statistics directly, even though those statistics are exactly what define a word's company. Could you instead count, once, how often every word appears near every other word, and fit vectors to those counts?
+
+## The key idea
+
+**Ratios of co-occurrence probabilities encode meaning.** From the GloVe paper (6B-token corpus), with $P(k\mid i)$ the probability that word $k$ appears near word $i$:
+
+| Probe word $k$ | $P(k\mid\text{ice})/P(k\mid\text{steam})$ | Meaning |
+| --- | --- | --- |
+| solid | 8.9 | related to ice, not steam |
+| gas | 0.085 | related to steam, not ice |
+| water | 1.36 | related to both |
+| fashion | 0.96 | related to neither |
+
+Large or small ratios pick out what distinguishes two words; ratios near 1 cancel out what they share. GloVe asks word vectors to reproduce these statistics: dot products should match the **log** of co-occurrence counts, so that differences of vectors match log-ratios.
+
+<Callout variant="corrected" title="Which way round the ratio goes" source="Pennington et al. (2014), Table 1">
+My notebook writes the ratio as $P(\text{ice}\mid\text{solid})/P(\text{steam}\mid\text{solid})=8.9$. The paper's ratio conditions on the target words and varies the probe: $P(\text{solid}\mid\text{ice})/P(\text{solid}\mid\text{steam})=8.9$ and $P(\text{water}\mid\text{ice})/P(\text{water}\mid\text{steam})=1.36$. The intuition is unchanged.
+</Callout>
+
+## How it works
+
+### Step 1: the co-occurrence matrix
+
+$X_{ij}$ = how many times word $j$ appears within the window around word $i$, counted over the whole corpus (the reference implementation down-weights distant words by $1/\text{distance}$). $X$ is symmetric and very sparse, and it is computed **once**.
+
+<Stepper
+	title="Building X for “the cat sat on the mat the cat sat on the log” (window 1)"
+	steps={[
+		{ title: 'Slide the window', body: 'For each token, count its left and right neighbour. "the" appears 4 times, with neighbours cat, on, mat, cat, on, log, plus "mat the".' },
+		{ title: 'The matrix', body: 'Symmetric, mostly zeros. "the" co-occurs with **cat** 2×, **on** 2×, **mat** 2× ("the mat", "mat the") and **log** 1×.', grids: [{ colLabels: ['the', 'cat', 'sat', 'on', 'mat', 'log'], rowLabels: ['the', 'cat', 'sat', 'on', 'mat', 'log'], rows: [[0, 2, 0, 2, 2, 1], [2, 0, 2, 0, 0, 0], [0, 2, 0, 2, 0, 0], [2, 0, 2, 0, 0, 0], [2, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]], heat: true, highlight: [[0, 3], [0, 4]] }] },
+	]}
+/>
+
+<Callout variant="corrected" title="The worked co-occurrence matrix was wrong" source="Direct count (verified in Python)">
+My notebook's 6×6 example gave "the" non-zero counts only with "cat", and "on" counts with "mat" and "log". Counting the sentence with a window of 1: "the" co-occurs with cat (2), on (2), mat (2) and log (1); "on" co-occurs with sat (2) and the (2), never directly with mat or log. The corrected matrix is above.
+</Callout>
+
+### Step 2: the objective
+
+Fit a main vector $w_i$, a context vector $\tilde w_j$ and two biases per word so that
+
+$$
+w_i^\top\tilde w_j+b_i+\tilde b_j\approx\log X_{ij}
+$$
+
+using **weighted least squares** over the non-zero entries:
+
+$$
+J=\sum_{i,j}f(X_{ij})\big(w_i^\top\tilde w_j+b_i+\tilde b_j-\log X_{ij}\big)^2
+$$
+
+The biases absorb each word's overall frequency, so the dot product only has to explain the *association* between the two words.
+
+### Step 3: the weighting function
+
+Not all counts are equally reliable:
+
+$$
+f(x)=\begin{cases}(x/x_{max})^{\alpha}&x<x_{max}\\1&\text{otherwise}\end{cases},\qquad x_{max}=100,\ \alpha=0.75
+$$
+
+<FunctionPlot
+	client:visible
+	title="GloVe weighting f(x)"
+	x={[0, 200]}
+	y={[0, 1.1]}
+	xLabel="co-occurrence count x"
+	yLabel="weight"
+	params={[
+		{ id: 'xm', label: 'x_max', min: 10, max: 200, step: 10, value: 100 },
+		{ id: 'al', label: 'α', min: 0.25, max: 1, step: 0.05, value: 0.75 },
+	]}
+	curves={[{ label: 'f(x)', expr: 'x <= 0 ? 0 : min(pow(x/xm, al), 1)' }]}
+	caption="Zero counts get weight 0 (no signal, and log 0 is undefined). Rare pairs get small weight because they are noisy. Frequent pairs are capped at 1, so 'the'-pairs cannot dominate."
+/>
+
+**Final vectors.** The model is symmetric in $w$ and $\tilde w$, so GloVe uses their sum $w_i+\tilde w_i$ as the embedding.
+
+## A worked example
+
+On a small corpus a pair seen 10 times gets weight $(10/100)^{0.75}=0.178$; a pair seen once, 0.032; a pair seen 200 times, 1. A frequent pair like ("the", "cat") with $X=5{,}000$ counts the same as one with $X=100$, while a one-off pair like ("cat", "quantum") barely moves the vectors.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Why log counts.** Requiring $(w_i-w_j)^\top\tilde w_k\approx\log\frac{P(k\mid i)}{P(k\mid j)}$ for ratios, plus symmetry between words and contexts, leads to $w_i^\top\tilde w_k=\log X_{ik}-\log X_i$, with $\log X_i$ absorbed into a bias. GloVe is thus an explicit, weighted factorisation of the log co-occurrence matrix, which Word2Vec does implicitly (shifted PMI). A plain [truncated SVD](/foundations/math/svd-low-rank/) of the PMI matrix is the count-based baseline both are compared with.
+</TabItem>
+<TabItem label="💾 Cost">
+Counting $X$ is one pass over the corpus; storing it needs memory for its non-zero entries (billions for large vocabularies, so the reference code shuffles and streams them). Training iterates over non-zero entries only, with AdaGrad, so cost scales with the number of distinct co-occurring pairs, not with corpus length.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"GloVe vs Word2Vec?"** GloVe precomputes global co-occurrence counts and fits vectors to their logs with weighted least squares; Word2Vec streams local windows and predicts neighbours. Both end up factorising similar statistics; with matched hyperparameters their quality is similar.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Word2Vec | GloVe |
+| --- | --- | --- |
+| Signal | Local windows, sampled | Global co-occurrence matrix, counted once |
+| Objective | Predict context (negative sampling) | Weighted least squares on log counts |
+| Training | SGD over (target, context) samples | AdaGrad SGD over non-zero matrix entries |
+| Final vector | Input vectors (or average with output) | Sum $w+\tilde w$ |
+| Quality | Similar when tuned | Similar when tuned |
+| Pretrained | word2vec-google-news-300 | glove.6B / 840B (Wikipedia, Common Crawl) |
+
+<Callout variant="corrected" title="GloVe is not 'batch' training" source="Pennington et al. (2014), §4.2">
+My notebook's table lists GloVe's training method as "Batch (over all word pairs)". GloVe is trained with stochastic AdaGrad over the non-zero entries of $X$, in shuffled mini-batches. What is global is the *statistic* (the matrix), not the optimisation.
+</Callout>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Same limits as Word2Vec">
+One static vector per word (polysemy), and no vector for words that were not in the vocabulary when $X$ was built. [FastText](/nlp/text-representation/fasttext/) addresses the second.
+</Callout>

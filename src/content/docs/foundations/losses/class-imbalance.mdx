@@ -18,13 +18,13 @@ tldr:
   - "Also: resample (oversample rare / undersample common), move the decision threshold, and report PR-AUC."
 key_formulas:
   - label: Focal loss
-    tex: \mathrm{FL}(p_t)=-\alpha_t\,(1-p_t)^{\gamma}\log p_t
+    tex: '\mathrm{FL}(p_t)=-\alpha_t\,(1-p_t)^{\gamma}\log p_t'
   - label: Class-balanced weight from the effective number of samples
-    tex: w_c=\frac{1-\beta}{1-\beta^{n_c}},\qquad \beta\in[0,1)
+    tex: 'w_c=\frac{1-\beta}{1-\beta^{n_c}},\qquad \beta\in[0,1)'
 quick_gotchas:
-  - Weighting or resampling shifts predicted probabilities; recalibrate or re-pick the threshold afterwards.
-  - Oversampling duplicates rare examples and can overfit them; check minority validation performance.
-  - Do not conclude "the model cannot learn this class" before trying reweighting or resampling.
+  - "Weighting or resampling shifts predicted probabilities; recalibrate or re-pick the threshold afterwards."
+  - "Oversampling duplicates rare examples and can overfit them; check minority validation performance."
+  - "Do not conclude \"the model cannot learn this class\" before trying reweighting or resampling."
 coverage:
   covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
   added: [visual, intuition, production]

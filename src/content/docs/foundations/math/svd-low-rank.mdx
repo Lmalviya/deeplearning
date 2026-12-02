@@ -18,9 +18,9 @@ tldr:
   - "LoRA *assumes* the fine-tuning update $\\Delta W$ is close to low-rank and learns $BA$ directly; LoftQ and PiSSA use an actual SVD to initialise $A$ and $B$."
 key_formulas:
   - label: Singular value decomposition
-    tex: A=U\Sigma V^\top=\sum_{i=1}^{r}\sigma_i\,u_i v_i^\top
+    tex: 'A=U\Sigma V^\top=\sum_{i=1}^{r}\sigma_i\,u_i v_i^\top'
   - label: Eckart–Young (best rank-k error, Frobenius norm)
-    tex: \min_{\mathrm{rank}(B)\le k}\lVert A-B\rVert_F=\sqrt{\textstyle\sum_{i>k}\sigma_i^2}
+    tex: '\min_{\mathrm{rank}(B)\le k}\lVert A-B\rVert_F=\sqrt{\textstyle\sum_{i>k}\sigma_i^2}'
 quick_gotchas:
   - "Low rank means \"a few directions explain most of the matrix\", not \"the matrix has small entries\"."
   - "A full SVD of a large weight matrix is expensive; use truncated or randomised SVD when you only need the top k."

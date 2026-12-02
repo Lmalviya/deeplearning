@@ -1,0 +1,326 @@
+---
+title: LoRA (Low-Rank Adaptation)
+description: Freezing W and learning a low-rank update ΔW = BA — the low-rank hypothesis, forward pass and gradients, why B = 0 / A random is the standard initialisation (and what the alternatives really do), α and rsLoRA scaling, rank and target-module choice with verified parameter counts including GQA, dropout, merging, and code.
+tags: [fine-tuning, peft]
+level: intermediate
+prerequisites: [fine-tuning/peft/peft-overview, foundations/math/svd-low-rank]
+related: [fine-tuning/peft/qlora, fine-tuning/peft/dora, fine-tuning/peft/loftq, fine-tuning/hyperparameters/fine-tuning-hyperparameters, inference/serving/multi-lora-serving, transformers/efficient-attention/mqa-gqa]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Freeze $W_0$; learn $\\Delta W=\\tfrac{\\alpha}{r}BA$ with $A\\in\\mathbb R^{r\\times k}$, $B\\in\\mathbb R^{d\\times r}$, $r\\ll d,k$. Forward: $h=W_0x+\\tfrac{\\alpha}{r}B(Ax)$. Parameters per matrix: $r(d+k)$."
+  - "Init **A random, B = 0**: the model starts exactly as pretrained, and $\\partial L/\\partial B=G A^\\top\\neq0$ so learning starts at once. A = B = 0 is a **dead adapter** (both gradients are zero forever); A = 0, B random still trains, just as the mirror image."
+  - "Counts (verified): 7B, r=16 on q,v = **8.4M**; q,k,v,o = 16.8M; all linear layers = 40.0M. LLaMA-2-70B (GQA), r=16 on q,k,v,o = **65.5M**, not 83.9M — k and v project to only 1,024 dims."
+  - "α scales the update: α/r acts like an LR multiplier (Adam does **not** cancel it). With α fixed, high ranks learn slower; rsLoRA's $\\alpha/\\sqrt r$ keeps learning rank-stable."
+  - "Merge for deployment ($W'=W_0+\\tfrac{\\alpha}{r}BA$, exact, zero overhead) or keep adapters separate and serve many with multi-LoRA."
+key_formulas:
+  - label: LoRA forward pass
+    tex: 'h=W_0x+\frac{\alpha}{r}\,B\,(A\,x)'
+  - label: Gradients (G = ∂L/∂ΔW)
+    tex: '\frac{\partial L}{\partial B}=\tfrac{\alpha}{r}\,G\,A^\top,\qquad \frac{\partial L}{\partial A}=\tfrac{\alpha}{r}\,B^\top G'
+  - label: Parameters per adapted matrix
+    tex: 'r\,(d_{\text{out}}+d_{\text{in}})'
+  - label: rsLoRA scaling
+    tex: '\gamma_r=\frac{\alpha}{\sqrt r}'
+quick_gotchas:
+  - "With GQA, k_proj and v_proj are not square; count r(d + d_kv) for them."
+  - "Merging into a 4-bit base is lossy; merge into a BF16 copy instead."
+  - "Changing r while keeping α fixed silently changes the effective learning rate."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, interview]
+  added: [visual, failure-modes, production]
+  thin: [cost]
+sources:
+  - Fine_Tuning/3_PEFT_Methods/Lesson_3_4.md (all)
+  - LLM_Training/Chapter_07/lesson_04.md (all)
+  - LLM_Training/Chapter_08/lesson_01.md (all)
+references:
+  - title: Hu et al. (2021). LoRA — Low-Rank Adaptation of Large Language Models
+    url: https://arxiv.org/abs/2106.09685
+  - title: Aghajanyan, Zettlemoyer & Gupta (2020). Intrinsic Dimensionality Explains the Effectiveness of Language Model Fine-Tuning
+    url: https://arxiv.org/abs/2012.13255
+  - title: Kalajdzievski (2023). A Rank Stabilization Scaling Factor for Fine-Tuning with LoRA (rsLoRA)
+    url: https://arxiv.org/abs/2312.03732
+  - title: Hayou, Ghosh & Yu (2024). The Impact of Initialization on LoRA Finetuning Dynamics
+    url: https://arxiv.org/abs/2406.08447
+  - title: Biderman et al. (2024). LoRA Learns Less and Forgets Less
+    url: https://arxiv.org/abs/2405.09673
+practice:
+  recall:
+    - q: Write the LoRA forward pass and the parameter count for one d×k matrix.
+      a: "h = W₀x + (α/r)·B(Ax), with A ∈ ℝ^{r×k}, B ∈ ℝ^{d×r}, W₀ frozen. Trainable parameters r(d + k): for 4096×4096 at r = 8, 65,536 instead of 16.8M (256× fewer)."
+    - q: Why is B initialised to zero and A randomly?
+      a: "B = 0 makes ΔW = 0, so the model starts exactly as the pretrained model. A random makes ∂L/∂B = G Aᵀ non-zero, so B learns from the first step; once B ≠ 0, A gets gradients too (∂L/∂A = Bᵀ G)."
+    - q: What goes wrong with A = 0 and B = 0?
+      a: "Both gradients are products with the other zero matrix: ∂L/∂B = G·0ᵀ = 0 and ∂L/∂A = 0ᵀ·G = 0. Nothing ever moves; the adapter is dead (not a symmetry problem — there is no learning signal at all)."
+    - q: Does A = 0, B random fail?
+      a: "No. ΔW = 0 at the start, B gets no gradient at step 0, but ∂L/∂A = BᵀG ≠ 0, so A moves immediately and B follows. It trains; it is the mirror-image initialisation. Hayou et al. (2024) found A random/B = 0 tolerates larger learning rates and usually trains a bit better, which is why it is the default."
+    - q: What does α do, and why does rsLoRA change it?
+      a: "The update is scaled by α/r, which multiplies the effective learning rate of the adapter path; Adam normalises the gradient but not this output scale. With α fixed, raising r shrinks the scale, so high ranks learn slowly and stop helping. rsLoRA shows α/√r keeps learning stable across ranks (use_rslora=True in PEFT)."
+  grill:
+    - q: LLaMA-2-70B, LoRA r=16 on q,k,v,o. How many trainable parameters?
+      a: "65.5M. LLaMA-2-70B uses GQA: 8 KV heads × 128 = 1,024 dims. Per layer: q 16·(8192+8192) = 262,144; k and v 16·(8192+1024) = 147,456 each; o 262,144; sum 819,200; × 80 layers = 65,536,000. Assuming square k/v (83.9M) overcounts by 28%."
+    - q: Your LoRA fine-tune underperforms. Should you raise the rank?
+      a: "Not first. Rank gains plateau early (Hu et al. saw r = 1–8 close to r = 64 on GPT-3), and a struggling fine-tune is more often a data, LR or target-module problem. Check data quality and loss masking, the learning rate (LoRA usually needs ~10× the full-FT LR), and add more target modules (all linear layers). If you do raise r with α fixed, the effective LR drops: use rsLoRA or re-tune the LR."
+    - q: "\"LoRA works because the frozen model can't forget, so it's always as good as full fine-tuning.\" Critique."
+      a: "Two errors. LoRA does change behaviour on all inputs (base + ΔW), so it can forget, just less. And its low rank limits what it learns: Biderman et al. found it clearly behind full fine-tuning on continued pretraining for code and maths, where the needed updates have high rank. It matches full fine-tuning mostly on instruction tuning with modest data."
+  breakit:
+    - title: A from-scratch LoRA run whose loss never moves
+      symptoms: "Training loss stays exactly at its step-0 value for 500 steps. Gradient norms on the adapter are 0.0. The custom layer initialises both A and B with torch.zeros."
+      postmortem: "Each LoRA gradient is multiplied by the other matrix (dL/dB = G A^T, dL/dA = B^T G), so with A = B = 0 both are zero forever: a dead adapter. Fix: Kaiming-init A, zero B. Add an assertion that A is non-zero at init, and log adapter gradient norms in the first steps."
+  runit:
+    - prompt: "Train a low-rank update with three initialisations. What is the ratio final_loss / initial_loss for A = 0, B = 0?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d, k, r, N = 32, 32, 4, 256
+        X = rng.standard_normal((N, k))
+        W0 = rng.standard_normal((d, k)) / np.sqrt(k)
+        target = W0 + 0.3 * rng.standard_normal((d, r)) @ rng.standard_normal((r, k)) / np.sqrt(k)
+        Y = X @ target.T
+        def train(A, B, steps=500, lr=0.05):
+            for _ in range(steps):
+                E = X @ (W0 + B @ A).T - Y
+                G = E.T @ X / N                 # dL/dW
+                gB, gA = G @ A.T, B.T @ G       # LoRA gradients
+                B, A = B - lr * gB, A - lr * gA
+            return float(np.mean((X @ (W0 + B @ A).T - Y) ** 2))
+        base = float(np.mean((X @ W0.T - Y) ** 2))
+        rand = lambda *s: rng.standard_normal(s) / np.sqrt(s[-1])
+        res = {"A=0,   B=0   ": train(np.zeros((r, k)), np.zeros((d, r))),
+               "A=0,   B=rand": train(np.zeros((r, k)), rand(d, r)),
+               "A=rand,B=0   ": train(rand(r, k), np.zeros((d, r)))}
+        print(f"loss before training: {base:.4f}")
+        for name, v in res.items(): print(name, f"{v:.4f}")
+        print(round(res["A=0,   B=0   "] / base, 3))
+      answer: 1.0
+      tolerance: 0.001
+      explain: "A = B = 0 never moves (0.3027 → 0.3027, ratio 1.0). A = 0 with B random trains (0.0034); the standard A random, B = 0 trains best (0.0000). The dead case is about zero gradients, not symmetry."
+    - prompt: "Trainable LoRA parameters for LLaMA-2-70B (80 layers, d = 8192, GQA with 8 KV heads × 128), r = 16 on q,k,v,o."
+      code: |
+        L, d, kv, r = 80, 8192, 8 * 128, 16
+        q = o = r * (d + d)
+        k = v = r * (d + kv)
+        gqa = L * (q + k + v + o)
+        naive = L * 4 * r * (d + d)
+        print(f"GQA-aware: {gqa:,}   naive square k/v: {naive:,}   overcount {naive/gqa-1:.0%}")
+        print(gqa)
+      answer: 65536000
+      tolerance: 0
+      explain: "65,536,000 ≈ 65.5M. Treating k and v as 8192×8192 gives 83.9M, 28% too many: GQA's k and v project to only 1,024 dimensions."
+  explain:
+    prompt: Explain LoRA to a colleague who knows fine-tuning but not PEFT.
+    script: |
+      When you fine-tune, each weight matrix W changes by some ΔW. Research found that ΔW tends to be low-rank: the useful change lives in a few directions. So LoRA freezes W and learns ΔW as the product of two thin matrices, B times A, with a small inner dimension r such as 16.
+
+      In the forward pass you compute W x as before and add B times A x, scaled by alpha over r. Only A and B get gradients and optimizer state, which is why a 7B model can be tuned on one GPU: for the q and v projections at rank 16, that's 8.4 million trainable parameters instead of 6.7 billion.
+
+      B starts at zero, so the model starts exactly as the pretrained one, and A starts random, so B gets a gradient straight away. After training you can add B A into W, so inference costs nothing extra, or keep the adapters separate and serve many tasks on one base.
+changelog:
+  - date: 2026-12-02
+    summary: Merged FT Lesson 3.4 with LT chapter 7 lesson 4 and chapter 8 lesson 1; corrected the initialisation table (A=B=0 is dead, A=0/B random trains), the 'Adam adapts to alpha' claim, the print_trainable_parameters total and the A init scale; resolved fixed-α vs fixed-ratio with rsLoRA; added GQA-aware counts, numpy init experiment and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Full fine-tuning](/fine-tuning/foundations/full-fine-tuning/) changes every entry of every weight matrix: 16.8M numbers for a single 4096×4096 projection, with gradients and Adam state for each. [Adapters](/fine-tuning/peft/adapter-tuning/) avoid that but add inference latency; [prompt](/fine-tuning/peft/prompt-tuning/) and [prefix](/fine-tuning/peft/prefix-tuning/) tuning steer from outside and are weaker. Can we change the weights themselves, cheaply, with no inference cost?
+
+## The key idea
+
+The **change** a fine-tune makes to a weight matrix is approximately **low-rank**: it lives in a few directions (Aghajanyan et al. 2020 found fine-tuning has a low "intrinsic dimension"). So **LoRA** (Hu et al., 2021) freezes $W_0$ and learns the change as the product of two thin matrices:
+
+$$
+\Delta W=\frac{\alpha}{r}\,B A,\qquad A\in\mathbb R^{r\times k},\ B\in\mathbb R^{d\times r},\ r\ll\min(d,k)
+$$
+
+## How it works
+
+### Forward pass and gradients
+
+$$
+h=W_0x+\frac{\alpha}{r}\,B\,(A\,x)
+$$
+
+- $W_0x$: the frozen layer; no gradient, no optimizer state.
+- $Ax$: compresses the $k$-dimensional input to $r$ numbers; $B$ expands them back to $d$.
+- $\alpha/r$: a fixed scale (below).
+
+<Mermaid
+	client:visible
+	caption="Two parallel paths, summed. Because the LoRA path is linear, it can later be folded into W₀."
+	chart={`flowchart LR
+    X["x"] --> W0["W₀ (frozen, d×k)"] --> ADD(("+")) --> H["h"]
+    X --> A["A (r×k)<br/>random init"] --> B["B (d×r)<br/>zero init"] --> S["× α/r"] --> ADD
+    style A fill:#27ae60,color:#fff
+    style B fill:#27ae60,color:#fff`}
+/>
+
+Writing $G=\partial L/\partial(\Delta W)$, the chain rule gives
+
+$$
+\frac{\partial L}{\partial B}=\tfrac{\alpha}{r}\,G\,A^\top,\qquad \frac{\partial L}{\partial A}=\tfrac{\alpha}{r}\,B^\top G .
+$$
+
+Each matrix's gradient is multiplied by the **other** matrix. That one fact explains the initialisation rules.
+
+### Initialisation
+
+| A | B | ΔW at step 0 | What happens |
+| --- | --- | --- | --- |
+| random | **0** | 0 | **Standard.** Starts as the pretrained model; $\partial L/\partial B=GA^\top\neq0$, so B learns at once, then A. |
+| 0 | random | 0 | **Trains.** B gets no gradient at step 0, but $\partial L/\partial A=B^\top G\neq0$, so A moves first and B follows. |
+| 0 | 0 | 0 | **Dead adapter.** Both gradients are zero forever; nothing ever changes. |
+| random | random | ≠ 0 | Starts from a randomly perturbed model; usually trains, but loses the clean start and can hurt early steps. |
+
+<Callout variant="corrected" title="A = B = 0 is dead, and A = 0 with B random does train" source="Gradient formulas above; numpy experiment in Practice; Hayou et al. (2024)">
+My FT lesson says A = B = 0 fails from a "symmetry problem" and A = 0 / B random fails from a "dead gradient". With both zero, every gradient is a product with a zero matrix, so there is **no** learning signal at all (a dead adapter, not a symmetry issue). With A = 0 and B random, A receives $B^\top G\neq0$ at step 0 and training proceeds: in my experiment the loss went 0.3027 → 0.0034, versus 0.3027 → 0.3027 for A = B = 0. A random / B = 0 is preferred because it trains a little better and tolerates larger learning rates (Hayou et al., 2024), not because the alternative cannot learn.
+</Callout>
+
+<Callout variant="corrected" title="Initialise A with Kaiming-style scale, not 1/√r" source="Hugging Face PEFT source (kaiming_uniform_ with a = √5)">
+My LT code uses `torch.randn(rank, d_in) / sqrt(rank)`, which gives entries of size ~1/√r and makes $Ax$ about √(d_in/r) times larger than its input. PEFT initialises A like an `nn.Linear` (Kaiming-uniform), so entries scale as ~1/√d_in and $Ax$ stays at the input's scale. With B = 0 either still starts at ΔW = 0, but the larger A makes the early updates to ΔW much bigger, which shifts the effective learning rate.
+</Callout>
+
+### α and the scale of the update
+
+The output of the LoRA path is multiplied by $\gamma=\alpha/r$. Adam normalises each **gradient**, so the change in B per step is about the LR; the change in the layer's output per step is then about $\gamma\times$LR. **γ acts as a learning-rate multiplier for the adapter.**
+
+<Callout variant="conflict" title="Fix α, or fix α/r?" source="Hu et al. (2021); Kalajdzievski (2023), rsLoRA">
+My FT lesson says many people fix α (16 or 32) and tune only r, "because Adam adapts to the effective learning rate". My LT lesson says keep the **ratio** fixed (α = 2r) so the update magnitude stays constant. **Resolution:** Adam does not cancel γ. With α fixed, γ = α/r shrinks as r grows, so high-rank adapters learn slower and extra rank stops helping (Hu et al. fixed α and re-tuned the LR instead). rsLoRA proves the rank-stable choice is $\gamma=\alpha/\sqrt r$: constant α/r is too strong at high rank, α/r with fixed α too weak. In practice: use `use_rslora=True` when sweeping rank, or re-tune the LR whenever r changes.
+</Callout>
+
+<FunctionPlot
+	client:visible
+	title="Scale γ applied to the LoRA output as rank grows (α = 16)"
+	x={[1, 256]}
+	y={[0, 17]}
+	xLabel="rank r"
+	yLabel="γ"
+	curves={[
+		{ label: 'fixed α: α/r', expr: '16 / x' },
+		{ label: 'rsLoRA: α/√r', expr: '16 / sqrt(x)' },
+		{ label: 'fixed ratio α = 2r: γ = 2', expr: '2' },
+	]}
+	caption="At r = 64 with α = 16, plain LoRA scales the update by 0.25, rsLoRA by 2. That 8× difference is why 'higher rank didn't help' is often an effective-LR artefact."
+/>
+
+### Rank and target modules
+
+<Calculator
+	client:visible
+	title="LoRA parameter count (GQA-aware)"
+	inputs={[
+		{ id: 'L', label: 'Layers', min: 12, max: 128, value: 80 },
+		{ id: 'd', label: 'Hidden size d', min: 1024, max: 16384, value: 8192, log: true },
+		{ id: 'kv', label: 'K/V width (n_kv_heads × head_dim)', min: 128, max: 16384, value: 1024, log: true },
+		{ id: 'ff', label: 'FFN width', min: 2048, max: 65536, value: 28672, log: true },
+		{ id: 'r', label: 'Rank r', min: 1, max: 256, value: 16, log: true },
+	]}
+	outputs={[
+		{ label: 'q,v', expr: 'L*r*((d+d)+(d+kv))', format: 'params' },
+		{ label: 'q,k,v,o', expr: 'L*r*(2*(d+d)+2*(d+kv))', format: 'params', main: true },
+		{ label: 'All linear (attention + gate/up/down)', expr: 'L*r*(2*(d+d)+2*(d+kv)+3*(d+ff))', format: 'params' },
+		{ label: 'Naive q,k,v,o (square k/v)', expr: 'L*4*r*(d+d)', format: 'params' },
+	]}
+	caption="Defaults = LLaMA-2-70B: q,k,v,o at r = 16 is 65.5M (naive 83.9M). For LLaMA-2-7B set L = 32, d = 4096, kv = 4096, ff = 11008: q,v = 8.4M, q,k,v,o = 16.8M, all linear = 40.0M."
+/>
+
+<Callout variant="corrected" title="70B parameter counts must account for GQA">
+Counting every attention projection as d×d gives 83.9M for LLaMA-2-70B at r = 16 on q,k,v,o. LLaMA-2-70B uses [grouped-query attention](/transformers/efficient-attention/mqa-gqa/) with 8 KV heads of 128, so k_proj and v_proj map 8192 → 1024: the correct count is **65.5M**.
+</Callout>
+
+| Scope of change | Rank | Targets |
+| --- | --- | --- |
+| Very narrow (a format, one skill) | 4–8 | q, v (or all attention) |
+| Moderate gap (tool use, domain style) | 16–32 | q, k, v, o |
+| Broad change, reasoning, code | 32–128 | All linear layers |
+
+- **Rank** controls how many independent directions ΔW can use. Gains plateau early: Hu et al. found r = 1–8 close to r = 64 on GPT-3 for their tasks. A struggling fine-tune is more often a data or LR problem than a rank problem.
+- **Breadth vs depth.** For the same parameter budget, spreading low rank over more matrices tends to beat high rank on few: Hu et al. got better results adapting $W_q,W_v$ at r = 4 than $W_q$ alone at r = 8. QLoRA needed **all linear layers** to match full fine-tuning.
+- **Dropout** (0–0.1) on the LoRA input regularises small datasets.
+
+### Merging
+
+$W'=W_0+\frac{\alpha}{r}BA$ is exact (no nonlinearity), giving a normal model with **zero** inference overhead. Or keep adapters separate: load/swap them per request, or serve many at once with [multi-LoRA serving](/inference/serving/multi-lora-serving/).
+
+## A worked example
+
+```python
+import math, torch, torch.nn as nn
+
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r=16, alpha=32, dropout=0.05, rslora=False):
+        super().__init__()
+        self.base = base.requires_grad_(False)                 # freeze W0
+        d_out, d_in = base.weight.shape
+        self.A = nn.Parameter(torch.empty(r, d_in))
+        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))        # like nn.Linear
+        self.B = nn.Parameter(torch.zeros(d_out, r))           # ΔW = 0 at step 0
+        self.scale = alpha / (math.sqrt(r) if rslora else r)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        return self.base(x) + self.scale * (self.drop(x) @ self.A.T) @ self.B.T
+
+    @torch.no_grad()
+    def merge(self):
+        self.base.weight += self.scale * self.B @ self.A
+```
+
+With the PEFT library:
+
+```python
+from peft import LoraConfig, get_peft_model
+config = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05,
+                    target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+                    task_type="CAUSAL_LM")
+model = get_peft_model(model, config)
+model.print_trainable_parameters()
+# trainable params: 16,777,216 || all params: 6,755,192,832 || trainable%: 0.2484
+merged = model.merge_and_unload()      # after training
+```
+
+<Callout variant="corrected" title="The all-params total in my notes">
+My lesson's sample output shows "all params: 6,758,404,096". LLaMA-2-7B has 6,738,415,616 parameters; adding 16,777,216 LoRA parameters gives **6,755,192,832** (0.2484% trainable).
+</Callout>
+
+**Memory:** 16.8M trainable × 16 bytes ≈ 270 MB of training state for the adapters, plus 13.5 GB of frozen BF16 weights, versus ~108 GB of state for full fine-tuning.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Adjusting a mixing desk with 4,096 sliders by moving only a handful of master "macro" knobs, each wired to a fixed blend of sliders. Fine-tuning turns out to need only a few such macros.
+</TabItem>
+<TabItem label="📐 Math">
+ΔW = BA has rank ≤ r. The best rank-r approximation of any matrix is its truncated SVD (Eckart–Young), so LoRA can represent exactly the top-r directions of a change; whatever lies outside them is lost. That is why LoRA lags on high-rank changes like continued pretraining.
+</TabItem>
+<TabItem label="🏭 Production">
+Defaults that work: r = 16, α = 32 (or rsLoRA), dropout 0.05, all linear layers, LR ~1e-4 – 2e-4 (about 10× a full-FT LR), 1–3 epochs. Save adapters separately even if you deploy merged; they are small and let you re-merge or serve them via multi-LoRA.
+</TabItem>
+<TabItem label="🎤 Interview">
+Know the forward pass, the r(d+k) count, the gradient-product argument for B = 0, α as an LR multiplier (and rsLoRA), GQA-aware counting, merge vs multi-LoRA, and "learns less, forgets less".
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Changing rank changes the effective LR">
+Sweeping r with α fixed confounds capacity with learning rate. Fix it with rsLoRA or a separate LR sweep per rank.
+</Callout>
+
+<Callout variant="gotcha" title="Merging into a quantized base">
+Merging a QLoRA adapter into the 4-bit weights re-quantizes $W_0+\Delta W$ and can wipe out small updates. Merge into a BF16 copy of the base, then quantize the merged model if needed.
+</Callout>
+
+<Callout variant="gotcha" title="LoRA on the wrong modules">
+Some architectures name projections differently (`c_attn`, `query_key_value`, `Wqkv`). If `target_modules` matches nothing, PEFT raises an error in recent versions, but partial matches can silently adapt fewer layers than intended; always check `print_trainable_parameters()`.
+</Callout>

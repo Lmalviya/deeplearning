@@ -1,0 +1,201 @@
+---
+title: Pretraining Hyperparameters (What They Do, Typical Values by Scale)
+description: The handful of hyperparameters that define an LLM pretraining run — peak LR, warmup, schedule, weight decay, AdamW betas and epsilon, gradient clipping, batch size, sequence length — what each controls, published values by model size, and why β2 = 0.95.
+tags: [pretraining, hyperparameters, optimization]
+level: intermediate
+prerequisites: [foundations/optimization/adamw, foundations/optimization/learning-rate-schedules]
+related: [pretraining/hyperparameters/hyperparameter-search, pretraining/hyperparameters/mu-p, pretraining/hyperparameters/tuning-workflow, foundations/optimization/batch-size-scaling, pretraining/scaling/scaling-laws]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Two groups: **optimisation** (peak LR, warmup, decay schedule, weight decay, β1, β2, ε, gradient clip) and **data/compute shape** (batch size in tokens, sequence length, total tokens)."
+  - "LLaMA-style defaults: AdamW β1 0.9, **β2 0.95**, ε 1e-8, weight decay 0.1, clip 1.0, ~2,000 warmup steps, cosine decay to 10% of peak, ~4M tokens per batch."
+  - "Peak LR falls with size: ~6e-4–1e-3 at 100M, 3e-4 at 7B, 1.5e-4 at 65B, 6e-5 for GPT-3 175B. Peak LR is the one value almost always swept."
+  - "β2 = 0.95 averages over ~20 steps instead of ~1,000, so the second-moment estimate reacts quickly when gradients suddenly grow: fewer loss spikes in large runs."
+  - "Sequence length depends on use case, not size: 2–8K for the main phase, plus a separate long-context phase."
+key_formulas:
+  - label: AdamW update (decoupled weight decay)
+    tex: '\theta_t=\theta_{t-1}-\eta_t\Big(\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}+\lambda\,\theta_{t-1}\Big)'
+  - label: Moment memory length
+    tex: '\text{memory}\approx\frac{1}{1-\beta}\quad(\beta_2=0.95\Rightarrow20\text{ steps};\ 0.999\Rightarrow1{,}000)'
+quick_gotchas:
+  - "Report batch size in tokens; the same number of sequences means very different things at 2K vs 8K context."
+  - "Weight decay in AdamW is not a loss term; it is applied directly to the weights."
+  - "Biases, norms and (often) embeddings are usually excluded from weight decay."
+coverage:
+  covered: [definition, math, code, tradeoffs, interview]
+  added: [visual, cost, production, failure-modes]
+  thin: []
+sources:
+  - LLM_Training/Chapter_04/lesson_01.md § 1–5
+  - LLM_Training/Chapter_04/lesson_02.md (all)
+  - LLM_Training/Chapter_10/lesson_04.md § 1 Pretraining — what real configs show
+references:
+  - title: Touvron et al. (2023). LLaMA (§2.2 optimizer settings)
+    url: https://arxiv.org/abs/2302.13971
+  - title: Brown et al. (2020). Language Models are Few-Shot Learners (GPT-3, Table 2.1 and Appendix B)
+    url: https://arxiv.org/abs/2005.14165
+  - title: Loshchilov & Hutter (2019). Decoupled Weight Decay Regularization (AdamW)
+    url: https://arxiv.org/abs/1711.05101
+  - title: Wortsman et al. (2023). Small-scale proxies for large-scale Transformer training instabilities
+    url: https://arxiv.org/abs/2309.14322
+practice:
+  recall:
+    - q: List the core pretraining hyperparameters.
+      a: "Peak learning rate, warmup steps, decay schedule (cosine or WSD) and final LR, weight decay, AdamW β1, β2, ε, gradient-clip norm, batch size (tokens per step), sequence length and total training tokens."
+    - q: Give LLaMA-1's optimizer settings.
+      a: "AdamW with β1 = 0.9, β2 = 0.95, ε = 1e-5 in the reference code (1e-8 is the PyTorch default), weight decay 0.1, gradient clipping 1.0, 2,000 warmup steps, cosine decay to 10% of peak, peak LR 3e-4 (7B/13B) and 1.5e-4 (33B/65B), batch of 4M tokens."
+    - q: What does β2 control and why 0.95 for LLMs?
+      a: "The decay rate of Adam's running average of squared gradients, i.e. how many past steps the per-parameter scale remembers (≈ 1/(1 − β2)). With 0.999 (~1,000 steps), v lags when gradient magnitudes suddenly increase, so updates become too large and can trigger loss spikes; 0.95 (~20 steps) tracks them quickly. Large batches also make each step's gradient less noisy, so long averaging is less needed."
+  grill:
+    - q: Pick starting hyperparameters for a 3B dense model.
+      a: "Peak LR ≈ 3e-4 (mid-scale bucket), 1–2% warmup (~2,000 steps), cosine to 10% (or WSD), AdamW β1 0.9, β2 0.95, weight decay 0.1 (not on norms/biases), clip 1.0, ~2–4M tokens per batch, 4K sequence length, 60B tokens for Chinchilla-optimal or several times more if inference cost matters. Then sweep only the LR at proxy scale and watch the instability signals."
+    - q: Why does the peak LR decrease as models grow (under standard parameterisation)?
+      a: "With standard initialisation, a fixed LR changes the activations of wider layers more per step (each output sums over more inputs), so wider/deeper models become unstable at learning rates small models tolerate. μP rescales per-layer learning rates so the optimum stays roughly constant across width."
+  runit:
+    - prompt: "One AdamW step: θ = 0.5, g = 0.02, β1 = 0.9, β2 = 0.999, lr = 1e-3, weight decay 0.01, m_prev = 0.01, v_prev = 0.0005, t = 100. Size of the update with bias correction? (scientific, 2 sig. figs → enter ×1e-4, e.g. 1.6)"
+      code: |
+        import math
+        b1, b2, lr, wd, theta, g, m, v, t = 0.9, 0.999, 1e-3, 0.01, 0.5, 0.02, 0.01, 0.0005, 100
+        m = b1 * m + (1 - b1) * g
+        v = b2 * v + (1 - b2) * g * g
+        m_hat, v_hat = m / (1 - b1 ** t), v / (1 - b2 ** t)
+        upd = lr * (m_hat / (math.sqrt(v_hat) + 1e-8) + wd * theta)
+        print(f"bias corrections: {1 - b1**t:.4f}, {1 - b2**t:.4f}")
+        print(f"update {upd:.2e} (without bias correction it would be {lr * (m / math.sqrt(v) + wd * theta):.2e})")
+        print(round(upd * 1e4, 1))
+      answer: 1.6
+      tolerance: 0.1
+      explain: "1 − 0.9¹⁰⁰ ≈ 1 but 1 − 0.999¹⁰⁰ = 0.095, so v̂ is ~10× v and the step shrinks to 1.6 × 10⁻⁴ (vs 5.0 × 10⁻⁴ if the correction were ignored). The parameter moves from 0.5 to 0.49984: tiny steps like this are why FP32 master weights matter."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 4 lessons 1–2 and chapter 10 lesson 4 §1; corrected the weight-decay description and the 'negligible bias correction' in the worked step; added the instability argument for β2 = 0.95, published configs and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A pretraining run is fixed by a few dozen numbers, and one bad choice can waste millions of GPU-hours. Which ones matter, what do they control, and what values do published runs use?
+
+## The key idea
+
+Only a handful of hyperparameters really need thought, and most have well-tested defaults across model sizes. In practice teams inherit the defaults and sweep essentially **one** number: the peak learning rate (see [tuning workflow](/pretraining/hyperparameters/tuning-workflow/)).
+
+## How it works
+
+### What each one controls
+
+| Hyperparameter | Controls | Typical LLM value |
+| --- | --- | --- |
+| Peak LR $\eta$ | Speed vs stability; most impactful | 1e-4 – 1e-3 (falls with size) |
+| Warmup | Ramp from 0 to peak while Adam's moments are unreliable | 1–2% of steps (~2,000) |
+| Schedule | Decay after warmup | Cosine to 10%, or WSD ([schedules](/foundations/optimization/learning-rate-schedules/)) |
+| Weight decay $\lambda$ | Shrinks weights each step; regularisation and stability | 0.1 |
+| β1 | Momentum memory (~10 steps) | 0.9 |
+| β2 | Second-moment memory | **0.95** (textbook 0.999) |
+| ε | Avoids division by zero; too large damps small-gradient parameters | 1e-8 (LLaMA code 1e-5) |
+| Gradient clip | Caps the global gradient norm | 1.0 |
+| Batch size | Gradient noise; links to LR | ~1–4M tokens/step |
+| Sequence length | What range dependencies can be learned; attention cost | 2K–8K, then a long-context phase |
+
+$$
+\theta_t=\theta_{t-1}-\eta_t\Big(\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}+\lambda\,\theta_{t-1}\Big)
+$$
+
+<Callout variant="corrected" title="AdamW's weight decay is not a loss term" source="Loshchilov & Hutter (2019)">
+My lesson introduces weight decay as "an L2-style penalty added to the loss", then (correctly) says AdamW applies it decoupled from the gradient. Those two are different: an L2 term in the loss passes through Adam's per-parameter scaling, so heavily-updated parameters are barely regularised; AdamW instead subtracts $\eta\lambda\theta$ directly, as in the formula above. See [AdamW](/foundations/optimization/adamw/).
+</Callout>
+
+### Values by scale (published recipes)
+
+| | ~100M–1B | ~1B–10B | 10B+ |
+| --- | --- | --- | --- |
+| Peak LR | 6e-4 – 1e-3 | 2e-4 – 4e-4 | 6e-5 – 3e-4 |
+| Warmup steps | 500–2,000 | 1,000–3,000 | 2,000–10,000 |
+| Weight decay | 0.1 | 0.1 | 0.1 |
+| β2 | 0.95–0.999 | 0.95 | 0.95 |
+| Clip | 1.0 | 1.0 | 1.0 |
+| Tokens / parameter | ~20+ | 20–200+ | 20–200+ (over-training common) |
+
+Reference points: GPT-3 125M used 6e-4 and GPT-3 175B 6e-5 (β2 = 0.95); LLaMA-1 used 3e-4 for 7B/13B and 1.5e-4 for 33B/65B, all with weight decay 0.1, clip 1.0, 2,000 warmup steps, 4M-token batches; LLaMA-2-70B trained on 2T tokens (~29 per parameter) and LLaMA-3-70B on 15T (~214).
+
+**Why the LR falls with size.** Under standard parameterisation, wider layers sum more inputs, so the same step changes their outputs more; larger, deeper models reach instability at learning rates small models tolerate. [μP](/pretraining/hyperparameters/mu-p/) fixes this by rescaling per-layer learning rates.
+
+### Why β2 = 0.95
+
+$\beta_2$ sets how far back Adam's estimate of each parameter's gradient scale reaches: about $1/(1-\beta_2)$ steps. At 0.999 that is ~1,000 steps; at 0.95, ~20.
+
+<Added>
+My lesson's explanation (large batches already average many tokens, so less temporal smoothing is needed) is part of the story. The main practical reason is **stability**: when some parameters' gradients suddenly grow (rare tokens, a bad batch, logit growth), a slow $v$ still reflects the earlier small gradients, so $\hat m/\sqrt{\hat v}$ becomes very large and the update overshoots, a known trigger of loss spikes. With 0.95, $v$ catches up within a few steps. Wortsman et al. (2023) reproduce this mechanism at small scale. The cost is a noisier per-parameter scale, which large batches make affordable.
+</Added>
+
+<Calculator
+	client:visible
+	title="Run shape from a few choices"
+	inputs={[
+		{ id: 'P', label: 'Parameters (billions)', min: 0.1, max: 400, value: 3, log: true },
+		{ id: 'r', label: 'Tokens per parameter', min: 5, max: 2000, value: 20, log: true },
+		{ id: 'B', label: 'Batch (million tokens)', min: 0.25, max: 32, value: 4, log: true },
+		{ id: 'w', label: 'Warmup fraction', min: 0.001, max: 0.1, value: 0.01, log: true },
+	]}
+	outputs={[
+		{ label: 'Training tokens', expr: 'P*1e9*r', format: 'tokens' },
+		{ label: 'Optimizer steps', expr: 'P*1e9*r/(B*1e6)', format: 'int', main: true },
+		{ label: 'Warmup steps', expr: 'w*P*1e9*r/(B*1e6)', format: 'int' },
+		{ label: 'Training compute 6ND', expr: '6*P*1e9*P*1e9*r', format: 'flops' },
+	]}
+	caption="A 3B model at 20 tokens/parameter with 4M-token batches is only ~15,000 steps: a 2,000-step warmup would be 13% of training, so warmup is usually set as a fraction for small runs."
+/>
+
+## A worked example: one AdamW step
+
+From my lesson: $\theta=0.5$, $g=0.02$, $\beta_1=0.9$, $\beta_2=0.999$, $\eta=10^{-3}$, $\lambda=0.01$, $m_{t-1}=0.01$, $v_{t-1}=0.0005$, $t=100$.
+
+1. $m_t=0.9(0.01)+0.1(0.02)=0.011$; $v_t=0.999(0.0005)+0.001(0.0004)\approx0.0005$.
+2. Bias corrections: $1-0.9^{100}\approx1$, but $1-0.999^{100}=0.095$, so $\hat v\approx0.00525$, $\sqrt{\hat v}\approx0.0725$.
+3. Update $=10^{-3}(0.011/0.0725+0.01\times0.5)=10^{-3}(0.152+0.005)\approx$ **1.6 × 10⁻⁴**; $\theta$ becomes 0.49984.
+
+<Callout variant="corrected" title="Bias correction is not negligible at t = 100 with β2 = 0.999" source="Recomputed (see also the Adam page)">
+My lesson treats both bias corrections as ≈ 1 at $t=100$ and gets an update of 4.96 × 10⁻⁴. With $\beta_2=0.999$ the correction is 0.095 until roughly $t\approx3{,}000$, giving 1.57 × 10⁻⁴: about 3× smaller. The lesson's point stands: per-step changes are tiny relative to the weight, which is why FP32 master weights matter.
+</Callout>
+
+## Code
+
+```python
+decay, no_decay = [], []
+for name, p in model.named_parameters():
+    (no_decay if p.ndim < 2 or "norm" in name or "embed" in name else decay).append(p)
+
+optimizer = torch.optim.AdamW(
+    [{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}],
+    lr=3e-4, betas=(0.9, 0.95), eps=1e-8, fused=True,
+)
+# + linear warmup (~1-2% of steps) then cosine to 10% of peak; clip_grad_norm_(…, 1.0)
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Peak LR is the accelerator, warmup is letting the engine warm up, weight decay is gentle friction, β1 smooths steering, β2 decides how quickly the car notices a change in road surface, and gradient clipping is the speed limiter for potholes.
+</TabItem>
+<TabItem label="🎤 Interview">
+Do not recite a table: reason from scale (LR falls with size), from compute-optimal data (steps and warmup), from batch size (β2, LR scaling) and from stability (clip, weight decay). Name LLaMA's numbers as anchors.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Decaying everything">
+Applying weight decay to LayerNorm/RMSNorm gains and biases pulls them towards zero for no benefit. Exclude 1-D parameters, as in the code above.
+</Callout>
+
+<Callout variant="gotcha" title="Copying a recipe without its batch size">
+A peak LR is only meaningful together with its batch size, schedule and parameterisation. Changing the batch 8× without revisiting the LR changes the run.
+</Callout>

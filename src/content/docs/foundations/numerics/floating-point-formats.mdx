@@ -19,9 +19,9 @@ tldr:
   - "TF32 is a Tensor-Core *compute* mode for FP32 matmuls (8-bit exp, 10-bit mantissa), not a storage format."
 key_formulas:
   - label: Normal floating-point value
-    tex: x=(-1)^{s}\cdot 2^{\,e-\text{bias}}\cdot\left(1+\tfrac{f}{2^{m}}\right)
+    tex: 'x=(-1)^{s}\cdot 2^{\,e-\text{bias}}\cdot\left(1+\tfrac{f}{2^{m}}\right)'
   - label: Gap between neighbouring numbers near x (relative precision 2^-m)
-    tex: \text{ulp}(x)=2^{\lfloor\log_2|x|\rfloor-m}
+    tex: '\text{ulp}(x)=2^{\lfloor\log_2|x|\rfloor-m}'
 quick_gotchas:
   - "FP16 overflows above 65,504; values below ~6×10⁻⁸ become exactly 0."
   - "Weights cast to BF16 cannot absorb updates smaller than about 1/256 of their size."

@@ -1,0 +1,167 @@
+---
+title: Longformer
+description: A long-document encoder built from three sparse pieces — sliding windows, dilated windows and a few task-chosen global tokens with their own projections — giving exact attention on the computed pairs at linear cost.
+tags: [transformers, attention, long-context, encoders]
+level: intermediate
+prerequisites: [transformers/long-context-attention/sparse-attention, nlp/encoder-models/bert]
+related: [transformers/long-context-attention/sliding-window-attention, transformers/long-context-attention/linformer, transformers/position/learned-pe]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 3
+tldr:
+  - "BERT-style encoders stop at 512 tokens because full attention is $O(N^2)$. Longformer reaches 4,096 (LED: 16K) at $O(N)$ cost."
+  - "**Sliding window** ($w/2$ each side) for local context; **dilated** windows (gaps of $d$) in some heads of higher layers to widen reach at the same cost."
+  - "**Global attention** on a few task-chosen tokens ([CLS], the question): they attend to all tokens and all tokens attend to them, with **separate** Q/K/V projections."
+  - "Computed scores are exact (no approximation); the risk is a dependency that falls outside both the window and the global tokens."
+  - "Initialised from RoBERTa by copying its 512 position embeddings 8 times; window attention also works causally (unlike Linformer)."
+key_formulas:
+  - label: Cost
+    tex: 'O\big(N\cdot w\big)+O\big(N\cdot g\big)=O(N)'
+  - label: Receptive field after l layers (dilation d)
+    tex: 'l\times d\times w'
+quick_gotchas:
+  - "Global tokens must be chosen per task; forgetting to mark the question tokens in QA hurts badly."
+  - "If every token were global, you would be back to O(N²)."
+coverage:
+  covered: [definition, motivation, math, cost, tradeoffs, failure-modes, interview]
+  added: [visual, code, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/linear_time_complexity/04_lesson.md (all)
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_3_3.md § Longformer
+references:
+  - title: Beltagy, Peters & Cohan (2020). Longformer — The Long-Document Transformer
+    url: https://arxiv.org/abs/2004.05150
+  - title: Hugging Face — LongformerModel and LED documentation
+    url: https://huggingface.co/docs/transformers/model_doc/longformer
+practice:
+  recall:
+    - q: What are Longformer's three attention components?
+      a: "A sliding window (each token attends to w/2 neighbours on each side), dilated sliding windows (gaps of d between attended positions, used in some heads of higher layers), and global attention on a few task-selected tokens that attend to and are attended by every token."
+    - q: Why does Longformer use separate projections for global attention?
+      a: "Local and global attention do different jobs (reading neighbours vs summarising or broadcasting across the document). Separate Q_g, K_g, V_g let the model specialise each instead of forcing one set of weights to do both; the paper found this important for downstream accuracy."
+    - q: Why does Longformer stay linear with global attention?
+      a: "The number of global tokens g is small and fixed (it does not grow with N), so global attention adds O(N·g) to the window's O(N·w): still O(N)."
+  grill:
+    - q: How is this different from just using a smaller context window?
+      a: "A fixed context window drops everything outside it. Longformer sees the whole document: the receptive field grows with depth (l × w, or l × d × w with dilation), and global tokens give a direct bridge across the entire sequence in every layer."
+    - q: Compare Longformer and Linformer, both O(N).
+      a: "Same complexity class, different constants (w vs projection size k) and opposite failure modes: Longformer computes exact scores but misses dependencies outside the window and global tokens (coverage); Linformer approximates every score with a low-rank projection and can blur rare sharp dependencies (precision). Longformer's window also supports causal decoding; Linformer's projection over the sequence does not."
+    - q: Is sliding-window attention just a CNN?
+      a: "The receptive-field logic is the same, but the weights are not fixed filters: they are content-dependent attention weights computed per input from q·k. And global tokens have no CNN equivalent."
+  runit:
+    - prompt: "Longformer-base: 12 layers, window w = 512. Ignoring global tokens, how many tokens can the top layer draw on (undilated)?"
+      code: |
+        layers, w = 12, 512
+        for d in (1, 2, 4):
+            print(f"dilation {d}: receptive field {layers * d * w:,} tokens")
+        print(layers * w)
+      answer: 6144
+      tolerance: 0.001
+      explain: "12 × 512 = 6,144 tokens, more than the 4,096-token input. With dilation 2 in the upper heads it would be 12,288. The global tokens give direct access regardless."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the Longformer lesson and the Longformer part of lesson 3.3; added pretraining from RoBERTa, LED, global-attention usage, the receptive-field calculation and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[BERT](/nlp/encoder-models/bert/)-style encoders read 512 tokens. Long documents (legal contracts, papers, books) need thousands, but full bidirectional attention is $O(N^2)$ and the 512-row [position table](/transformers/position/learned-pe/) ends there. Splitting the document into chunks loses cross-chunk context.
+
+## The key idea
+
+Do not approximate the $N\times N$ matrix; simply **do not compute most of it**. Decide up front which pairs to score, and score those exactly. Three building blocks, all linear in $N$.
+
+## How it works
+
+<MaskGrid
+	client:visible
+	title="Longformer's attention pattern (bidirectional)"
+	n={20}
+	w={2}
+	g={1}
+	showG={true}
+	wLabel="Half-window w/2 (or dilation)"
+	gLabel="Global tokens"
+	presets={[
+		{ label: 'Sliding window', expr: 'abs(i - j) <= w', note: 'w/2 neighbours on each side; like a CNN kernel but with content-dependent weights.' },
+		{ label: 'Dilated window', expr: 'abs(i - j) <= 2 * w && (i - j) % 2 == 0', note: 'Same number of keys, spread with gaps of 2: twice the reach at the same cost.' },
+		{ label: 'Window + global', expr: 'abs(i - j) <= w || i < g || j < g', note: 'Global tokens (e.g. [CLS] or the question) see all tokens and are seen by all.' },
+	]}
+	caption="Filled cells are computed exactly. The global rows and columns are the only full-length ones."
+/>
+
+### 1. Sliding window
+
+Each token attends to $w/2$ tokens on each side: $O(N\cdot w)$. Most useful attention is local, and through $l$ stacked layers the receptive field grows to $l\times w$, as in deep CNNs.
+
+### 2. Dilated sliding window
+
+Leave gaps of $d$ between attended positions: the same number of keys, so the same cost, but the receptive field grows to $l\times d\times w$. Like dilated convolutions, it trades density for reach. Longformer applies dilation only in some heads of the higher layers (low layers stay dense for local detail), and only in its autoregressive character-level model.
+
+### 3. Global attention
+
+Some tokens need the whole document: `[CLS]` for classification, the question tokens in QA. A small, task-chosen set gets **symmetric full attention**: they attend to every token and every token attends to them. Because the set is small and fixed, the cost stays $O(N)$. Global attention uses its **own** projections $Q_g, K_g, V_g$, since summarising the whole document is a different job from reading neighbours.
+
+### Total cost
+
+$$
+O(N\cdot w)+O(N\cdot g)=O(N)
+$$
+
+## A worked example
+
+Longformer-base: 12 layers, window 512, input 4,096 tokens, QA with a 30-token question marked global.
+
+- Each ordinary token scores 512 neighbours + 30 question tokens: about 542 keys instead of 4,096.
+- Each question token scores all 4,096 tokens.
+- Without global tokens, the top layer can reach $12\times512=6{,}144$ tokens through depth, already covering the input; global tokens make the question-to-passage link direct in every layer.
+
+<Added>
+**Training from RoBERTa.** Longformer did not start from scratch: it took RoBERTa's weights, extended the position table from 512 to 4,096 by **copying** the 512 learned position embeddings eight times (preserving local structure), and continued MLM pretraining on long documents. **LED** (Longformer-Encoder-Decoder) extends BART the same way to 16K-token inputs for summarisation.
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Reading a long report: you read every sentence in the context of its neighbours (window), skim at increasing strides in later passes (dilation), and keep the question in mind the whole time, checking every paragraph against it (global tokens).
+</TabItem>
+<TabItem label="💾 Cost">
+Linear compute and memory. The original implementation used a custom banded matrix multiply (TVM/CUDA); the Hugging Face version uses chunked overlapping blocks. Global tokens are handled as a separate small dense attention.
+</TabItem>
+<TabItem label="🏭 Production">
+- Use `global_attention_mask` in Hugging Face: 1 for `[CLS]` in classification, for question tokens in QA.
+- Long-document classification, QA (TriviaQA, WikiHop), summarisation (LED). For generative LLM work, the same ideas live on as sliding-window layers interleaved with global layers.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why not make every token global?"** Then it is full $O(N^2)$ attention again. **"Does dilation lose information?"** Yes: tokens in the gaps are skipped in that head; mitigated by keeping low layers dense and dilating only some heads. **"Causal?"** Yes, a backward-only window works for decoding.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Longformer | [Linformer](/transformers/long-context-attention/linformer/) | [Linear attention](/transformers/long-context-attention/linear-attention/) / [Performer](/transformers/long-context-attention/performer/) |
+| --- | --- | --- | --- |
+| Lever | Which pairs are scored | Low-rank projection of K, V | How similarity is computed |
+| Scores | Exact where computed | Approximate everywhere | Approximate everywhere |
+| Failure mode | Coverage: misses out-of-pattern pairs | Precision: blurs rare sharp pairs | Weak focus / retrieval |
+| Causal decoding | Yes | No (needs whole sequence) | Yes |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Forgetting the global attention mask">
+Without global tokens, Longformer is only a windowed model. In QA, leaving the question tokens local means the passage far from the question never meets it directly. Always set `global_attention_mask` for the task.
+</Callout>
+
+<Callout variant="gotcha" title="Dilation gaps">
+A token that falls into the gaps of every dilated head in every relevant layer is never seen. That is why dilation is applied selectively, not everywhere.
+</Callout>

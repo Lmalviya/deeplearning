@@ -1,0 +1,184 @@
+---
+title: Attention Sinks and StreamingLLM
+description: Why causal LLMs pour much of their attention onto the first few tokens, why evicting those tokens breaks the model, and how keeping a few sink tokens plus a recent window gives stable streaming generation with a fixed-size cache.
+tags: [transformers, attention, long-context, inference]
+level: intermediate
+prerequisites: [transformers/efficient-attention/kv-cache, transformers/long-context-attention/sliding-window-attention]
+related: [transformers/attention/attention-collapse, transformers/attention/attention-masking, transformers/efficient-attention/kv-cache]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 5
+tldr:
+  - "In trained causal LLMs, the **first few tokens** (often just the BOS token) receive a large share of attention in most heads and layers, whatever they say."
+  - "Cause: softmax must give weights that sum to 1; when a head has nothing useful to read, it parks the weight on a token every query can see. Training makes position 0 that 'no-op' target."
+  - "Window-only caches evict those tokens and perplexity explodes. **StreamingLLM** keeps **4 sink tokens + a recent window**: stable generation over millions of tokens with a fixed cache."
+  - "Positions are assigned **inside the cache** (re-indexed), not from the original text."
+  - "It enables endless streaming, not long memory: evicted middle tokens are gone. Newer models build a sink in (a learned sink token or per-head sink logit, e.g. gpt-oss)."
+key_formulas:
+  - label: StreamingLLM cache
+    tex: '\text{cache}=\underbrace{\{1,\dots,4\}}_{\text{sinks}}\ \cup\ \underbrace{\{t-W+1,\dots,t\}}_{\text{recent window}}'
+  - label: Softmax with a sink logit (no-op option)
+    tex: '\alpha_j=\frac{e^{s_j}}{e^{b}+\sum_{j''}e^{s_{j''}}}'
+quick_gotchas:
+  - "Do not 'fix' heavy first-token attention; it is a mechanism, not a bug."
+  - "Evicting the BOS token (e.g. with a naive rolling window) is enough to break generation."
+  - "StreamingLLM does not extend what the model can remember; use retrieval or long-context training for that."
+coverage:
+  covered: [definition, motivation, tradeoffs, failure-modes, interview]
+  added: [math, visual, code, cost, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_3_3.md § Attention Sinks and Streaming LLM, § Limitations 4
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_2_2.md § KV Eviction — H2O and StreamingLLM
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_1_2.md § Interview Q&A (attention sinks and masking)
+references:
+  - title: Xiao et al. (2023). Efficient Streaming Language Models with Attention Sinks (StreamingLLM)
+    url: https://arxiv.org/abs/2309.17453
+  - title: Gu et al. (2024). When Attention Sink Emerges in Language Models — An Empirical View
+    url: https://arxiv.org/abs/2410.10781
+  - title: Sun et al. (2024). Massive Activations in Large Language Models
+    url: https://arxiv.org/abs/2402.17762
+  - title: Evan Miller (2023). Attention Is Off By One (blog)
+    url: https://www.evanmiller.org/attention-is-off-by-one.html
+  - title: OpenAI (2025). gpt-oss model card (learned attention-sink logits)
+    url: https://openai.com/index/gpt-oss-model-card/
+practice:
+  recall:
+    - q: What is an attention sink?
+      a: "One or a few initial tokens (typically BOS) that receive a large share of attention in most heads and layers of a causal LLM regardless of their content. They act as a default target where heads put weight they do not need elsewhere."
+    - q: Why do sinks form?
+      a: "Softmax forces each head's weights to sum to 1, so a head with nothing relevant to attend to must still put its weight somewhere. Under a causal mask the first tokens are visible to every query throughout training, so the model learns to use them as a harmless dumping ground (often with very large activations and small value vectors, so attending there changes little)."
+    - q: What does StreamingLLM keep in the cache?
+      a: "The KV entries of the first 4 tokens (sinks) plus the most recent W tokens; everything in between is evicted. Positions for RoPE/ALiBi are assigned by position within this cache, not by original text position."
+  grill:
+    - q: Why does a plain sliding-window cache fail but StreamingLLM work?
+      a: "Once the sequence exceeds the window, a plain rolling cache evicts the first tokens, removing the sink; the softmax has to spread that mass over the remaining tokens, attention distributions shift away from anything seen in training and perplexity explodes. Keeping just the sink tokens restores the familiar distribution."
+    - q: Does StreamingLLM give a model a 4M-token memory?
+      a: "No. It keeps generation stable over 4M tokens, but the model can only use the sinks and the recent window; anything evicted is gone. For questions about the middle of a long document you need long-context training, retrieval or a bigger cache."
+    - q: How can models avoid needing a content token as a sink?
+      a: "Give softmax an explicit way out: a learnable sink token prepended during pretraining (StreamingLLM showed one dedicated token suffices), or a per-head sink logit added to the softmax denominator so a head can put weight on 'nothing' (the 'off-by-one' softmax idea, used in gpt-oss)."
+  runit:
+    - prompt: "A head scores 5 cached tokens [0.2, −0.1, 0.0, 0.3, 0.1] and has a learned sink logit b = 2.0 in the denominator. What total weight goes to the real tokens? (3 decimals)"
+      code: |
+        import numpy as np
+        s = np.array([0.2, -0.1, 0.0, 0.3, 0.1])
+        b = 2.0
+        weights = np.exp(s) / (np.exp(b) + np.exp(s).sum())
+        print("weights:", weights.round(3), "| sink share:", round(np.exp(b) / (np.exp(b) + np.exp(s).sum()), 3))
+        print(round(weights.sum(), 3))
+      answer: 0.430
+      tolerance: 0.002
+      explain: "e² = 7.39 competes with Σe^s = 5.58, so only 43% of the weight reaches the real tokens; 57% goes to the sink (nowhere). The head can thus 'abstain' without needing a BOS token to dump weight on."
+changelog:
+  - date: 2026-12-02
+    summary: Built from the sinks/StreamingLLM parts of lessons 3.3, 2.2 and 1.2; added the re-indexed positions, sink logits (gpt-oss), learned sink tokens, a measured sink example and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+To generate forever (a chatbot that never resets, a stream of logs) you cannot keep the whole [KV cache](/transformers/efficient-attention/kv-cache/). The obvious fix is a rolling window: keep the last $W$ tokens and evict older ones. Xiao et al. found that this breaks LLMs badly: as soon as the **first** tokens are evicted, perplexity explodes, even though those tokens are semantically irrelevant by then.
+
+## The key idea
+
+Trained causal LLMs use their first tokens as **attention sinks**. Softmax forces every head's weights to sum to 1, so a head with nothing useful to read must still put its weight somewhere. Under a causal mask the first tokens are visible to every query during all of training, so the model learns to park excess attention there. These tokens carry little information, but their **presence** keeps attention distributions in the shape the model was trained on. Keep them, and window-based streaming works.
+
+<Added>
+A measured example of the same effect in an encoder: in `all-MiniLM-L6-v2` (see [attention collapse](/transformers/attention/attention-collapse/)), an average of 57–62% of attention in layers 1–4 goes to `[CLS]` for every input sentence. Related findings: Sun et al. (2024) show that sink tokens carry **massive activations** (a few hidden dimensions thousands of times larger than normal), and Gu et al. (2024) show sinks emerge from the softmax normalisation and disappear when it is replaced with a variant that does not force weights to sum to 1.
+</Added>
+
+## How it works
+
+### StreamingLLM
+
+Keep two parts of the cache:
+
+1. **Sinks:** the KV entries of the first 4 tokens, never evicted.
+2. **Recent window:** the last $W$ tokens, rolling.
+
+$$
+\text{cache}=\{1,\dots,4\}\ \cup\ \{t-W+1,\dots,t\}
+$$
+
+<MaskGrid
+	client:visible
+	title="Which keys each query can see"
+	n={16}
+	w={5}
+	g={2}
+	showG={true}
+	wLabel="Recent window W"
+	gLabel="Sink tokens"
+	presets={[
+		{ label: 'Rolling window only', expr: 'j <= i && i - j < w', note: 'Once a query is past the window, the first tokens disappear: the sink is lost and attention distributions break.' },
+		{ label: 'StreamingLLM', expr: 'j <= i && (i - j < w || j < g)', note: 'The first g tokens stay visible to every query, plus the recent window. Fixed-size cache, stable output.' },
+		{ label: 'Full causal', expr: 'j <= i', note: 'Everything kept: memory and per-token cost grow without bound.' },
+	]}
+	caption="Rows are queries (time), columns are cached keys. StreamingLLM's extra columns on the left are the sinks."
+/>
+
+**Positions inside the cache.** When tokens are evicted, StreamingLLM assigns positions by place **in the cache**, not in the original text: with sinks [0–3] and cached recent tokens, the window is re-indexed to 4, 5, 6, … so the relative distances RoPE or ALiBi sees stay within the trained range.
+
+### Results
+
+With 4 sinks and a window of a few thousand tokens, LLaMA-2, MPT, Falcon and Pythia models generated stably over **4 million** tokens, with perplexity close to recomputing a sliding window from scratch at each step, at up to 22× the speed of that recomputation baseline.
+
+### Building sinks in
+
+The paper also pretrained models with one dedicated, learnable **sink token** at the start of every sample; then a single sink suffices. A related design adds a learnable per-head **sink logit** $b$ to the softmax denominator:
+
+$$
+\alpha_j=\frac{e^{s_j}}{e^{b}+\sum_{j'}e^{s_{j'}}}
+$$
+
+so a head can put weight on "nothing" (Evan Miller's "off-by-one" softmax). OpenAI's gpt-oss uses such learned sink logits.
+
+## A worked example
+
+A head with five cached keys scored $[0.2,-0.1,0.0,0.3,0.1]$ and a learned sink logit $b=2$: $e^2=7.39$ competes with $\sum e^{s}=5.58$, so only **43%** of the weight reaches the real tokens and 57% is "parked". Without a sink logit, all 100% would be forced onto the five tokens, distorting the head's output. In a standard model, the BOS token plays the role of $b$.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A meeting where everyone must point at someone after each sentence. When nothing relevant was said, people point at the chairperson by habit. Remove the chair from the room and everyone points at random people, and the meeting falls apart. StreamingLLM keeps the chair in the room.
+</TabItem>
+<TabItem label="💾 Cost">
+Cache fixed at $4+W$ tokens per layer; per-token cost constant. No retraining needed for existing models.
+</TabItem>
+<TabItem label="🏭 Production">
+- Streaming chat, live transcription and agents that run for hours use sink + window caches (supported in Hugging Face's `SinkCache` and several serving engines).
+- Many KV-compression methods (eviction by attention score, H2O, quantisation schemes) treat the first tokens specially for this reason.
+- For real long-range recall, combine with retrieval or a long-context model.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What is an attention sink?"** Initial tokens that absorb a large share of attention regardless of content, because softmax needs a default target. **"StreamingLLM?"** Keep 4 sink tokens + a recent window, re-index positions in the cache. **"Limitation?"** Middle context is lost.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| Cache policy | Memory | Stable past the window? | Access to old middle tokens |
+| --- | --- | --- | --- |
+| Full cache | Grows with $N$ | Yes, up to trained length | Yes |
+| Rolling window | Fixed | No (sinks evicted) | No |
+| Window + recompute each step | Fixed, $O(W^2)$ work per token | Yes | No |
+| StreamingLLM (sinks + window) | Fixed | Yes | No |
+| H2O (heavy hitters + recent) | Fixed budget | Yes (sinks are heavy hitters) | Partly, by score |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Streaming is not long-context understanding">
+My lesson's limitation is worth repeating: the evicted middle context is permanently lost. Asking about something from 100K tokens ago in a StreamingLLM session gets a confident guess, not an answer.
+</Callout>
+
+<Callout variant="gotcha" title="Original positions after eviction">
+Using the original text positions for the recent window (e.g. 1,000,000) instead of cache positions sends RoPE far outside its trained range and breaks generation again.
+</Callout>

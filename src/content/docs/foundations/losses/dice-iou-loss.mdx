@@ -1,0 +1,118 @@
+---
+title: Dice and IoU Loss
+description: Overlap-based losses for segmentation and boxes — optimise the overlap between prediction and target directly, which handles tiny foregrounds naturally.
+tags: [losses, vision, segmentation]
+level: intermediate
+prerequisites: [foundations/losses/class-imbalance]
+related: [foundations/losses/cross-entropy, evaluation/training-metrics/classification-metrics]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 30
+sidebar:
+  order: 5
+tldr:
+  - "**Dice** $=2|A\\cap B|/(|A|+|B|)$ and **IoU** $=|A\\cap B|/|A\\cup B|$ measure overlap. Dice = 2·IoU/(1+IoU)."
+  - "Soft Dice loss: $1-\\frac{2\\sum\\hat y_iy_i+s}{\\sum\\hat y_i+\\sum y_i+s}$ using probabilities, with a small smoothing $s$."
+  - "Only foreground overlap counts, so a tiny lesion in a huge background image is not drowned out: imbalance is handled implicitly."
+  - "Usually combined with cross-entropy (CE + Dice): CE gives smooth per-pixel gradients, Dice optimises the overlap metric."
+key_formulas:
+  - label: Soft Dice loss
+    tex: '\mathcal L_{\text{Dice}}=1-\frac{2\sum_i\hat y_iy_i+s}{\sum_i\hat y_i+\sum_iy_i+s}'
+quick_gotchas:
+  - "Without the smoothing term, an image with no foreground gives 0/0."
+  - "Dice alone has noisy gradients early in training; pair it with CE."
+coverage:
+  covered: [definition, math, tradeoffs]
+  added: [intuition, code, failure-modes, production]
+  thin: [visual]
+sources:
+  - re/Loss_functions/Chapter_2.md § 8 Dice loss and IoU loss
+references:
+  - title: Milletari, Navab & Ahmadi (2016). V-Net (soft Dice loss)
+    url: https://arxiv.org/abs/1606.04797
+  - title: Rezatofighi et al. (2019). Generalized Intersection over Union (GIoU)
+    url: https://arxiv.org/abs/1902.09630
+practice:
+  recall:
+    - q: Define Dice and IoU and give the relation between them.
+      a: "Dice = 2|A∩B|/(|A|+|B|), IoU = |A∩B|/|A∪B|. Dice = 2·IoU/(1 + IoU); both are 1 for perfect overlap and 0 for none."
+    - q: Why does Dice loss handle class imbalance implicitly?
+      a: "It only measures overlap of the foreground with the target foreground, normalised by their sizes. True-negative background pixels do not appear in the formula, so a huge background cannot dominate the loss the way it dominates per-pixel cross-entropy."
+  runit:
+    - prompt: "Prediction covers 80 pixels, target covers 100 pixels, and they overlap on 60. What is the Dice coefficient?"
+      code: |
+        inter, pred, target = 60, 80, 100
+        dice = 2 * inter / (pred + target)
+        iou = inter / (pred + target - inter)
+        print("IoU:", round(iou, 4), " check 2*IoU/(1+IoU):", round(2 * iou / (1 + iou), 4))
+        print(round(dice, 4))
+      answer: 0.6667
+      tolerance: 0.01
+      explain: "Dice = 120/180 = 0.667. IoU = 60/120 = 0.5, and 2 × 0.5 / 1.5 = 0.667, as the identity says."
+changelog:
+  - date: 2026-12-01
+    summary: Short page from the Dice/IoU section of the losses chapter, with the Dice–IoU identity, smoothing and CE+Dice practice added.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+
+## The problem
+
+In segmentation, the foreground (a tumour, a road, a defect) is often a tiny fraction of the pixels. Per-pixel cross-entropy averages over all pixels, so the background dominates the loss, and a model that predicts "all background" can look good. What you actually care about is how well the predicted region overlaps the true one, which is what the evaluation metrics (Dice, IoU) measure.
+
+## The key idea
+
+Optimise the overlap metric itself. Use the predicted probabilities as a "soft" mask so the overlap is differentiable, and minimise one minus the overlap.
+
+## How it works
+
+**Dice coefficient** (also the F1 score of pixels):
+
+$$
+\text{Dice}=\frac{2\lvert A\cap B\rvert}{\lvert A\rvert+\lvert B\rvert}
+\qquad\Longrightarrow\qquad
+\mathcal L_{\text{Dice}}=1-\frac{2\sum_i\hat y_iy_i+s}{\sum_i\hat y_i+\sum_iy_i+s}
+$$
+
+with $\hat y_i\in[0,1]$ predicted probabilities, $y_i\in\{0,1\}$ targets, and a small smoothing constant $s$ (for example 1) so an empty target does not give 0/0.
+
+**IoU** (Jaccard index):
+
+$$
+\text{IoU}=\frac{\lvert A\cap B\rvert}{\lvert A\cup B\rvert},\qquad \mathcal L_{\text{IoU}}=1-\text{IoU}
+$$
+
+<Added>
+The two are monotonically related: $\text{Dice}=\dfrac{2\,\text{IoU}}{1+\text{IoU}}$, so they rank predictions the same way; Dice is always at least as large as IoU. For bounding boxes, IoU loss has zero gradient when boxes do not overlap; **GIoU**, **DIoU** and **CIoU** add terms that still give a signal in that case.
+</Added>
+
+Background pixels that are correctly predicted as background never appear in the formula, so a small foreground is not drowned out. That is why Dice handles imbalance without explicit class weights.
+
+## In practice
+
+<Added>
+- **CE + Dice** is the standard recipe (U-Net, nnU-Net): cross-entropy gives stable per-pixel gradients from the start, Dice aligns training with the overlap metric.
+- **Focal + Dice** when there are many hard pixels at boundaries.
+- Compute Dice per image and average, or over the whole batch; per-image Dice treats small and large objects equally, batch Dice weights by size. Pick deliberately.
+</Added>
+
+```python
+import torch
+
+def soft_dice_loss(logits, target, smooth=1.0):
+    p = torch.sigmoid(logits).flatten(1)
+    t = target.flatten(1)
+    inter = (p * t).sum(1)
+    dice = (2 * inter + smooth) / (p.sum(1) + t.sum(1) + smooth)
+    return 1 - dice.mean()
+```
+
+<Callout variant="gotcha" title="Dice alone from scratch">
+Early in training, predictions are near 0.5 everywhere and Dice gradients are noisy and poorly scaled. Combine it with cross-entropy.
+</Callout>
+
+<Callout variant="gotcha" title="Empty masks">
+Without the smoothing term, an image with no foreground and no predicted foreground gives 0/0. Keep `smooth > 0`, or handle empty masks explicitly.
+</Callout>

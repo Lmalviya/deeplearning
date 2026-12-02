@@ -1,0 +1,245 @@
+---
+title: Causal Language Modelling (Next-Token Prediction)
+description: The objective behind GPT and LLaMA — factorise text left to right, train every position in parallel with teacher forcing, shifted cross-entropy as the loss, sanity checks, sequence packing, z-loss, and how to explain it in an interview.
+tags: [pretraining, objectives, llm]
+level: beginner
+prerequisites: [foundations/losses/cross-entropy, transformers/attention/attention-masking]
+related: [pretraining/objectives/exposure-bias, pretraining/objectives/masked-language-modeling, pretraining/objectives/span-corruption, transformers/architecture/transformer, pretraining/diagnostics/loss-curves]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Model $P(x_1..x_T)=\\prod_tP(x_t\\mid x_{<t})$: predict each token from all previous tokens, enforced by the causal mask."
+  - "**Teacher forcing:** every position conditions on the true previous tokens, so a whole sequence is trained in one parallel pass; labels are the inputs shifted by one — free supervision from raw text."
+  - "Loss = mean of $-\\log P(\\text{correct next token})$. At initialisation it should be ≈ $\\ln V$ (10.4 for 32K tokens); perplexity = $e^{\\text{loss}}$."
+  - "Production details: mask padding (label −100), fused log-softmax in FP32, pack documents (optionally with document masks), z-loss against logit drift at scale."
+  - "Dominant because it scales and matches generation exactly, not because it is provably best; FIM and multi-token prediction are common additions."
+key_formulas:
+  - label: Factorisation
+    tex: 'P(x_1,\dots,x_T)=\prod_{t=1}^{T}P(x_t\mid x_1,\dots,x_{t-1})'
+  - label: Causal LM loss
+    tex: '\mathcal L=-\frac1T\sum_{t=1}^{T}\log P_\theta(x_t\mid x_{<t})'
+  - label: Loss at initialisation
+    tex: '\mathcal L_0\approx\ln V'
+  - label: z-loss
+    tex: '\mathcal L_z=10^{-4}\cdot\big(\log\textstyle\sum_je^{z_j}\big)^2'
+quick_gotchas:
+  - "Forgetting the shift trains the model to copy its input (loss collapses to ~0)."
+  - "Averaging the loss per micro-batch instead of per token over-weights short sequences under gradient accumulation."
+  - "Loss at step 0 far below ln V means the labels leak or the loss is miscomputed."
+coverage:
+  covered: [definition, motivation, math, code, failure-modes, interview, production]
+  added: [visual, cost, tradeoffs]
+  thin: []
+sources:
+  - LLM_Training/01_PreTraining/lesson_01.md (all)
+  - LLM_Training/01_PreTraining/lesson_07.md (interview lab — rebuilt answer, follow-ups, technique)
+references:
+  - title: Radford et al. (2018). Improving Language Understanding by Generative Pre-Training (GPT)
+    url: https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf
+  - title: Chowdhery et al. (2022). PaLM (z-loss, §5)
+    url: https://arxiv.org/abs/2204.02311
+  - title: Bavarian et al. (2022). Efficient Training of Language Models to Fill in the Middle
+    url: https://arxiv.org/abs/2207.14255
+  - title: Gloeckle et al. (2024). Better & Faster Large Language Models via Multi-token Prediction
+    url: https://arxiv.org/abs/2404.19737
+practice:
+  recall:
+    - q: State the causal LM objective precisely.
+      a: "Factorise the sequence probability as ∏ P(x_t | x_<t) and maximise the log-likelihood of real text: at every position predict the next token using only earlier tokens, enforced by a causal attention mask."
+    - q: What is teacher forcing and why use it?
+      a: "Each position conditions on the ground-truth previous tokens, never the model's own predictions. Because all targets are known, every position is computed in one parallel forward pass, and training is stable early on when the model's own outputs would be random."
+    - q: How are the labels produced?
+      a: "By shifting the input by one: labels[t] = input[t+1]. The corpus labels itself, which is why pretraining scales without annotation."
+    - q: What loss should you see at step 0?
+      a: "About ln(V) for vocabulary size V, because an untrained model's distribution is near uniform: 10.4 for 32K tokens, 10.8 for 50K, 11.8 for 128K."
+  grill:
+    - q: Vocabulary 32,000, step-0 loss 4.2. Expected?
+      a: "No: expected ≈ ln 32,000 = 10.4. A much lower value at step 0 means the model is not actually untrained (resumed or pretrained weights), labels leak into inputs (missing shift or no causal mask), padding/ignored tokens are miscounted, or the loss is averaged over the wrong axis. Investigate before training further."
+    - q: Why cross-entropy rather than MSE on logits?
+      a: "Next-token prediction is classification over a vocabulary; cross-entropy is exactly the negative log-likelihood of the correct token, so minimising it is maximum-likelihood training of the distribution. MSE on logits has no probabilistic meaning and ignores that outputs are a softmax distribution."
+    - q: Why is z-loss used at scale?
+      a: "Softmax is unchanged when a constant is added to all logits, so the log-partition log Σe^z can drift upward without affecting the loss; large logits cause overflow and instabilities in low precision. z-loss = 1e-4·(log Σ e^z)² keeps the normaliser near zero (PaLM)."
+    - q: What should you do about cross-document attention when packing?
+      a: "Either accept it as mild noise (cheap, common in pretraining) or use a block-diagonal causal document mask with position ids reset per document (more correct, supported by varlen FlashAttention kernels). For fine-tuning on short examples, document masking matters more."
+  breakit:
+    - title: Training loss reaches 0.02 in an hour
+      symptoms: "A new decoder training script shows loss dropping from 10.4 to 0.02 within a few hundred steps; generated text is gibberish repetition."
+      postmortem: "The labels were not shifted (labels = input_ids passed to a hand-written loss that also did not shift), so each position predicted its own input token, which attention can copy. Fix: shift logits[:, :-1] against labels[:, 1:] (or let the library shift), and check the step-0 loss ≈ ln V and that loss never approaches zero on natural text."
+      root_cause: Missing shift between inputs and labels.
+  runit:
+    - prompt: "Vocabulary [cat, dog, sat, on, mat], logits [1.2, 0.3, 2.1, 0.5, 0.9], true next token 'sat'. What is the cross-entropy loss? (2 decimals)"
+      code: |
+        import numpy as np
+        logits = np.array([1.2, 0.3, 2.1, 0.5, 0.9])
+        p = np.exp(logits - logits.max()); p /= p.sum()
+        loss = -np.log(p[2])
+        print("probs:", p.round(3), "| loss:", round(loss, 3), "| perplexity:", round(np.exp(loss), 2))
+        print(round(loss, 2))
+      answer: 0.73
+      tolerance: 0.01
+      explain: "Softmax gives P(sat) = 0.482, so the loss is −ln 0.482 = 0.73 (perplexity 2.07). A confident correct answer (0.95) would cost 0.05; a confident wrong one (P = 0.01), 4.6."
+  explain:
+    prompt: Explain how a decoder LLM is pretrained, in about 90 seconds (my rebuilt interview answer).
+    script: |
+      Decoder pretraining is self-supervised: the labels come from the corpus itself. For every position in a sequence, the label is simply the next token, so a thousand-token document gives about a thousand training examples for free.
+
+      During training we use teacher forcing: every position is conditioned on the real previous tokens from the corpus, not on what the model predicted. Combined with the causal attention mask, that lets us compute predictions for all positions of a sequence in one parallel forward pass instead of generating token by token.
+
+      The loss is cross-entropy at each position, minus the log of the probability the model gave the correct next token, averaged over positions and the batch. A good sanity check is that it starts near the log of the vocabulary size. The loss is backpropagated, and an optimizer, usually AdamW with warmup and a decaying learning-rate schedule, updates the weights.
+
+      One limitation worth flagging: teacher forcing creates a train–inference mismatch called exposure bias, because at inference the model conditions on its own outputs. It is mostly handled downstream, through decoding strategies and later fine-tuning stages, rather than with training-time tricks.
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT pretraining lessons 1 and 7; corrected the softmax/loss worked example; added a measured init loss, grad-accumulation averaging pitfall, document masking, FIM/MTP, Break-it and the rebuilt interview answer.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+We want a model that can generate text, trained on trillions of tokens of raw text with no human labels. What should it learn to predict, and how do we train it efficiently?
+
+## The key idea
+
+Any sequence's probability factorises left to right:
+
+$$
+P(x_1,\dots,x_T)=\prod_{t=1}^{T}P(x_t\mid x_1,\dots,x_{t-1})
+$$
+
+So train one model to predict **the next token from all previous tokens**, at every position. Generation is then just sampling one token at a time. The corpus provides the labels: the next token is always known.
+
+## How it works
+
+### The causal mask
+
+Position $t$ may attend only to positions $\le t$; future scores are set to $-\infty$ before the softmax, so they get exactly zero weight (see [attention masking](/transformers/attention/attention-masking/)). Without it, the model would read the answer and learn nothing useful for generation. Encoders such as [BERT](/nlp/encoder-models/bert/) have no such mask and use a [masked-token objective](/pretraining/objectives/masked-language-modeling/) instead.
+
+<MaskGrid
+	client:visible
+	title="Causal mask over 'The cat sat on'"
+	n={4}
+	showW={false}
+	tokens={['The', 'cat', 'sat', 'on']}
+	presets={[{ label: 'Causal', expr: 'j <= i', note: 'Each row (query) sees itself and the past only.' }]}
+/>
+
+### Teacher forcing
+
+During training every position conditions on the **ground-truth** previous tokens:
+
+| Position | Model sees | Must predict | Target used for the loss |
+| --- | --- | --- | --- |
+| 1 | `The` | next token | `cat` |
+| 2 | `The cat` | next token | `sat` (even if it guessed `dog` at position 1) |
+| 3 | `The cat sat` | next token | `<eos>` |
+
+Two benefits: **parallelism** (all rows are computed in one forward pass, since all targets are known and the mask prevents peeking) and **stability** (early predictions are random; feeding them back would compound errors). The cost is a train–inference mismatch, [exposure bias](/pretraining/objectives/exposure-bias/): at inference the model conditions on its own outputs.
+
+### From objective to loss: shift by one
+
+```
+input_ids = [BOS, The, cat, sat, on ]
+labels    = [The, cat, sat, on,  EOS]
+```
+
+Each position is a classification over the vocabulary, so the loss is [cross-entropy](/foundations/losses/cross-entropy/):
+
+$$
+\mathcal L=-\frac1T\sum_t\log P_\theta(x_t\mid x_{<t})
+$$
+
+**Worked example.** Vocabulary `[cat, dog, sat, on, mat]`, the model has read "The cat", logits $[1.2, 0.3, 2.1, 0.5, 0.9]$, truth `sat`. Softmax gives $[0.196, 0.080, \mathbf{0.482}, 0.097, 0.145]$, so the loss is $-\ln0.482=$ **0.73**, perplexity $e^{0.73}=2.07$.
+
+<Callout variant="corrected" title="The loss worked example" source="Recomputed">
+My lesson lists the softmax as $[0.14, 0.06, 0.34, 0.07, 0.10]$ (these sum to 0.71, not 1) and gets loss 1.08 and perplexity 2.9. The correct probabilities give $P(\text{sat})=0.482$, loss 0.73 and perplexity 2.07. The lesson's lessons still hold: −log punishes confident mistakes ($P=0.01\Rightarrow4.6$) far more than uncertain ones, and confident correct answers cost almost nothing ($P=0.95\Rightarrow0.05$).
+</Callout>
+
+<FunctionPlot
+	client:visible
+	title="Loss for one position: −ln P(correct token)"
+	x={[0.001, 1]}
+	y={[0, 7]}
+	xLabel="probability given to the correct token"
+	yLabel="loss"
+	curves={[{ label: '−ln p', expr: '-log(x)' }]}
+	caption="Steep near zero: being confidently wrong is expensive. An untrained model sits at ln V (≈ 10.4 for 32K tokens), off the top of this chart."
+/>
+
+### Sanity checks
+
+- **Loss at step 0 ≈ $\ln V$.** An untrained model is near-uniform over $V$ tokens: 10.4 for 32K, 10.8 for 50K, 11.8 for 128K. <Added inline>A randomly initialised 32K-vocabulary head measured 10.47.</Added> A much lower starting loss means leaking labels, pretrained weights or a miscomputed loss.
+- **Perplexity** $=e^{\text{loss}}$: the effective number of equally likely choices. Loss 0.73 ≈ choosing among 2 tokens.
+
+## Implementation
+
+```python
+import torch.nn.functional as F
+
+def causal_lm_loss(logits, input_ids, ignore_index=-100):
+    """logits: (B, T, V) raw scores; input_ids: (B, T), with padding labelled -100."""
+    shift_logits = logits[:, :-1, :]                      # predict t+1 from <= t
+    shift_labels = input_ids[:, 1:]
+    return F.cross_entropy(shift_logits.reshape(-1, shift_logits.size(-1)).float(),
+                           shift_labels.reshape(-1), ignore_index=ignore_index)
+```
+
+Production details that interviewers probe:
+
+1. **Mask padding** with label −100 so the model does not learn to predict pad tokens.
+2. **Fused log-softmax** (`F.cross_entropy`): never compute `log(softmax(x))` by hand; it underflows in FP16.
+3. **Loss in FP32** even under BF16/FP16 mixed precision (autocast does this for cross-entropy).
+4. **z-loss at scale.** Softmax ignores a constant added to all logits, so the log-partition $\log\sum e^{z}$ can drift upward unnoticed until it overflows in low precision and causes spikes. PaLM adds $10^{-4}\cdot(\log\sum e^z)^2$ to keep it near zero.
+
+<Added>
+5. **Average per token, not per micro-batch.** With gradient accumulation, averaging each micro-batch's loss and then averaging those gives short sequences too much weight: two micro-batches of 10 tokens (loss 5) and 1,000 tokens (loss 1) average to 3.0 instead of the per-token 1.04. Sum losses and divide by the total number of non-ignored tokens across the accumulated batch (a widely reported 2024 bug in several training libraries).
+</Added>
+
+### Sequence packing
+
+Documents rarely match the context length, so several are packed into one sequence separated by `<eos>`. Without care, tokens of document B attend back into document A. Choices: accept the leakage (simple, common for pretraining) or use a **block-diagonal causal document mask** with positions restarting per document (more correct; varlen FlashAttention kernels support it).
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Reading a book with a card covering everything after the current word and guessing the next word, millions of times over. Teacher forcing means after each guess you slide the card along to reveal the real word, whatever you guessed.
+</TabItem>
+<TabItem label="💾 Cost">
+Every token of every sequence is a training example: a 2,048-token sequence gives 2,047 predictions in one pass. Training costs ≈ 6 × parameters FLOPs per token.
+</TabItem>
+<TabItem label="🏭 Production">
+- Code models add **fill-in-the-middle** (FIM): move a middle span to the end so the model learns to insert (StarCoder, Code Llama).
+- **Multi-token prediction** heads (Gloeckle et al. 2024; DeepSeek-V3) add predictions of $t+2, t+3$ for sample efficiency and speculative decoding.
+- Next-token prediction remains the core; these are additions.
+</TabItem>
+<TabItem label="🎤 Interview">
+Structure from my interview lab: (1) self-supervised labels by shifting; (2) teacher forcing **and why** (parallel, stable); (3) cross-entropy and init ≈ ln V; (4) close the loop: backprop + AdamW with warmup/decay; (5) volunteer a limitation (exposure bias). Prepare follow-ups: why CE not MSE, what if the mask is removed, how you know it works, why AdamW not SGD.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| Objective | Context used | Generates? | Signal per sequence |
+| --- | --- | --- | --- |
+| Causal LM | Left only | Yes, natively | Every position |
+| [Masked LM](/pretraining/objectives/masked-language-modeling/) | Both sides | No | ~15% of positions |
+| [Span corruption](/pretraining/objectives/span-corruption/) | Both (encoder) | Yes (decoder) | Corrupted spans |
+
+Why next-token prediction dominates: it is simple, scales, and matches autoregressive inference exactly. Its weakness: no explicit planning signal; the model must learn to look ahead implicitly.
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Loss near zero on natural text">
+Real text is not predictable to near-zero loss. If training loss collapses, suspect a missing shift, a missing causal mask, or duplicated data.
+</Callout>
+
+<Callout variant="gotcha" title="Double shifting">
+Hugging Face models shift labels internally when you pass `labels=input_ids`. Shifting yourself as well makes the model predict two tokens ahead.
+</Callout>

@@ -1,0 +1,200 @@
+---
+title: Training Instability and Loss Spikes (Playbook)
+description: An ordered playbook for spikes, divergence and NaNs — cheapest and most likely checks first (init loss, precision, warmup, clipping, the triggering batch), what causes spikes at scale, and the standard remedies from restart-and-skip to QK-norm and z-loss.
+tags: [training, debugging, stability]
+level: advanced
+prerequisites: [pretraining/diagnostics/loss-curves, foundations/numerics/mixed-precision-training]
+related: [transformers/attention/attention-collapse, foundations/optimization/learning-rate-schedules, pretraining/hyperparameters/pretraining-hyperparameters, foundations/normalization/pre-ln-vs-post-ln]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Order checks by cost and likelihood: step-0 loss ≈ ln V → precision (FP16 scaler skips, switch to BF16) → timing (early spike = warmup/LR) → gradient norm and clipping → the exact triggering batch → LR."
+  - "Spikes at scale come from data anomalies (very long or repetitive sequences, corrupted text) and from numerical runaway (attention-logit growth, output-logit drift, Adam's stale second moment)."
+  - "Standard remedies: restart from a checkpoint ~100 steps before the spike and skip the next few hundred batches (PaLM); lower peak LR or longer warmup; clipping; β2 = 0.95; QK-norm; z-loss; keep softmax/norm in FP32."
+  - "Creeping increases point to a systemic issue (LR too high for this stage, missing FP32 master weights); oscillation suggests LR at the edge of what the batch supports."
+  - "Don't paper over recurring spikes with harder clipping: find the batch or the mechanism."
+key_formulas:
+  - label: Gradient clipping by global norm
+    tex: 'g\leftarrow g\cdot\min\!\Big(1,\ \frac{c}{\|g\|_2}\Big)'
+  - label: z-loss
+    tex: '\mathcal L_z=10^{-4}\big(\log\textstyle\sum_je^{z_j}\big)^2'
+quick_gotchas:
+  - "Log the data-loader state and batch indices so the exact batch at any step can be retrieved."
+  - "FP16 + GradScaler skipping many steps is itself a signal."
+  - "A spike that 'recovers' can still leave lasting damage; compare downstream evals before and after."
+coverage:
+  covered: [definition, motivation, failure-modes, interview, production]
+  added: [math, visual, code, tradeoffs, cost]
+  thin: []
+sources:
+  - LLM_Training/Chapter_03/lesson_09.md (all)
+  - Issues_and_Debugging/05_llm_transformer.md § E2 Loss spikes at scale
+  - Issues_and_Debugging/08_debugging.md § Scenario 2 Loss spikes to NaN late in a large pretraining run
+  - LLM_Training/Chapter_03/lesson_10.md (interview lab; the five-layer training answer moved to the Transformer page)
+references:
+  - title: Chowdhery et al. (2022). PaLM (§5.1 training instability, restart-and-skip, z-loss)
+    url: https://arxiv.org/abs/2204.02311
+  - title: Zhang et al. (2022). OPT — Open Pre-trained Transformer Language Models (logbook of restarts)
+    url: https://arxiv.org/abs/2205.01068
+  - title: Wortsman et al. (2023). Small-scale proxies for large-scale Transformer training instabilities
+    url: https://arxiv.org/abs/2309.14322
+  - title: Dehghani et al. (2023). Scaling Vision Transformers to 22B Parameters (QK-norm)
+    url: https://arxiv.org/abs/2302.05442
+  - title: Molybog et al. (2023). A Theory on Adam Instability in Large-Scale Machine Learning
+    url: https://arxiv.org/abs/2304.09871
+practice:
+  recall:
+    - q: Give the ordered playbook for a loss spike.
+      a: "1) Was step-0 loss ≈ ln V? If not, fix the pipeline/loss. 2) Precision: in FP16, check GradScaler skip counts and consider BF16. 3) When: a spike in the first few hundred steps points to warmup/peak LR. 4) Gradient norm at the spike: if it spiked, is clipping enabled? Enable it before changing LR; if enabled, lower the peak LR. 5) Inspect the exact batch at that step for anomalies. 6) If recurring, look for systematic data or numerical causes (logit growth)."
+    - q: What did PaLM do about loss spikes?
+      a: "About 20 spikes occurred despite clipping. Restarting from a checkpoint roughly 100 steps before the spike and skipping roughly 200–500 data batches avoided them; the spikes were attributed to specific data batches interacting with a particular model state, since the same batches did not cause spikes from other states."
+  grill:
+    - q: bf16 run, spike at step 40,000, gradient norm spiked too, clipping off. What do you do?
+      a: "Init and precision checks pass; it is not an early-warmup spike; the gradient norm spiked, so enable gradient clipping (e.g. 1.0) first, the cheapest fix that does not change the rest of training; restart from a checkpoint before the spike, possibly skipping the next few hundred batches, and inspect the batch at 40,000. Reduce the peak LR only if spikes recur with clipping on."
+    - q: Inspect the batch first or last?
+      a: "If the data loader is deterministic and batches are logged, pulling the batch at the spike step is cheap and often conclusive (very long sequences, repeated tokens, corrupted text): do it early. What should come last is *blaming* data without evidence. Mechanical checks (init loss, precision, warmup, clipping) remain first because they are the most common causes and nearly free."
+    - q: Why do lower β2 and QK-norm help against spikes?
+      a: "With β2 = 0.999, Adam's second-moment estimate lags when some gradients suddenly grow, so updates m/√v become very large. β2 = 0.95 adapts within ~20 steps. QK-norm bounds attention logits so heads cannot drift into saturated, unstable softmaxes as weights grow; z-loss does the same for the output softmax's normaliser."
+  breakit:
+    - title: NaN at step 50,241
+      symptoms: "A large transformer trains smoothly for 50,000 steps, then the loss jumps to NaN at step 50,241 and never recovers. Training is in FP16 with dynamic loss scaling."
+      postmortem: "Following the debugging scenario: the batch at that step looked normal; rerunning the window in FP32 removed the NaN, so it was a precision overflow in an attention softmax/normalisation computed in FP16 as logits had grown. Fix: switch to BF16 (or keep softmax and norms in FP32), add QK-norm or z-loss to bound logits, restart from the last good checkpoint. Harder clipping alone would not have fixed an overflow in the forward pass."
+      root_cause: FP16 overflow as attention/output logits grew late in training.
+  runit:
+    - prompt: "A gradient with global L2 norm 4.0 is clipped to max norm 1.0. By what factor is every component scaled?"
+      code: |
+        import numpy as np
+        g = np.array([2.0, -2.0, 2.0, 2.0])          # global norm 4.0
+        c = 1.0
+        norm = np.linalg.norm(g)
+        scale = min(1.0, c / norm)
+        print("norm", norm, "| scale", scale, "| clipped", g * scale, "| new norm", np.linalg.norm(g * scale))
+        print(scale)
+      answer: 0.25
+      tolerance: 0.001
+      explain: "Clipping rescales the whole gradient vector by c/‖g‖ = 1/4, preserving its direction. A run whose norm exceeds the threshold on most steps is training with an effectively lower LR in a noisy way; investigate instead of relying on it."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 3 lesson 9 (playbook), debugging §E2 and Scenario 2, and the chapter 3 lab (five-layer answer moved to the Transformer page); resolved the 'inspect data first vs last' conflict; added PaLM restart-and-skip, Adam/β2 and QK-norm mechanisms, Break-it and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A run has been fine for days; then the loss jumps, oscillates or turns into NaN. Each restart costs GPU-hours, and random fixes ("lower the LR?", "more clipping?") waste them. "It depends" is true but useless; you need an **ordered** playbook.
+
+## The key idea
+
+Check the **cheapest and most likely** causes first, using [the curves](/pretraining/diagnostics/loss-curves/) to localise the problem in time and gradient norm to separate numerical events from data events. Reach expensive or disruptive fixes (changing the LR for the rest of training, re-filtering data) only when evidence points there.
+
+## How it works
+
+<Mermaid
+	client:visible
+	caption="The playbook from my training notes, merged with my debugging scenario's batch-first step."
+	chart={`flowchart TD
+    S["Spike / NaN / divergence"] --> Q1{"Step-0 loss ≈ ln V?"}
+    Q1 -->|No| F1["Pipeline or loss-mask bug — fix first"]
+    Q1 -->|Yes| Q2{"FP16?"}
+    Q2 -->|Yes| F2["Check GradScaler skips;<br/>switch to BF16 / FP32 softmax & norms"]
+    Q2 -->|"BF16"| Q3{"In the first few hundred steps?"}
+    Q3 -->|Yes| F3["Longer warmup / lower peak LR"]
+    Q3 -->|"Later"| B["Pull the exact batch at that step"]
+    B --> Q4{"Anomaly? (very long, repetitive,<br/>corrupted, duplicated)"}
+    Q4 -->|Yes| F4["Filter/clip data; restart & skip batches"]
+    Q4 -->|No| Q5{"Gradient norm spiked<br/>(or climbed before)?"}
+    Q5 -->|"Yes, clipping off"| F5["Enable clipping (1.0)"]
+    Q5 -->|"Yes, clipping on"| F6["Lower peak LR; bound logits<br/>(QK-norm, z-loss); β2 = 0.95"]
+    Q5 -->|No| F7["Look upstream: Adam v lag, per-layer norms,<br/>schedule/LR logs"]`}
+/>
+
+**Why this order.**
+
+1. **Init loss** is free and rules out a whole class of wiring bugs.
+2. **Precision**: FP16's narrow range ([floating-point formats](/foundations/numerics/floating-point-formats/)) is a classic NaN source; frequent GradScaler skips confirm it in seconds.
+3. **Timing**: an early spike points straight at warmup and peak LR.
+4. **The batch**: if batches are logged, inspecting the one at the spike step is cheap and often conclusive.
+5. **Gradient norm and clipping**: an unclipped custom loop is a common oversight; enabling clipping is cheaper and less disruptive than lowering the LR for the rest of the run.
+6. **LR and architecture-level fixes** last, because they change everything that follows.
+
+<Callout variant="conflict" title="Data first or data last?">
+My training lesson says "bad data" should be "the last resort, not the first guess"; my debugging scenario for a NaN at step 50,241 says the first move is to "pull the exact batch fed at that step", because it is "cheap and often conclusive". Both are right about different things. **Inspecting** the batch is cheap when the data order is deterministic and logged, so do it early. **Concluding** that data is to blame without evidence, and spending days re-filtering the corpus, should come only after the mechanical checks. The flowchart above uses that ordering.
+</Callout>
+
+### Why spikes happen at scale
+
+- **Data anomalies:** extremely long sequences, degenerate repeated tokens, corrupted encodings, duplicated chunks. Recurring spikes at a steady rate often trace back to one fixable pipeline issue.
+- **Logit growth:** attention logits ([entropy collapse](/transformers/attention/attention-collapse/)) or output logits drift upward until a softmax saturates or overflows.
+- **Adam's stale second moment:** when some gradients grow suddenly, $\hat v$ lags (especially at β2 = 0.999) and $\hat m/\sqrt{\hat v}$ explodes (Molybog et al. 2023); see [β2 = 0.95](/pretraining/hyperparameters/pretraining-hyperparameters/).
+- **Depth and normalisation:** Post-LN stacks and missing final norms are less stable ([Pre-LN vs Post-LN](/foundations/normalization/pre-ln-vs-post-ln/)).
+
+### Remedies
+
+| Remedy | When |
+| --- | --- |
+| Restart ~100 steps before the spike, **skip ~200–500 batches** | Isolated spikes (PaLM's approach; OPT's logbook shows many such restarts) |
+| Enable/tighten gradient clipping | Gradient-norm spikes, clipping off |
+| Lower peak LR, lengthen warmup | Early spikes; recurring spikes with clipping on |
+| β2 0.95 (from 0.999) | Spikes with large Adam updates |
+| QK-norm, logit soft-capping | Attention-logit growth |
+| z-loss ($10^{-4}(\log\sum e^z)^2$) | Output-logit drift (PaLM) |
+| BF16, FP32 for softmax/norms/loss | FP16 overflow, NaNs |
+| Data filtering (length caps, dedup, repetition filters) | Spikes traced to batches |
+
+### Instability that is not a single spike
+
+- **Slow creeping increase** over thousands of steps: systemic, e.g. LR too high for this point of the schedule, or a missing FP32 master copy silently losing precision.
+- **Oscillation** (spike, partial recovery, repeat): LR at the edge of what the current effective batch supports; check tokens per step against what the schedule was tuned for.
+
+## A worked example
+
+From my debugging notes: loss falls smoothly for 50,000 steps, then NaN at step 50,241.
+
+1. Pull batch 50,241: nothing unusual.
+2. Training is FP16: rerun the window in FP32. The NaN disappears → a dynamic-range overflow (an attention softmax or normalisation), not a gradient explosion.
+3. Fix: BF16 or FP32 for the sensitive ops, bound logits (QK-norm/z-loss), restart from the last good checkpoint.
+4. Had the NaN reproduced in FP32, per-layer gradient norms climbing in the steps before would point to a real gradient explosion: clipping plus a short LR reduction and restart.
+
+The discipline: do not add clipping and move on without checking; a recurring data issue will keep coming back.
+
+## Code: making spikes debuggable
+
+```python
+# log enough to replay any step
+log({"step": step, "loss": loss.item(), "grad_norm": gn.item(), "lr": lr,
+     "max_attn_logit": max_logit_monitor.value, "batch_ids": batch["sample_ids"].tolist()})
+
+if not torch.isfinite(loss):
+    save_debug_snapshot(step, batch)          # the exact inputs that produced the NaN
+    raise RuntimeError(f"non-finite loss at step {step}")
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A car that suddenly shudders: check the obvious and cheap first (fuel, tyre pressure), then what happened at that moment (a pothole = bad batch), and only then rebuild the engine (change the LR or architecture).
+</TabItem>
+<TabItem label="💾 Cost">
+Each spike costs the steps since the last checkpoint plus restart time. Frequent checkpoints, deterministic data order and good logging make recovery cheap; architecture-level fixes (QK-norm, z-loss) are cheapest when chosen before the run.
+</TabItem>
+<TabItem label="🎤 Interview">
+One sentence: "check the cheap, high-probability causes first — init loss, precision, warmup, gradient norm and clipping, the triggering batch — correlated with the spike's timing, before blaming data or retuning the LR."
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="'Normal noise at scale'">
+Dismissing isolated spikes without inspecting the batch misses recurring, fixable data problems. Some spikes are benign; know which before shrugging.
+</Callout>
+
+<Callout variant="gotcha" title="Recovered is not undamaged">
+A run can return to its previous loss after a spike yet perform worse on downstream evaluations. Compare evals from before and after; if they degraded, restart from the earlier checkpoint.
+</Callout>

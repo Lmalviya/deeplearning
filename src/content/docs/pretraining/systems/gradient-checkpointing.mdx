@@ -1,0 +1,162 @@
+---
+title: Gradient (Activation) Checkpointing
+description: Trade compute for memory by storing only some activations in the forward pass and recomputing the rest during backward — how much it saves, what it costs, granularity choices, selective recomputation, and when to use it.
+tags: [pretraining, systems, memory]
+level: intermediate
+prerequisites: [pretraining/systems/training-memory-budget, foundations/building-blocks/backpropagation]
+related: [pretraining/systems/gradient-accumulation, pretraining/systems/zero-fsdp, transformers/efficient-attention/flash-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "Backprop needs the forward activations. Normally all are stored, and they grow with batch × sequence × width × layers."
+  - "Checkpointing keeps only some (typically each block's input) and **recomputes** the rest during backward."
+  - "Full per-block checkpointing: LLaMA-7B at 4K tokens drops from ≈ 18 GB to ≈ 1 GB of stored activations, for about one extra forward pass (≈ +33% FLOPs, often 20–30% wall-clock)."
+  - "Granularity is a dial: every block, every k-th block, or **selective** recomputation of just the cheap-to-recompute, memory-heavy parts (attention), saving most memory for a few percent of time."
+  - "Different problem from gradient accumulation; checkpointing frees memory that can buy a bigger micro-batch."
+key_formulas:
+  - label: Extra compute (backward ≈ 2 × forward)
+    tex: '\frac{F+2F+F_{\text{recompute}}}{F+2F}\approx\frac43'
+  - label: Stored activations with per-block checkpoints
+    tex: '\approx 2\,s\,b\,h\,L\ \text{bytes (16-bit block inputs)}'
+quick_gotchas:
+  - "Recomputed forward passes must reproduce dropout masks exactly (PyTorch saves the RNG state)."
+  - "Use use_reentrant=False in torch.utils.checkpoint."
+  - "Checkpointing does not reduce weight or optimizer memory."
+coverage:
+  covered: [definition, motivation, code, cost, tradeoffs, interview]
+  added: [math, visual, production, failure-modes]
+  thin: []
+sources:
+  - LLM_Training/Chapter_03/lesson_04.md § 1, § 3–5
+references:
+  - title: Chen et al. (2016). Training Deep Nets with Sublinear Memory Cost
+    url: https://arxiv.org/abs/1604.06174
+  - title: Korthikanti et al. (2022). Reducing Activation Recomputation in Large Transformer Models (selective recomputation)
+    url: https://arxiv.org/abs/2205.05198
+  - title: PyTorch — torch.utils.checkpoint
+    url: https://pytorch.org/docs/stable/checkpoint.html
+practice:
+  recall:
+    - q: What does gradient checkpointing trade?
+      a: "Compute for memory: only selected activations (checkpoints) are kept during the forward pass; the others are recomputed from the nearest checkpoint during backward, roughly one extra forward pass of compute."
+    - q: Why is the overhead about 33% in FLOPs?
+      a: "A training step costs ≈ forward F + backward 2F = 3F. Full recomputation adds another F: 4F/3F ≈ 1.33. Wall-clock overhead is often 20–30% because not everything is recomputed and some work is memory-bound."
+  grill:
+    - q: What is selective activation recomputation?
+      a: "Instead of recomputing whole blocks, recompute only the parts whose activations are large but cheap to recompute, chiefly the attention softmax/dropout region (the 5as/h term). Korthikanti et al. reduced activation memory about 5× with only a few percent overhead when combined with sequence parallelism; FlashAttention already avoids storing the attention matrix."
+    - q: When should you use checkpointing?
+      a: "When activations, not model state, are the binding constraint: long sequences, large micro-batches, deep models. If memory is fine, it only slows training. If state is the problem, use ZeRO/FSDP or PEFT instead."
+  runit:
+    - prompt: "LLaMA-7B (h = 4,096, 32 layers), one 4,096-token sequence, 16-bit, FlashAttention. Stored activations with full per-block checkpointing (2·s·h·L bytes), in GB?"
+      code: |
+        s, b, h, L = 4096, 1, 4096, 32
+        normal = 34 * s * b * h * L        # per-layer activations, FlashAttention
+        ckpt = 2 * s * b * h * L           # only each block's 16-bit input
+        print(f"no checkpointing: {normal/1e9:.1f} GB  | per-block checkpoints: {ckpt/1e9:.2f} GB  | {normal/ckpt:.0f}x less")
+        print(round(ckpt / 1e9, 2))
+      answer: 1.07
+      tolerance: 0.02
+      explain: "Storing only each block's input costs 2 bytes × 4,096 × 4,096 × 32 ≈ 1.07 GB versus ≈ 18.3 GB, a 17× reduction, plus one block's activations at a time during recomputation."
+changelog:
+  - date: 2026-12-02
+    summary: Built from LT chapter 3 lesson 4 (§1, §3–5); added the 4/3 FLOP argument, measured-formula memory numbers, selective recomputation and sublinear (√L) checkpointing.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Backpropagation](/foundations/building-blocks/backpropagation/) needs each operation's forward inputs to compute its local derivative, so frameworks keep every intermediate activation of the forward pass until backward uses it. For long sequences or large micro-batches these activations exceed the weights and optimizer state combined ([memory budget](/pretraining/systems/training-memory-budget/)).
+
+## The key idea
+
+Do not keep everything. Keep a few **checkpoints**, throw the rest away, and when backward needs a discarded activation, **recompute** it by rerunning the forward pass from the nearest checkpoint.
+
+<Mermaid
+	client:visible
+	caption="Per-block checkpointing: only block inputs are stored; each block is re-run just before its backward pass."
+	chart={`flowchart LR
+    subgraph F["Forward"]
+        C1["block 1 input — stored"] --> X1["internals discarded"] --> C2["block 2 input — stored"] --> X2["internals discarded"] --> C3["…"]
+    end
+    subgraph B["Backward (for block 2)"]
+        R["re-run block 2 forward from its stored input"] --> G["backward through block 2"]
+    end`}
+/>
+
+## How it works
+
+```python
+from torch.utils.checkpoint import checkpoint
+
+class CheckpointedBlock(nn.Module):
+    def __init__(self, block):
+        super().__init__(); self.block = block
+    def forward(self, x, *args):
+        return checkpoint(self.block, x, *args, use_reentrant=False)
+
+# Hugging Face models: model.gradient_checkpointing_enable()
+```
+
+**Cost.** A step costs forward $F$ + backward $\approx2F$. Recomputing the forward adds about $F$: $4F/3F\approx$ **+33% FLOPs**; measured slowdowns are often 20–30%.
+
+**Savings.** Stored activations drop from $\approx34\,sbh$ bytes per layer (with FlashAttention) to the block inputs, $\approx2\,sbh$ per layer, plus one block's full activations during its recomputation.
+
+<Calculator
+	client:visible
+	title="Activation memory with and without checkpointing"
+	inputs={[
+		{ id: 's', label: 'Sequence length', min: 256, max: 131072, value: 4096, log: true },
+		{ id: 'b', label: 'Micro-batch', min: 1, max: 64, value: 1, log: true },
+		{ id: 'h', label: 'Hidden size', min: 512, max: 16384, value: 4096, log: true },
+		{ id: 'L', label: 'Layers', min: 1, max: 128, value: 32 },
+	]}
+	outputs={[
+		{ label: 'No checkpointing (34·s·b·h·L)', expr: '34*s*b*h*L', format: 'bytes' },
+		{ label: 'Per-block checkpoints (2·s·b·h·L + one block)', expr: '2*s*b*h*L + 34*s*b*h', format: 'bytes', main: true },
+	]}
+	caption="LLaMA-7B at 4K tokens: ≈ 18 GB → ≈ 1.6 GB including one block's working set. The freed memory can buy a larger micro-batch."
+/>
+
+### Granularity: a dial, not a switch
+
+- **Every block:** maximum saving, ~33% extra compute.
+- **Every k-th block:** less saving, less recompute. Chen et al. showed checkpoints every $\sqrt L$ layers give $O(\sqrt L)$ memory for one extra forward.
+
+<Added>
+- **Selective recomputation** (Korthikanti et al. 2022): recompute only the parts that are memory-heavy but cheap, mainly the attention softmax and dropout region. Combined with sequence parallelism this cut activation memory about 5× for only a few percent extra time, compared with ~30% for full recomputation. FlashAttention already gives part of this benefit by never storing the attention matrix.
+</Added>
+
+## A worked example: when to use which
+
+- **Effective batch too big for memory** → [gradient accumulation](/pretraining/systems/gradient-accumulation/) (costs time, not quality).
+- **Activations too big** (long sequences, deep models) → checkpointing (costs compute).
+- **Both, together:** checkpointing frees memory → larger micro-batch → fewer accumulation steps; the throughput gain can pay for much of the recompute.
+- **Weights/optimizer state too big** → neither helps; use [ZeRO/FSDP](/pretraining/systems/zero-fsdp/), offloading or LoRA.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Hiking with a notebook that has room for only a few pages: you note your position at each milestone instead of every step. To retrace a stretch, you walk it again from the last milestone.
+</TabItem>
+<TabItem label="🎤 Interview">
+"Accumulation vs checkpointing?" Different problems: batch size vs activation memory; accumulation is free in quality (costs time), checkpointing costs ~20–33% compute. Mention granularity and selective recomputation.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Non-deterministic recomputation">
+If the recomputed forward differs from the original (dropout masks, data-dependent control flow), the gradients are wrong. PyTorch restores the RNG state by default; custom kernels must be deterministic.
+</Callout>
+
+<Callout variant="gotcha" title="Checkpointing when it isn't needed">
+If activations already fit, checkpointing only slows training. Turn it on when a profile shows activations at the memory peak.
+</Callout>

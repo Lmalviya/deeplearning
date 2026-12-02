@@ -1,0 +1,262 @@
+---
+title: RoPE (Rotary Position Embedding)
+description: Rotate each query and key by an angle proportional to its position so that their dot product depends only on the distance between them — the derivation, the efficient implementation, why only Q and K, and the real reason it breaks past the training length.
+tags: [transformers, positional-encoding, llm]
+level: intermediate
+prerequisites: [transformers/position/sinusoidal-pe]
+related: [transformers/position/rope-extensions, transformers/position/alibi, transformers/efficient-attention/multi-head-latent-attention, transformers/efficient-attention/kv-cache]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 6
+tldr:
+  - "Split each $q$ and $k$ into 2-D pairs; rotate pair $i$ of a token at position $m$ by angle $m\\theta_i$, with $\\theta_i=\\text{base}^{-2i/d}$ (base 10,000 originally)."
+  - "Then $\\langle R_mq,R_nk\\rangle=q^\\top R_{n-m}k$: the score depends on content and the **offset** only. Absolute mechanism, relative result."
+  - "Zero parameters, norm-preserving, applied to **Q and K only** (V is the payload), in every layer, before the attention kernel and before keys enter the KV cache."
+  - "Breaks past the training length because the **slow** pairs (wavelength > L: 18 of 64 for LLaMA-2) meet angles they never saw, not because fast pairs alias."
+  - "Default in LLaMA, Mistral, Qwen, Gemma, DeepSeek; long context comes from base scaling, PI, YaRN (see RoPE extensions)."
+key_formulas:
+  - label: Rotation of one pair at position m
+    tex: 'R(m\theta_i)=\begin{bmatrix}\cos m\theta_i&-\sin m\theta_i\\\sin m\theta_i&\cos m\theta_i\end{bmatrix},\qquad \theta_i=\text{base}^{-2i/d}'
+  - label: Relative property
+    tex: '(R_mq)^\top(R_nk)=q^\top R_m^\top R_nk=q^\top R_{n-m}k'
+  - label: Element-wise form
+    tex: '\mathrm{RoPE}(x,m)=x\odot\cos(m\theta)+\mathrm{rot}(x)\odot\sin(m\theta),\quad \mathrm{rot}(x)=[-x_2,x_1,-x_4,x_3,\dots]'
+quick_gotchas:
+  - "Two layouts exist (interleaved pairs vs rotate-half); weights converted between them must permute W_Q and W_K."
+  - "Compute the rotation in FP32; BF16 angles at large positions lose precision."
+  - "Keys are cached after rotation; changing RoPE scaling invalidates a cache."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual, cost, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/positional_encodings/Lesson_6.md (all)
+  - llm_basic/04_positional_embedding.ipynb § RoPE — Limitations
+  - LLM_Training/01_PreTraining/lesson_05.md § 2 RoPE refresher
+references:
+  - title: Su et al. (2021). RoFormer — Enhanced Transformer with Rotary Position Embedding
+    url: https://arxiv.org/abs/2104.09864
+  - title: EleutherAI (2021). Rotary Embeddings — A Relative Revolution (blog)
+    url: https://blog.eleuther.ai/rotary-embeddings/
+  - title: Peng et al. (2023). YaRN (frequency analysis of why RoPE fails past L)
+    url: https://arxiv.org/abs/2309.00071
+  - title: Xiong et al. (2023). Effective Long-Context Scaling of Foundation Models (base frequency)
+    url: https://arxiv.org/abs/2309.16039
+practice:
+  recall:
+    - q: How does RoPE encode position?
+      a: "It splits q and k into d/2 two-dimensional pairs and rotates pair i of a token at position m by angle m·θ_i, θ_i = base^(−2i/d). Rotation is applied after the Q/K projections, in every layer, before the dot product."
+    - q: Prove that RoPE scores depend only on the offset.
+      a: "Rotations are orthogonal, so R_mᵀ = R_{−m}, and they compose additively: R_{−m}R_n = R_{n−m}. Hence (R_m q)ᵀ(R_n k) = qᵀR_mᵀR_n k = qᵀR_{n−m}k, a function of q, k and n − m only."
+    - q: Why rotate Q and K but not V?
+      a: "Position must affect which tokens match, which is decided by q·k. V is the payload passed on after matching; rotating it would make the delivered content depend on absolute position without helping the scores."
+    - q: Is RoPE absolute or relative?
+      a: "Both: the mechanism is absolute (each vector is rotated by its own position) and the result is relative (scores depend only on n − m)."
+  grill:
+    - q: Why does a RoPE model fail beyond its training length?
+      a: "Fast pairs (wavelength ≪ L) have cycled through every angle many times during training, so nothing is new for them. Slow pairs whose wavelength exceeds L never completed a turn; beyond L they produce angles never seen. For LLaMA-2 (d = 128, base 10⁴, L = 4,096) that is 18 of 64 pairs. Out-of-range angles in those pairs corrupt scores in every layer. Extensions (PI, NTK-by-parts, YaRN) rescale exactly those dimensions."
+    - q: Can RoPE be combined with linear attention?
+      a: "Yes, approximately. Because R_m acts on q alone and R_n on k alone, (R_m φ(q))ᵀ(R_n φ(k)) still factorises into per-token features; RoFormer gives this variant. The catch is the normaliser: rotated features can be negative, so RoFormer leaves the denominator unrotated."
+    - q: Why does RoPE clash with MLA's absorption trick?
+      a: "MLA wants to merge W_Q and the key up-projection W_UK into one matrix so attention can run directly on the compressed latent. With RoPE, the position-dependent R_m sits between them (qᵀR_mᵀR_n W_UK c), so no single static matrix exists; DeepSeek adds a separate small RoPE-carrying part of q and k (decoupled RoPE)."
+  runit:
+    - prompt: "For LLaMA-2 (head dim 128, base 10,000, trained at 4,096 tokens), how many of the 64 RoPE frequency pairs have a wavelength longer than the training length?"
+      code: |
+        import numpy as np
+        d, base, L = 128, 10_000.0, 4096
+        theta = base ** (-np.arange(0, d, 2) / d)
+        wavelength = 2 * np.pi / theta
+        print("fastest", wavelength[0].round(2), "slowest", wavelength[-1].round())
+        print((wavelength > L).sum())
+      answer: 18
+      tolerance: 0.001
+      explain: "Pairs 46–63 have wavelengths from ~4,700 to 54,410 tokens, so during 4K training they never completed a full rotation. Beyond 4,096 they produce angles the model has never seen; those are the dimensions that RoPE-extension methods rescale."
+changelog:
+  - date: 2026-12-02
+    summary: Merged RoPE lesson 6, the notebook's six limitations and the LT refresher; corrected the aliasing explanation (slow, not fast, dimensions), the linear-attention claim and the FlashAttention comparison; added the interactive rotation, layout gotcha and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import VectorPlay from '../../../../components/viz/VectorPlay';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+The earlier methods each give up something:
+
+- **Absolute** ([sinusoidal](/transformers/position/sinusoidal-pe/), [learned](/transformers/position/learned-pe/)): position is mixed into the input once; the model must infer distance from two absolute positions.
+- **Relative biases** ([T5](/transformers/position/relative-position-bias/), [ALiBi](/transformers/position/alibi/)): a separate term added on top of the score, either learned and clipped, or a fixed content-blind penalty.
+
+Ideally, position would live **inside** the $q\cdot k$ dot product, so the score depends on content and on relative distance naturally, with no extra term and no parameters.
+
+## The key idea
+
+[Sinusoidal encoding](/transformers/position/sinusoidal-pe/) showed that shifting position by $k$ is a **rotation**. RoPE uses that directly: rotate the query and the key by angles proportional to their positions. Rotations compose, so in the dot product the two absolute angles cancel down to their difference.
+
+## How it works
+
+### Two dimensions
+
+Rotate a 2-D query at position $m$ by $m\theta$, and a key at position $n$ by $n\theta$:
+
+$$
+R_mq=\begin{bmatrix}\cos m\theta&-\sin m\theta\\\sin m\theta&\cos m\theta\end{bmatrix}\begin{bmatrix}q_1\\q_2\end{bmatrix}
+$$
+
+Their dot product:
+
+$$
+(R_mq)^\top(R_nk)=q^\top R_m^\top R_nk=q^\top R_{n-m}k
+$$
+
+because rotations are orthogonal ($R_m^\top=R_{-m}$) and add their angles ($R_{-m}R_n=R_{n-m}$). The absolute positions $m$ and $n$ have vanished; only the offset remains.
+
+<VectorPlay
+	client:visible
+	mode="rope"
+	caption="Move the positions of q and k together: the vectors spin, but the score stays the same as long as the offset m − n is unchanged. Change the offset and the score changes."
+/>
+
+### All dimensions
+
+A $d$-dimensional head is split into $d/2$ pairs, each rotated at its own frequency, the same spectrum as sinusoidal encoding:
+
+$$
+\theta_i=\text{base}^{-2i/d},\qquad R_m=\mathrm{diag}\big(R(m\theta_0),\dots,R(m\theta_{d/2-1})\big)
+$$
+
+Fast pairs (small $i$) distinguish neighbours; slow pairs encode long distances. Each pair contributes $q^{(i)\top}R((n-m)\theta_i)k^{(i)}$ to the score.
+
+<Added>
+Measured with random 8-dimensional $q$ and $k$: positions (5, 2) and (105, 102) give exactly the same score, −1.5865, and the rotated vector keeps its norm (1.8627 before and after). Rotation changes direction only, so RoPE never changes the scale of q or k.
+</Added>
+
+### Efficient implementation
+
+No $d\times d$ matrix is ever built. For each pair, $(x_{2i},x_{2i+1})\mapsto(x_{2i}\cos-x_{2i+1}\sin,\ x_{2i}\sin+x_{2i+1}\cos)$, which is one element-wise expression:
+
+$$
+\mathrm{RoPE}(x,m)=x\odot\cos(m\theta)+\mathrm{rot}(x)\odot\sin(m\theta),\qquad\mathrm{rot}(x)=[-x_2,x_1,-x_4,x_3,\dots]
+$$
+
+```python
+import torch
+
+def rope_cache(d_head, max_len, base=10_000.0):
+    theta = base ** (-torch.arange(0, d_head, 2).float() / d_head)       # (d/2,)
+    angles = torch.outer(torch.arange(max_len).float(), theta)           # (N, d/2)
+    return angles.cos(), angles.sin()
+
+def apply_rope(x, cos, sin):            # x: (B, h, N, d) ; cos/sin: (N, d/2)
+    x1, x2 = x[..., 0::2], x[..., 1::2]                                  # interleaved pairs
+    out = torch.empty_like(x)
+    out[..., 0::2] = x1 * cos - x2 * sin
+    out[..., 1::2] = x1 * sin + x2 * cos
+    return out
+
+# q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)   # then ordinary attention
+```
+
+The original LLaMA code does the same with complex numbers: view each pair as $x_{2i}+ix_{2i+1}$ and multiply by $e^{im\theta_i}$.
+
+### Only Q and K
+
+Position must influence **which** tokens match, which is decided by $q\cdot k$. $V$ is the payload delivered after matching; rotating it would make the delivered content depend on absolute position and buy nothing for the scores. The rotated keys are what go into the [KV cache](/transformers/efficient-attention/kv-cache/), so each cached key is rotated once.
+
+### Absolute and relative at once
+
+The mechanism is **absolute** (each token is rotated by its own position); the score is **relative** (it depends on $n-m$). That hybrid gives relative behaviour without any bias term, while keeping attention a plain dot product that any fused kernel can run.
+
+### Long-term decay
+
+Summing $\cos((n-m)\theta_i)$ over pairs with different frequencies cancels more and more as the offset grows, so on average far-apart tokens interact less (RoFormer proves an upper bound that decays with distance). The decay is not monotonic: at some offsets the oscillations line up.
+
+<FunctionPlot
+	client:visible
+	title="Average of cos((n − m)·θᵢ) over 64 pairs (q = k = all-ones)"
+	x={[0, 4000]}
+	y={[-0.2, 1]}
+	xLabel="offset n − m"
+	yLabel="relative score"
+	params={[{ id: 'e', label: 'log₁₀ base', min: 3, max: 7, step: 0.5, value: 4 }]}
+	curves={[{ label: 'score', expr: '(() => { let s = 0; for (let i = 0; i < 64; i++) s += cos(x * pow(10, -e * 2 * i / 128)); return s / 64; })()' }]}
+	caption="Decay with ripples. A larger base slows the decay, so distant tokens stay distinguishable over longer ranges: why LLaMA-3 uses base 500,000."
+/>
+
+## Where it breaks
+
+| Limitation | What happens | What addresses it |
+| --- | --- | --- |
+| Beyond the training length | Scores corrupted in every layer; quality collapses | [RoPE extensions](/transformers/position/rope-extensions/) + long-context fine-tuning |
+| Non-monotonic decay | Some distant offsets score unexpectedly high | Larger base; learned content usually dominates |
+| MLA absorption | $R_m$ sits between $W_Q$ and $W_{UK}$, so they cannot be merged | Decoupled RoPE ([MLA](/transformers/efficient-attention/multi-head-latent-attention/)) |
+| No explicit absolute position | "Which sentence is first?" must be inferred | Usually fine in practice (causal mask also helps) |
+
+<Callout variant="corrected" title="Which dimensions cause the failure past the training length" source="Peng et al. (2023), YaRN §3; bloc97's NTK-by-parts analysis; verified numerically">
+My lesson and notebook attribute the long-context failure to **high-frequency** pairs "wrapping around" and aliasing. Those pairs have wavelengths of 6–100 tokens: during training they already wrap thousands of times, so every angle they produce at position 100,000 has been seen before. The problem is the **low-frequency** pairs whose wavelength is longer than the training length $L$: they never completed a turn during training, so beyond $L$ they produce angles the model has never seen. For LLaMA-2 ($d=128$, base $10^4$, $L=4{,}096$) that is **18 of 64 pairs** (wavelengths ~4,700 to 54,410 tokens). This is exactly why YaRN leaves the fast pairs alone and interpolates only the slow ones.
+</Callout>
+
+<Callout variant="corrected" title="RoPE and linear attention" source="Su et al. (2021), RoFormer §3.3">
+The notes say RoPE is "fundamentally incompatible" with linear attention because $R_m^\top R_n$ couples the positions. The coupling disappears by construction: $(R_m\varphi(q))^\top(R_n\varphi(k))$ is a product of a feature that depends only on the query's position and one that depends only on the key's, which is all linear attention needs. RoFormer itself proposes this variant. The real catch is the normaliser: rotated features can be negative, so RoFormer keeps the denominator unrotated.
+</Callout>
+
+## A worked example
+
+LLaMA-2-7B uses head dimension 128, so 64 pairs, base 10,000, trained at 4,096 tokens.
+
+- Pair 0: $\theta_0=1$, wavelength $2\pi\approx6.3$ tokens. Over 4,096 tokens it turns about 650 times: every angle is familiar.
+- Pair 46: wavelength ≈ 4,700 tokens (pair 45 is ≈ 4,080, just inside). It did not complete a turn during training.
+- Pair 63: $\theta_{63}=10^4\cdot{}^{-126/128}\approx1.15\times10^{-4}$, wavelength ≈ 54,410 tokens. At position 8,192 it reaches 0.94 rad, an angle it never produced in training (max 0.47 rad).
+
+Run the model at 8K and those 18 slow pairs inject unfamiliar angles into every layer's scores; perplexity explodes. LLaMA-3 instead uses base 500,000 (slowest wavelength ≈ 2.6M tokens) together with long-context training.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Each token carries a set of clock hands, one per frequency, set to its position. Two tokens compare their hands: what matters is the angle **between** their hands, not the time on either clock, so "3 apart" looks the same at the start and the end of a book.
+</TabItem>
+<TabItem label="📐 Math">
+In complex form, pair $i$ is $z=x_{2i}+ix_{2i+1}$ and RoPE multiplies by $e^{im\theta_i}$. The score is $\mathrm{Re}\sum_iq_i\bar k_ie^{i(m-n)\theta_i}$: a Fourier-like sum over offsets, which explains both the relative property and the oscillating decay.
+</TabItem>
+<TabItem label="💾 Cost">
+$O(Nd)$ element-wise work per layer for q and k, negligible next to attention's $O(N^2d)$, zero parameters, and rotated keys are cached once. The cos/sin tables are precomputed.
+</TabItem>
+<TabItem label="🏭 Production">
+- Used by LLaMA 1/2/3, Mistral/Mixtral, Qwen, Gemma, Falcon, GPT-NeoX, DeepSeek (decoupled), Command R.
+- Some models apply RoPE to only part of each head (GPT-NeoX/GPT-J "partial rotary", DeepSeek's decoupled dimensions).
+- Long context: raise the base during long-context training (LLaMA-3: 500,000) or apply a scaling method; see [RoPE extensions](/transformers/position/rope-extensions/).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How does RoPE work?"** Rotate q and k pairs by $m\theta_i$; scores become $q^\top R_{n-m}k$. **"Why not V?"** V is not in the matching. **"Absolute or relative?"** Absolute mechanism, relative scores. **"Why does it fail past L?"** Slow dimensions meet unseen angles.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Sinusoidal | Learned | ALiBi | RoPE |
+| --- | --- | --- | --- | --- |
+| Parameters | 0 | $L_{max}\times d$ | 0 | 0 |
+| Relative by construction | No | No | Yes (bias) | Yes (in the dot product) |
+| Content-dependent position effects | Weak | Weak | No | Yes |
+| Fused-kernel friendly | Yes | Yes | Yes (FlashAttention-2 ≥ 2.4) | Yes (applied before the kernel) |
+| Beyond training length | Degrades | Impossible | Stable perplexity, weak retrieval | Fails, but extends well with scaling + fine-tuning |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Interleaved vs rotate-half layouts">
+Meta's original LLaMA code rotates adjacent pairs $(x_0,x_1),(x_2,x_3),\dots$. Hugging Face's implementation uses "rotate-half": it pairs dimension $j$ with $j+d/2$. Both are valid RoPE, but they are not interchangeable: converting checkpoints between them requires permuting the rows of $W_Q$ and $W_K$. A mismatch gives a model that loads fine and produces garbage.
+</Callout>
+
+<Callout variant="gotcha" title="Precision of large angles">
+At position 100,000 the angle for pair 0 is 100,000 rad. In BF16 that position cannot even be represented exactly, so implementations compute the angles and cos/sin in FP32.
+</Callout>
+
+<Callout variant="gotcha" title="Position ids with padding or packing">
+Left-padded batches and packed sequences must pass correct `position_ids` (starting at 0 for each real sequence). Using the raw column index shifts every rotation and degrades generation silently.
+</Callout>

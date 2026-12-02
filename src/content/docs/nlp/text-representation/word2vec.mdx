@@ -1,0 +1,279 @@
+---
+title: Word2Vec (Skip-gram, CBOW, Negative Sampling)
+description: Learn dense word vectors by predicting neighbouring words. Skip-gram, CBOW, negative sampling with the 3/4-power noise distribution, and why king − man + woman ≈ queen.
+tags: [nlp, embeddings]
+level: intermediate
+prerequisites: [nlp/text-representation/bow-tfidf, foundations/losses/cross-entropy]
+related: [nlp/text-representation/glove, nlp/text-representation/fasttext, multimodal/vision/clip-contrastive-learning, nlp/encoder-models/bert]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 2
+tldr:
+  - "Distributional hypothesis: words in similar contexts have similar meanings. Word2Vec turns that into a prediction task, and the learned weights become the embeddings."
+  - "**Skip-gram**: target word → predict each context word (better for rare words). **CBOW**: averaged context → predict the centre word (faster)."
+  - "A full softmax over the vocabulary is too slow. **Negative sampling**: classify the real (target, context) pair as 1 and k random pairs as 0 with a sigmoid. k = 5–20."
+  - "Negatives are drawn from $f(w)^{0.75}$, which flattens word frequencies so rare words are sampled more than their raw share."
+  - "Limits: one static vector per word (no polysemy), no vectors for unseen words → FastText (subwords) and BERT (contextual)."
+key_formulas:
+  - label: Skip-gram negative-sampling objective (maximise)
+    tex: '\log\sigma(v_c^\top h_w)+\sum_{i=1}^{k}\mathbb E_{n_i\sim P_n}\big[\log\sigma(-v_{n_i}^\top h_w)\big]'
+  - label: Noise distribution
+    tex: 'P_n(w)=\frac{f(w)^{3/4}}{\sum_u f(u)^{3/4}}'
+quick_gotchas:
+  - "Each word has two vectors (input and output); usually only the input ones are kept."
+  - "Analogy tests exclude the three query words; without that, 'king' is often its own nearest answer."
+  - "Frequent words are subsampled during training; skipping that wastes most updates on 'the', 'of', 'a'."
+coverage:
+  covered: [definition, motivation, intuition, math, tradeoffs, interview, code]
+  added: [visual, cost, failure-modes, production]
+  thin: []
+sources:
+  - llm_basic/02_word2vec.ipynb
+  - llm_basic/assets/embeddings/skipgram.webp, cbow.webp
+references:
+  - title: Mikolov et al. (2013a). Efficient Estimation of Word Representations in Vector Space
+    url: https://arxiv.org/abs/1301.3781
+  - title: Mikolov et al. (2013b). Distributed Representations of Words and Phrases and their Compositionality (negative sampling, subsampling)
+    url: https://arxiv.org/abs/1310.4546
+  - title: Levy & Goldberg (2014). Neural Word Embedding as Implicit Matrix Factorization
+    url: https://papers.nips.cc/paper/5477-neural-word-embedding-as-implicit-matrix-factorization
+  - title: Nissim, van Noord & van der Goot (2020). Fair is Better than Sensational — Man is to Doctor as Woman is to Doctor
+    url: https://aclanthology.org/2020.cl-2.7/
+practice:
+  recall:
+    - q: Skip-gram vs CBOW — what does each predict, and when is each better?
+      a: "Skip-gram predicts each context word from the target word; it produces more training pairs and is better for rare words. CBOW averages the context words' vectors and predicts the centre word; it is faster and slightly better for frequent words."
+    - q: Why is a full softmax impractical, and how does negative sampling fix it?
+      a: "The softmax denominator sums over every vocabulary word (50,000+) for every training pair. Negative sampling turns each pair into binary classification: the real context word should score 1 and k random 'noise' words 0 under a sigmoid, so each update touches only 1 + 1 + k vectors."
+    - q: Why raise word frequencies to the 3/4 power for the noise distribution?
+      a: "Sampling negatives by raw frequency would almost always pick 'the', 'of', 'a'. The 0.75 power flattens the distribution: a word 100× more frequent is only 31.6× more likely to be sampled, so rarer words get used as negatives more often. It gave better embeddings empirically."
+    - q: What are Word2Vec's main limitations?
+      a: "One static vector per word, so polysemous words like 'bank' mix their senses; no vector for words never seen in training and no use of subword structure; only a short fixed context window."
+  grill:
+    - q: Why does king − man + woman ≈ queen work, and what is the catch?
+      a: "Consistent relationships become roughly consistent vector offsets, so king − man ≈ queen − woman. The catch: standard analogy evaluation excludes the three input words from the candidates; otherwise the nearest vector to king − man + woman is very often 'king' itself, and some famous 'biased' analogies came from that exclusion (Nissim et al., 2020)."
+    - q: What is skip-gram with negative sampling secretly computing?
+      a: "Levy & Goldberg (2014) showed it implicitly factorises a word–context matrix of pointwise mutual information shifted by log k. That links it to count-based methods like GloVe."
+  runit:
+    - prompt: "Skip-gram with negative sampling, h = cat = [0.4, −0.1, 0.2], positive context sat = [0.3, 0.2, −0.1], negatives the = [0.1, −0.1, 0.2] and mat = [0.2, −0.3, 0.1]. What is the negative-sampling loss −(log σ(s₊) + Σ log σ(−s₋)) for this step?"
+      code: |
+        import numpy as np
+        sig = lambda x: 1 / (1 + np.exp(-x))
+        h = np.array([0.4, -0.1, 0.2])
+        pos = np.array([0.3, 0.2, -0.1])
+        negs = [np.array([0.1, -0.1, 0.2]), np.array([0.2, -0.3, 0.1])]
+        loss = -np.log(sig(pos @ h)) - sum(np.log(sig(-(n @ h))) for n in negs)
+        print("scores:", round(pos @ h, 3), [round(n @ h, 3) for n in negs])
+        print(round(float(loss), 4))
+      answer: 2.1534
+      tolerance: 0.01
+      explain: "Scores 0.08 (positive) and 0.09, 0.13 (negatives): all near 0, so every sigmoid is about 0.52 and the model is guessing. Loss = 0.654 + 0.739 + 0.760 ≈ 2.15. Training pushes the positive score up and the negative scores down."
+  explain:
+    prompt: Explain Word2Vec in two minutes.
+    script: |
+      Word2Vec learns word vectors from raw text by solving a prediction task. The idea is the distributional hypothesis: words that appear in similar contexts mean similar things.
+
+      Skip-gram slides a window over the text; for each word it tries to predict the words around it. CBOW does the reverse, predicting the middle word from its averaged neighbours. The network is shallow: a lookup of the word's vector, a dot product with context vectors, and a loss. The lookup table that results is the embedding.
+
+      Predicting the right word out of fifty thousand needs a softmax over the whole vocabulary, which is too slow. Negative sampling replaces it with yes-or-no questions: is this real neighbour a neighbour? yes; are these five random words neighbours? no. Random words are drawn by frequency to the power three quarters, so rare words get picked a bit more.
+
+      The result places similar words near each other, and relationships become directions, like king minus man plus woman landing near queen. The limits: one vector per word regardless of sense, and nothing for words it never saw, which FastText and then contextual models like BERT fixed.
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the Word2Vec notebook; fixed the broken comparison row, completed the numerical trace (h update and loss), added subsampling, hierarchical softmax, the analogy caveat and the PMI view.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import VectorPlay from '../../../../components/viz/VectorPlay';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[One-hot and TF-IDF vectors](/nlp/text-representation/bow-tfidf/) treat every word as its own independent dimension, so "excellent" and "wonderful" are as unrelated as "excellent" and "carburettor". We want **dense, low-dimensional vectors** (100–300 numbers per word) in which words with similar meanings sit close together, learned automatically from raw text without labels.
+
+## The key idea
+
+The **distributional hypothesis**: "You shall know a word by the company it keeps" (Firth, 1957). "The **cat** sat on the mat" and "The **dog** sat on the mat": cat and dog appear in the same contexts, so they should get similar vectors. Word2Vec does not try to learn "meaning" directly. It trains a network on a **prediction task**, guess a word's neighbours, and the weights it learns turn out to capture meaning as a side effect. My notebook's central insight: good representations emerge from solving good prediction tasks on lots of data.
+
+## How it works
+
+### Two architectures
+
+- **Skip-gram:** given the target word, predict each context word. "cats" → I, love, very, much.
+- **CBOW (continuous bag of words):** given the context words (their vectors averaged), predict the target. "I love [?] very much" → cats.
+
+### Building skip-gram training data
+
+Slide a window of size $w$ over the text. With $w=2$ on "the quick brown fox jumps":
+
+```
+target "the"   → (the, quick) (the, brown)
+target "quick" → (quick, the) (quick, brown) (quick, fox)
+target "brown" → (brown, the) (brown, quick) (brown, fox) (brown, jumps)
+target "fox"   → (fox, quick) (fox, brown) (fox, jumps)
+target "jumps" → (jumps, brown) (jumps, fox)
+```
+
+Fourteen (target, context) pairs from five words, with no human labels: **self-supervised** learning.
+
+### The network
+
+A shallow network with no hidden activation and two weight matrices: $W_{in}$ (one **input** vector per word) and $W_{out}$ (one **output / context** vector per word).
+
+1. **Look up** the target's vector: $h=W_{in}[\text{target}]$ (multiplying by a one-hot vector just selects a row).
+2. **Score** every vocabulary word: $z_j=v_j^\top h$ with $v_j$ the rows of $W_{out}$.
+3. **Softmax** over the vocabulary: $P(w_j\mid w_{target})=e^{z_j}/\sum_ke^{z_k}$.
+4. **Loss:** cross-entropy $-\log P(w_{context}\mid w_{target})$.
+
+The problem is step 3: the denominator sums over the **entire vocabulary**. With 50,000 words and billions of training pairs, that is far too slow.
+
+### Negative sampling
+
+Replace "which of 50,000 words is the context?" with yes/no questions. For each real pair, create one **positive** example (label 1) and $k$ **negative** examples with random "noise" words (label 0), and score each with a sigmoid:
+
+$$
+\log\sigma(v_c^\top h_w)+\sum_{i=1}^{k}\log\sigma(-v_{n_i}^\top h_w)
+$$
+
+(maximised). The first term pulls the real context's vector towards the target's; the second pushes the random words' vectors away. Each update now touches $1+1+k$ vectors instead of $V$: for $k=5$, 7 instead of 50,000, about **7,000× less work**. Typical $k$ is 5 for large corpora and up to 15–20 for small ones.
+
+**Which negatives?** Sampling by raw frequency would almost always pick "the" and "of". Word2Vec uses a **smoothed unigram distribution**:
+
+$$
+P_n(w)=\frac{f(w)^{3/4}}{\sum_uf(u)^{3/4}}
+$$
+
+A word 100× more frequent than another is only $100^{0.75}\approx31.6$× more likely to be sampled, so rare words are used as negatives about 3× more often than their raw share. The 3/4 was chosen empirically.
+
+<Calculator
+	client:visible
+	title="How the 3/4 power flattens sampling"
+	inputs={[
+		{ id: 'f', label: 'Frequency ratio between a common and a rare word', min: 1, max: 100000, value: 100, log: true },
+		{ id: 'a', label: 'Exponent', min: 0, max: 1, step: 0.05, value: 0.75 },
+	]}
+	outputs={[
+		{ label: 'Sampling-probability ratio', expr: 'pow(f, a)', digits: 1, main: true },
+		{ label: 'Rare word boosted by', expr: 'f/pow(f, a)', format: 'x' },
+	]}
+	caption="Exponent 1 samples by raw frequency; 0 samples uniformly. 0.75 is in between: a 100× frequency gap becomes a 31.6× sampling gap."
+/>
+
+<Added>
+**Two more tricks from the original paper.** *Subsampling of frequent words*: each occurrence of word $w$ is dropped with probability $1-\sqrt{t/f(w)}$ (with $t\approx10^{-5}$), so "the" is skipped most of the time; this speeds training and improves rare-word vectors. *Hierarchical softmax*: an alternative to negative sampling that arranges the vocabulary in a binary (Huffman) tree, so a word's probability is a product of $\log_2V$ sigmoid decisions instead of a $V$-way softmax.
+</Added>
+
+### One training step, by hand
+
+<Stepper
+	title="Skip-gram with negative sampling: one update"
+	steps={[
+		{ title: 'Setup', body: 'Vocabulary of 5 words, 3-dimensional vectors, learning rate 0.01. Training pair: target **cat**, context **sat**. Negatives: **the**, **mat**. Input vector $h_{cat}=[0.4,-0.1,0.2]$. Output vectors: $v_{sat}=[0.3,0.2,-0.1]$, $v_{the}=[0.1,-0.1,0.2]$, $v_{mat}=[0.2,-0.3,0.1]$.' },
+		{ title: 'Scores', body: 'Dot products with $h$: positive $s_+=0.08$; negatives $s_{the}=0.09$, $s_{mat}=0.13$. All near zero: the model cannot tell neighbours from noise yet.', vars: { 's₊ (cat·sat)': 0.08, 's (cat·the)': 0.09, 's (cat·mat)': 0.13 } },
+		{ title: 'Sigmoids and errors', body: '$\\sigma(0.08)=0.520$ (want 1), $\\sigma(0.09)=0.522$ and $\\sigma(0.13)=0.532$ (want 0). Error = prediction − label: $-0.480$, $0.522$, $0.532$. Loss $=0.654+0.739+0.760\\approx2.15$.', vars: { 'e₊': -0.48, 'e(the)': 0.522, 'e(mat)': 0.532, loss: 2.153 } },
+		{ title: 'Update the output vectors', body: '$v\\leftarrow v-\\eta\\,e\\,h$. $v_{sat}$ moves *towards* $h$ (negative error): $[0.30192, 0.19952, -0.09904]$. $v_{the}$ and $v_{mat}$ move *away*: $[0.09791,-0.09948,0.19896]$ and $[0.19787,-0.29947,0.09894]$.' },
+		{ title: 'Update the target vector', body: 'The target gets the sum of all three signals: $\\nabla h=e_+v_{sat}+e_{the}v_{the}+e_{mat}v_{mat}=[0.0147,-0.3080,0.2057]$, so $h_{cat}\\leftarrow h-0.01\\,\\nabla h=[0.39985,-0.09692,0.19794]$. Repeated over millions of pairs, cat ends up near words that share its contexts.' },
+	]}
+/>
+
+### CBOW vs skip-gram
+
+| | CBOW | Skip-gram |
+| --- | --- | --- |
+| Input → output | Context (averaged) → target | Target → each context word |
+| Training pairs per target (4 context words) | 1 | 4 |
+| Speed | Faster | Slower |
+| Frequent words | Slightly better | Good |
+| Rare words | Weaker | Better |
+| Typical choice | When speed matters | Most common default |
+
+<Callout variant="corrected" title="Comparison-table fix" source="Mikolov et al. (2013a)">
+In my notebook's table the "Frequent words" row read "Better — uses all context | ✅ What is used in practice?", a merge of two rows. The corrected rows are above: CBOW is slightly better on frequent words, skip-gram on rare ones, and skip-gram is the more common default.
+</Callout>
+
+### Geometry: analogies
+
+Relationships that recur across many word pairs become roughly consistent **directions**. If "man → woman" and "king → queen" differ by about the same offset, then king − man + woman lands near queen. Try the geometry with 2-D vectors below: the dot product and cosine are exactly what Word2Vec's scores use.
+
+<VectorPlay client:visible mode="similarity" caption="Word2Vec scores a (target, context) pair by the dot product of their vectors. Vectors pointing the same way score high; perpendicular ones score zero." />
+
+<Added>
+<Callout variant="note" title="How analogy results are computed">
+The standard analogy test (3CosAdd) returns the nearest vector to king − man + woman **excluding the three input words**. Without that exclusion the nearest vector is very often "king" itself. Nissim et al. (2020) showed several widely shared "biased analogy" results depend on this detail. Analogies are a nice illustration, not a reliable measure of embedding quality.
+</Callout>
+</Added>
+
+## A worked example
+
+From the step-through: before the update the model scores the real neighbour "sat" (0.08) *below* the random words "the" (0.09) and "mat" (0.13). One step moves $v_{sat}$ slightly towards "cat", the noise vectors slightly away, and "cat" itself towards "sat" and away from the noise. The loss of 2.15 is about what three coin-flip guesses cost ($3\ln2\approx2.08$).
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Implicit matrix factorisation.** Levy & Goldberg (2014) showed that skip-gram with negative sampling, at its optimum, makes $v_c^\top h_w=\mathrm{PMI}(w,c)-\log k$: it factorises the word–context pointwise-mutual-information matrix shifted by $\log k$. This connects predictive Word2Vec to count-based methods such as [GloVe](/nlp/text-representation/glove/).
+
+**Why sigmoid negatives approximate softmax.** Negative sampling is a simplified form of noise-contrastive estimation: learning to tell data from noise drawn from $P_n$ recovers the data distribution up to a factor, without normalising over the vocabulary.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Learning words by eavesdropping: you never get definitions, only overhear which words keep company. After enough conversations, words that always show up in the same company feel alike to you. Negative sampling is the occasional "these two never go together" correction.
+</TabItem>
+<TabItem label="💾 Cost">
+Two matrices of $V\times d$: for 3M words × 300 dimensions (the original Google News vectors) that is 900M parameters per matrix, 3.6 GB in FP32 for the kept input vectors. Each training pair costs $(k+2)\,d$ multiply-adds with negative sampling vs $V\,d$ with a full softmax.
+</TabItem>
+<TabItem label="🏭 Production">
+- Mostly superseded by contextual embeddings (sentence-transformers, LLM embeddings) for semantic search.
+- Still useful: lightweight features, item2vec-style embeddings for products or graph nodes (same skip-gram idea on co-occurrence sequences), and as a fast baseline.
+- `gensim.models.Word2Vec(sg=1, negative=5, sample=1e-5, window=5, vector_size=300)`.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Explain negative sampling and why it's needed."** The full softmax needs a sum over the vocabulary for every pair. Negative sampling replaces it with binary classification: the real context should score 1, k noise words (drawn from frequency^0.75) should score 0, touching only k + 2 vectors per update.
+
+**"Limitations?"** Static single vectors (no polysemy), no out-of-vocabulary words or subword sharing, a short fixed window. Fixed by FastText (subwords) and contextual models (ELMo, BERT).
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import numpy as np
+
+def skipgram_pairs(tokens, window=2):
+    return [(t, tokens[j]) for i, t in enumerate(tokens)
+            for j in range(max(0, i - window), min(len(tokens), i + window + 1)) if j != i]
+
+pairs = skipgram_pairs("the quick brown fox jumps".split())
+print(len(pairs), pairs[:3])
+
+# Noise distribution with the 3/4 power
+counts = np.array([100, 10, 1])
+p_raw, p_34 = counts / counts.sum(), counts**0.75 / (counts**0.75).sum()
+print(p_raw.round(3), p_34.round(3))
+```
+
+Expected output: `14 [('the', 'quick'), ('the', 'brown'), ('quick', 'the')]`, then `[0.901 0.09  0.009]` and `[0.827 0.147 0.026]`: the rarest word's sampling share rises almost 3×.
+
+## Trade-offs and comparisons
+
+| | One-hot / TF-IDF | Word2Vec | GloVe | FastText | BERT-style |
+| --- | --- | --- | --- | --- | --- |
+| Dense | No | Yes | Yes | Yes | Yes |
+| Learned from | — | Local windows | Global co-occurrence counts | Windows + subwords | Masked LM over sentences |
+| Unseen words | No | No | No | Yes (subwords) | Yes (subword tokens) |
+| Context-dependent | No | No | No | No | Yes |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Polysemy">
+"bank" gets one vector averaged over river banks and money banks. Contextual models fix this.
+</Callout>
+
+<Callout variant="gotcha" title="Unseen and rare words">
+Words absent from training have no vector at all. FastText builds them from character n-grams.
+</Callout>

@@ -1,0 +1,293 @@
+---
+title: Learning-Rate Schedules (Warmup, Cosine, WSD)
+description: Why the learning rate ramps up at the start and comes down at the end — warmup, cosine and linear decay, warmup-stable-decay — and how to read LR-related symptoms.
+tags: [optimization, training, hyperparameters]
+level: intermediate
+prerequisites: [foundations/optimization/adam]
+related: [foundations/optimization/batch-size-scaling, pretraining/hyperparameters/pretraining-hyperparameters, fine-tuning/hyperparameters/fine-tuning-hyperparameters, pretraining/diagnostics/training-instability]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 7
+sidebar:
+  order: 5
+tldr:
+  - "Two separate problems, two parts of the schedule: **warmup** for early instability, **decay** for settling precisely at the end."
+  - "**Warmup**: ramp linearly from ~0 to the peak over hundreds to a few thousand steps. Early Adam scale estimates are noisy and the landscape near random init is rough; the full LR at step 0 often spikes or NaNs."
+  - "**Cosine decay** (GPT-3, LLaMA): $\\eta=\\eta_{min}+\\tfrac12(\\eta_{max}-\\eta_{min})(1+\\cos\\pi p)$, usually down to 10% of peak. Needs the total step count up front."
+  - "**WSD** (warmup–stable–decay): flat at peak for most of training, short decay at the end. You can extend training without re-planning, and branch decays from any checkpoint."
+  - "LR too high: spikes, divergence. Too low: smooth, slow, worse final loss ('stable' is not 'optimal'). Spikes in the first few hundred steps point to warmup; early plateaus point to the decay length."
+key_formulas:
+  - label: Linear warmup then cosine decay (p = progress after warmup, 0→1)
+    tex: '\eta(t)=\begin{cases}\eta_{max}\,t/T_w & t<T_w\\ \eta_{min}+\tfrac12(\eta_{max}-\eta_{min})\big(1+\cos(\pi p)\big) & t\ge T_w\end{cases}'
+quick_gotchas:
+  - "If total_steps in the scheduler does not match the real run, the LR hits its minimum too early (plateau) or never decays."
+  - "Changing batch size usually means changing the peak LR (and warmup) too."
+  - "The LR finder's 'best' value is a starting point; re-check stability at full scale."
+coverage:
+  covered: [definition, motivation, intuition, math, code, failure-modes, interview, tradeoffs]
+  added: [visual, production]
+  thin: []
+sources:
+  - LLM_Training/Chapter_03/lesson_05.md
+  - Issues_and_Debugging/01_optimization.md § A1 Learning rate misconfiguration
+  - LLM_Training/Chapter_04/lesson_06.md § 1 Learning-rate symptom table
+references:
+  - title: Goyal et al. (2017). Accurate, Large Minibatch SGD (gradual warmup)
+    url: https://arxiv.org/abs/1706.02677
+  - title: Loshchilov & Hutter (2017). SGDR — Stochastic Gradient Descent with Warm Restarts (cosine annealing)
+    url: https://arxiv.org/abs/1608.03983
+  - title: Liu et al. (2020). On the Variance of the Adaptive Learning Rate and Beyond (RAdam; why warmup helps Adam)
+    url: https://arxiv.org/abs/1908.03265
+  - title: Hu et al. (2024). MiniCPM — Unveiling the Potential of Small Language Models with Scalable Training Strategies (WSD)
+    url: https://arxiv.org/abs/2404.06395
+  - title: Hägele et al. (2024). Scaling Laws and Compute-Optimal Training Beyond Fixed Training Durations
+    url: https://arxiv.org/abs/2405.18392
+  - title: Smith (2017). Cyclical Learning Rates for Training Neural Networks (LR range test)
+    url: https://arxiv.org/abs/1506.01186
+practice:
+  recall:
+    - q: Which two problems does a learning-rate schedule solve, and with which parts?
+      a: "Early instability (rough landscape near random init and noisy early Adam statistics) is solved by warmup. Settling precisely into a good minimum late in training is solved by decay."
+    - q: Why does skipping warmup cause early divergence with Adam?
+      a: "In the first steps Adam's second-moment estimate comes from very few gradients, so the adaptive step sizes are noisy and some are huge; at the same time gradients near random initialisation are large and badly conditioned. Applying the full LR to that combination often produces a loss spike or NaN in the first few hundred steps."
+    - q: Write the cosine decay formula.
+      a: "$\\eta=\\eta_{min}+\\tfrac12(\\eta_{max}-\\eta_{min})(1+\\cos(\\pi\\,p))$, with $p$ the fraction of the decay phase completed. GPT-3 and LLaMA decay to $\\eta_{min}=0.1\\,\\eta_{max}$."
+    - q: What operational problem does WSD solve?
+      a: "Cosine's shape depends on the total step count, so you must decide it in advance; extending the run breaks the schedule. WSD holds the LR flat and only decays at the end, so you can extend the stable phase and start the decay whenever you choose (and branch several decays from one run)."
+    - q: How do LR-too-high and LR-too-low look on a loss curve?
+      a: "Too high: oscillation, recurring spikes, or divergence to NaN. Too low: a smooth, steady but slow curve that converges to a worse final loss than a reference recipe — stable-looking is not the same as optimal."
+  grill:
+    - q: A run shows a loss spike at step 150 right after a normal initial loss (≈ ln(vocab size)). First suspect?
+      a: "Warmup: too short or missing. The initial loss is fine, so initialisation and the loss function are fine; the spike comes as the LR rises with unreliable early optimizer statistics. Lengthen warmup (or lower the peak), and check gradient norms around the spike."
+    - q: Loss plateaus at 40% of the planned run and never improves. The LR is very low by then. What happened?
+      a: "The scheduler's total_steps is probably smaller than the real run (for example set in epochs with a different dataset size, or not updated after changing batch size), so cosine decay reached its minimum early. Check the logged LR against the plan."
+  breakit:
+    - title: Fine-tune diverges in 50 steps
+      symptoms: "A full fine-tune of a 7B model with AdamW at 3e−4 and no warmup produces NaN loss after about 50 steps. The same config at 2e−5 with 3% warmup trains fine."
+      postmortem: "Two problems stacked. 3e−4 is a pretraining-scale peak, an order of magnitude too high for full fine-tuning of a pretrained model; and with no warmup, Adam applies about that full step size (±η per parameter on step 1) before its statistics settle. Use ~1e−5–5e−5 with a short warmup for full fine-tuning; LoRA tolerates ~1e−4–2e−4."
+      root_cause: Pretraining-scale peak LR applied from step 0 to a pretrained model.
+  runit:
+    - prompt: "Warmup 2,000 steps to 3e−4, then cosine to 3e−5 at step 100,000. What is the learning rate at step 51,000 (halfway through the decay)?"
+      code: |
+        import math
+        def lr(step, warm=2000, total=100_000, peak=3e-4, mn=3e-5):
+            if step < warm:
+                return peak * step / warm
+            p = min((step - warm) / (total - warm), 1.0)
+            return mn + 0.5 * (peak - mn) * (1 + math.cos(math.pi * p))
+        print("step 500:", lr(500), " step 2000:", lr(2000))
+        print(lr(51_000))
+      answer: 0.000165
+      tolerance: 0.01
+      explain: "At the middle of the decay cos(π/2) = 0, so the LR is the midpoint of peak and minimum: (3e−4 + 3e−5)/2 = 1.65e−4. At step 500 of warmup it is a quarter of peak, 7.5e−5."
+  explain:
+    prompt: Explain learning-rate schedules for LLM training in two minutes.
+    script: |
+      We change the learning rate during training because two different things go wrong with a constant one.
+
+      At the start, the weights are random, the gradients are large and badly conditioned, and Adam's estimate of each parameter's gradient scale is based on only a handful of steps. A full-size learning rate right away often spikes or diverges in the first few hundred steps. So we warm up: ramp linearly from almost zero to the peak over a few hundred to a few thousand steps.
+
+      At the end, a high learning rate keeps the model bouncing around a good solution instead of settling into it. So we decay. Cosine decay, the classic choice in GPT-3 and LLaMA, comes down smoothly to about a tenth of the peak, but you have to fix the total number of steps in advance. Warmup-stable-decay holds the peak flat and decays sharply only at the end, which lets you extend training or branch off decays from any checkpoint.
+
+      For diagnosis: spikes early point to warmup, an early plateau points to a decay that ends too soon, and a smooth but disappointing curve often means the peak learning rate was too low.
+changelog:
+  - date: 2026-12-01
+    summary: Merged the LR-schedule lesson, the LR-misconfiguration debugging notes and the LR symptom table; added the interactive schedule plot, WSD sources, LR range test and fine-tuning ranges.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+The learning rate is the size of each step. A fixed value is almost never used for Transformers, because two different problems show up at different times in training:
+
+1. **Early instability.** Near a random initialisation the loss landscape is rough and gradients are large and badly conditioned. Adam's per-parameter scale estimate is based on only a few gradients, so some adaptive steps are wildly off. A large learning rate applied immediately often produces a loss spike or NaN in the first few hundred steps.
+2. **Late settling.** A learning rate that is still large near the end keeps the parameters bouncing around a good solution instead of converging into it.
+
+My debugging notes picture it as walking down a foggy hill: steps too large and you bounce between the walls or fall off a cliff; steps too small and you barely move.
+
+## The key idea
+
+Use a schedule with two parts, each fixing one problem: **warmup** (start near zero and ramp up to the peak) and **decay** (come back down towards the end). Large exploratory steps in the middle, small precise steps at the end, and gentle steps at the very start while the optimizer's statistics settle.
+
+## How it works
+
+### Warmup
+
+Ramp linearly from about 0 to the peak $\eta_{max}$ over $T_w$ steps:
+
+$$
+\eta(t)=\eta_{max}\cdot\frac{t}{T_w}\qquad(t<T_w)
+$$
+
+Typical $T_w$ is a few hundred to a few thousand steps, or roughly 1–10% of training (for fine-tuning, often 3–10%). With $\eta_{max}=3\times10^{-4}$ and $T_w=2{,}000$, the learning rate at step 500 is $7.5\times10^{-5}$, a quarter of the peak.
+
+Why Adam in particular needs it: its update divides by $\sqrt{\hat v}$, and with only a few gradients seen, $\hat v$ has high variance, so some parameters get very large steps (Liu et al., 2020). Remember that Adam's very first step is $\pm\eta$ for *every* parameter. Warmup keeps those early steps small until the statistics are reliable.
+
+### Decay shapes
+
+<FunctionPlot
+	client:visible
+	integerX
+	title="Common schedules"
+	x={[0, 100000]}
+	y={[0, 3.3]}
+	xLabel="training step"
+	yLabel="learning rate (×10⁻⁴)"
+	params={[
+		{ id: 'pk', label: 'Peak LR (×10⁻⁴)', min: 0.5, max: 3, step: 0.1, value: 3 },
+		{ id: 'w', label: 'Warmup steps', min: 0, max: 10000, step: 100, value: 2000 },
+		{ id: 'mn', label: 'Final LR as % of peak', min: 0, max: 30, step: 1, value: 10 },
+		{ id: 'df', label: 'WSD decay phase (% of run)', min: 5, max: 40, step: 1, value: 20 },
+	]}
+	curves={[
+		{ label: 'Warmup + cosine', expr: 'x < w ? pk*x/w : pk*mn/100 + 0.5*(pk - pk*mn/100)*(1 + cos(PI*(x-w)/(100000-w)))' },
+		{ label: 'Warmup + linear', expr: 'x < w ? pk*x/w : pk - (pk - pk*mn/100)*(x-w)/(100000-w)' },
+		{ label: 'WSD (warmup–stable–decay)', expr: 'x < w ? pk*x/w : (x < 100000*(1-df/100) ? pk : pk - (pk - pk*mn/100)*(x - 100000*(1-df/100))/(100000*df/100))' },
+		{ label: 'Constant (no warmup)', expr: 'pk', dash: true, hidden: true },
+	]}
+	caption="Cosine spends more time near the peak early and eases into a low LR late, with no corners. WSD holds the peak and drops only in the last part of the run. Hover to read exact values."
+/>
+
+**Cosine decay**, the long-standing default (GPT-3, LLaMA):
+
+$$
+\eta(p)=\eta_{min}+\tfrac12(\eta_{max}-\eta_{min})\big(1+\cos(\pi p)\big),\qquad p=\frac{t-T_w}{T-T_w}\in[0,1]
+$$
+
+Smooth, with no hard corners. GPT-3 and LLaMA decay to $\eta_{min}=0.1\,\eta_{max}$. Its weakness is operational: the curve depends on the total step count $T$, which must be fixed before training starts.
+
+**WSD (warmup–stable–decay)** holds the learning rate at its peak for most of training, then decays quickly (linearly or with a cosine/inverse-sqrt shape) over the final 10–20% of steps. Popularised by MiniCPM (Hu et al., 2024) and used in several recent open recipes. Its advantage is flexibility: you do not need to know the stopping point in advance, you can extend the stable phase, and you can branch several short decays from different checkpoints to see how the model would score if stopped there. Hägele et al. (2024) found that a well-tuned WSD matches cosine at the same compute.
+
+**Linear decay** goes in a straight line to zero or a small minimum. It is common in fine-tuning (the Hugging Face Trainer default) and less common for large-scale pretraining.
+
+### Why decay at all
+
+With a high learning rate the noise in each step stays large, so the parameters keep exploring around a basin rather than settling into its bottom. Lowering the learning rate shrinks the steps, and the loss usually drops noticeably during the decay phase: the "free" improvement at the end of a WSD run is exactly this. It is the same idea as annealing: explore broadly first, refine precisely last.
+
+<Added>
+### Finding the peak: the LR range test
+
+Before a long run, sweep cheaply. The **LR range test** (Smith, 2017) trains for a few hundred steps while increasing the learning rate exponentially, plots loss against LR, and picks a value somewhat below the point where loss stops falling and starts to blow up. My debugging notes give the even cheaper version: run the same setup on a small subset for a short time at three learning rates (current, 10× higher, 10× lower); the one with healthy, steady loss decrease is almost always in the right neighbourhood.
+</Added>
+
+### Reading learning-rate symptoms
+
+| Symptom | Diagnosis | Change |
+| --- | --- | --- |
+| Loss falls very slowly and smoothly, no instability | LR too low: wasting compute | Increase |
+| Fast drop, then a plateau far earlier than expected | LR too low, *or* decay ended early (check `total_steps`) | Increase, or fix the schedule |
+| Noisy but trending down, no spikes | Workable, slightly high | Slightly decrease |
+| Recurring spikes that recover | Too high for the current effective batch size | Decrease |
+| Divergence / NaN that does not recover | Too high, possibly combined with warmup or precision problems | Decrease; see [training instability](/pretraining/diagnostics/training-instability/) |
+| Smooth, stable curve, but final loss worse than a reference recipe | Peak LR too conservative the whole run | Increase and re-run |
+| Spike in the first few hundred steps after a normal initial loss | Warmup too short or missing | Lengthen warmup |
+
+The most important row is the second-to-last: **a stable-looking curve is not an optimal curve.** Compare final loss against a reference (a published recipe or an earlier run), not just against the curve's own smoothness.
+
+<Mermaid
+	client:visible
+	caption="Learning-rate diagnosis from my debugging notes. Always run the cheap short trial before blaming the model or the data."
+	chart={`flowchart TD
+    A["Loss not decreasing well"] --> B{"Diverging / NaN /<br/>oscillating?"}
+    B -- Yes --> C["Try LR 10× lower.<br/>Stabilises?"]
+    C -- Yes --> D["LR too high"]
+    C -- No --> E["Check gradient norms:<br/>maybe exploding gradients"]
+    B -- "No, just slow" --> F{"Loss moves at all?"}
+    F -- Barely --> G["Try LR 10× higher<br/>on a small subset"]
+    G -- "Drops faster" --> H["LR too low"]
+    F -- "Unstable only at the start" --> I["Add / lengthen warmup"]`}
+/>
+
+<Callout variant="gotcha" title="A too-low LR looks like a capacity problem">
+A flat, slowly moving loss is often blamed on "not enough capacity" or "no signal in the data". Rule out the learning rate with a cheap 3-LR trial first.
+</Callout>
+
+## A worked example
+
+Pretraining run: 100,000 steps, warmup 2,000 to $3\times10^{-4}$, cosine to $3\times10^{-5}$.
+
+| Step | Phase | Learning rate |
+| --- | --- | --- |
+| 500 | warmup (25%) | 7.5e−5 |
+| 2,000 | peak | 3.0e−4 |
+| 51,000 | half-way through decay ($\cos\frac\pi2=0$) | 1.65e−4 |
+| 100,000 | end | 3.0e−5 |
+
+The team then decides to train for 150,000 steps. With cosine the curve no longer fits: either restart the schedule or accept a mismatch. With WSD at 3e−4 they would simply keep going and start the 20% decay phase at step 120,000.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Noise scale.** For SGD, the stationary spread of the parameters around a minimum grows with $\eta/B$ (learning rate over batch size). Decay shrinks it, which is why loss drops during the decay phase. It is also why the peak LR and batch size are tuned together ([batch size and scaling](/foundations/optimization/batch-size-scaling/)).
+
+**Cosine's average.** The mean of the cosine part over the decay is $\tfrac12(\eta_{max}+\eta_{min})$, the same as linear; the difference is where the time is spent: cosine stays near the peak longer and near the minimum longer.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Warmup is letting a new car engine warm up before flooring it. Decay is easing off the accelerator as you approach the parking spot. WSD is driving at cruising speed for as long as you like and braking only when you decide where to stop.
+</TabItem>
+<TabItem label="🏭 Production">
+- **LLM pretraining**: warmup ~1–2k steps (or ~0.5–1% of tokens), cosine to 10% of peak, or WSD with a 10–20% decay phase.
+- **Full fine-tuning**: peak ~1e−5–5e−5, 3–10% warmup, linear or cosine decay to 0.
+- **LoRA**: peak ~1e−4–2e−4, short warmup.
+- Log the learning rate every step next to loss; many "mysterious plateaus" are a schedule bug.
+- PyTorch: `torch.optim.lr_scheduler.LambdaLR` with your own function, or `transformers.get_cosine_schedule_with_warmup`.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why warmup?"** Early on, Adam's second-moment estimates come from very few gradients and the loss landscape near random init is rough; the full learning rate immediately tends to spike or diverge. Warmup keeps early steps small until the statistics stabilise.
+
+**"Cosine vs WSD?"** Cosine is smooth but needs the total length fixed in advance. WSD keeps the LR flat and decays at the end, so runs can be extended and decayed at any checkpoint, with similar final quality.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import math, torch
+
+def lr_lambda(step, warmup=2000, total=100_000, min_ratio=0.1):
+    """Multiplier on the peak LR: linear warmup, then cosine down to min_ratio."""
+    if step < warmup:
+        return step / max(1, warmup)
+    p = min((step - warmup) / max(1, total - warmup), 1.0)
+    return min_ratio + 0.5 * (1 - min_ratio) * (1 + math.cos(math.pi * p))
+
+model = torch.nn.Linear(8, 8)
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), weight_decay=0.1)
+sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+for step in range(3):           # in training: opt.step(); sched.step() every step
+    opt.step(); sched.step()
+print([round(3e-4 * lr_lambda(s), 8) for s in (500, 2000, 51_000, 100_000)])
+```
+
+Expected output: `[7.5e-05, 0.0003, 0.000165, 3e-05]`.
+
+## Trade-offs and comparisons
+
+| Schedule | Needs total length? | Shape | Typical use |
+| --- | --- | --- | --- |
+| Constant | No | Flat | Debugging only |
+| Warmup + cosine | Yes | Smooth decay to ~10% | Classic LLM pretraining |
+| Warmup + linear | Yes | Straight line | Fine-tuning (HF default) |
+| WSD | No | Flat, then short decay | Long or open-ended pretraining, scaling studies |
+| Step decay | Yes | Drops at milestones | Older CNN training |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="total_steps that does not match the run">
+If you change dataset size, batch size or epochs but not the scheduler's total, cosine decays too early (plateau) or never reaches its minimum. Plot the logged LR.
+</Callout>
+
+<Callout variant="gotcha" title="Reusing a pretraining peak LR for fine-tuning">
+3e−4 with no warmup can destroy a pretrained model within a few dozen steps. Fine-tuning peaks are 10–100× lower for full fine-tuning.
+</Callout>
+
+<Callout variant="gotcha" title="Resuming with a fresh scheduler">
+Restoring weights and optimizer state but restarting the scheduler at step 0 repeats warmup and shifts the whole decay. Save and restore the scheduler state too.
+</Callout>

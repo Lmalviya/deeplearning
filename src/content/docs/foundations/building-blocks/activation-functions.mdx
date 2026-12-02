@@ -18,7 +18,7 @@ tldr:
   - "**GELU** x·Φ(x) (BERT, GPT-2) and **Swish/SiLU** x·σ(x) are smooth and slightly non-monotonic; Swish is the gate inside SwiGLU (LLaMA)."
 key_formulas:
   - label: GELU and Swish (SiLU)
-    tex: \mathrm{GELU}(x)=x\,\Phi(x),\qquad \mathrm{Swish}(x)=x\,\sigma(x)
+    tex: '\mathrm{GELU}(x)=x\,\Phi(x),\qquad \mathrm{Swish}(x)=x\,\sigma(x)'
 quick_gotchas:
   - "Dying ReLU is usually caused by a too-high learning rate or a big negative bias; fix with a lower LR, better init or Leaky ReLU."
   - "Sigmoid outputs are never zero-centred, which slows learning in the next layer; tanh is centred."

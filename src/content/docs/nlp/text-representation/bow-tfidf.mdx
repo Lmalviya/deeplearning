@@ -1,0 +1,221 @@
+---
+title: One-Hot, Bag of Words and TF-IDF
+description: The first ways to turn text into numbers — one-hot word vectors, word-count document vectors, and TF-IDF weighting — and the gap they leave that embeddings fill.
+tags: [nlp, embeddings, retrieval]
+level: beginner
+prerequisites: [foundations/math/distance-and-similarity]
+related: [nlp/text-representation/word2vec, nlp/tokenization/subword-tokenization]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 1
+tldr:
+  - "**One-hot**: each word is a vocabulary-sized vector with a single 1. Every pair of different words has cosine similarity 0 — no notion of meaning."
+  - "**Bag of words (BoW)**: a document is a vector of word counts. Word order is lost: 'the cat bit the dog' = 'the dog bit the cat'."
+  - "**TF-IDF** = term frequency × $\\log(N/df)$: frequent-in-this-document and rare-across-documents words score high; words in every document score 0."
+  - "All three are sparse (vocabulary-sized, >99% zeros) and treat 'good' and 'great' as unrelated."
+  - "Still useful: search (BM25, TF-IDF's successor), keyword extraction, fast baselines, and the lexical half of hybrid retrieval in RAG."
+key_formulas:
+  - label: TF-IDF
+    tex: '\mathrm{tfidf}(w,d)=\frac{c(w,d)}{|d|}\cdot\log\frac{N}{\mathrm{df}(w)}'
+  - label: scikit-learn smoothed IDF
+    tex: '\mathrm{idf}(w)=\ln\frac{1+N}{1+\mathrm{df}(w)}+1'
+quick_gotchas:
+  - "scikit-learn's TfidfVectorizer uses raw counts, smoothed IDF and L2-normalised rows, so its numbers differ from the textbook formula."
+  - "Its default token pattern drops one-letter words like 'I'."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, interview]
+  added: [visual, production, failure-modes]
+  thin: []
+sources:
+  - llm_basic/01_bow_tfidf.ipynb
+references:
+  - title: Spärck Jones (1972). A statistical interpretation of term specificity and its application in retrieval (IDF)
+  - title: Robertson & Zaragoza (2009). The Probabilistic Relevance Framework — BM25 and Beyond
+  - title: Firth (1957). A synopsis of linguistic theory ('You shall know a word by the company it keeps')
+  - title: scikit-learn docs — TfidfVectorizer
+    url: https://scikit-learn.org/stable/modules/feature_extraction.html#tfidf-term-weighting
+practice:
+  recall:
+    - q: Why can't one-hot vectors express that 'cat' and 'dog' are related?
+      a: "Two different one-hot vectors have their single 1 in different positions, so their dot product, and cosine similarity, is exactly 0 for every pair. All words are equally unrelated."
+    - q: What does 'bag' in bag of words mean, and what does it cost?
+      a: "The document is treated as an unordered bag of words: only counts are kept. Word order is lost, so 'the cat bit the dog' and 'the dog bit the cat' get the same vector."
+    - q: Write TF-IDF and explain each factor.
+      a: "TF = count of w in d / words in d (how important w is in this document, normalised for length). IDF = log(N / df(w)) (how rare w is across N documents). Their product is high for words frequent here but rare elsewhere, and 0 for words in every document."
+    - q: Why does IDF use a logarithm?
+      a: "Without it, very rare words would get enormous weights (N/df = 1,000 for a word in 1 of 1,000 docs). The log compresses this to about 6.9, informative but not overwhelming, and gives exactly 0 for a word in every document."
+  grill:
+    - q: When is TF-IDF (or BM25) still the right tool?
+      a: "Keyword search and retrieval where exact terms matter (IDs, names, rare jargon), keyword extraction, fast baselines for classification, and as the lexical component of hybrid retrieval alongside dense embeddings in RAG, where it catches exact matches that embeddings blur."
+  runit:
+    - prompt: "Corpus of 5 documents: 'I love cats', 'I love dogs', 'cats are animals', 'dogs are animals', 'I love animals'. What is the TF-IDF (textbook form, natural log) of 'cats' in 'I love cats'?"
+      code: |
+        import math
+        tf = 1 / 3                     # 'cats' is 1 of 3 words
+        df, N = 2, 5                   # 'cats' appears in 2 of 5 documents
+        idf = math.log(N / df)
+        print("tf =", round(tf, 3), " idf =", round(idf, 3))
+        print(round(tf * idf, 3))
+      answer: 0.305
+      tolerance: 0.01
+      explain: "TF = 1/3; IDF = ln(5/2) = 0.916; product 0.305. 'I' and 'love' appear in 3 of 5 documents, so their IDF is only 0.511 and their TF-IDF in that document is 0.170: rarer words win."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the BoW/TF-IDF notebook; fixed the 'penalisation' wording; added BM25, the sklearn conventions, a step-through and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Computers do arithmetic; they have no idea what "cat" means or why "king" relates to "queen". To use machine learning on text, words and documents must become numbers. The central question of the whole embeddings field, as my notebook puts it: **how do we represent text as numbers so that similar text gets similar numbers?** These three methods are the first answers. Their failures explain why embeddings exist.
+
+## The key idea
+
+Start with the simplest possible encoding and fix one flaw at a time:
+
+```
+one word      → one-hot vector     [0, 0, 1, 0, 0, 0]
+one document  → bag of words       [1, 0, 0, 1, 0, 1]   (counts)
+one document  → TF-IDF             [0, 0, 0.31, 0, 0.17, 0.17]   (importance weights)
+next step     → dense embeddings   [0.21, −0.54, 0.87, …]  (learned meaning)
+```
+
+## How it works
+
+### One-hot encoding
+
+Build a vocabulary of every distinct word. Each word becomes a vector as long as the vocabulary, all zeros except a single 1 at its index.
+
+- **Dimensionality:** a real vocabulary has 50,000–500,000 words, so each vector has that many dimensions, almost all zero.
+- **No meaning:** two different one-hot vectors are orthogonal, so cos(cats, dogs) = cos(cats, love) = 0. The encoding cannot say that cats and dogs are both animals.
+- **Fixed vocabulary:** a new word ("puppy") has no vector; it becomes an unknown token.
+
+### Bag of words
+
+Encode a whole **document**: position $i$ holds how many times vocabulary word $i$ appears. Stack documents into a **document–term matrix** (rows = documents, columns = words), which for real corpora is more than 99.9% zeros.
+
+It is called a *bag* because the words are thrown in without order: "the cat bit the dog" and "the dog bit the cat" get the same vector. Common words ("the", "is") also dominate the counts. BoW still powered effective spam filters and early text classifiers, but it has no semantics.
+
+### TF-IDF
+
+Raw counts give "the" more weight than "masterpiece", which is backwards. TF-IDF weights each word by how frequent it is **in this document** and how **rare** it is across all documents:
+
+$$
+\mathrm{TF}(w,d)=\frac{c(w,d)}{|d|},\qquad \mathrm{IDF}(w)=\log\frac{N}{\mathrm{df}(w)},\qquad \text{TF-IDF}=\mathrm{TF}\times\mathrm{IDF}
+$$
+
+- A word in every document: $\mathrm{IDF}=\log1=0$, so it is switched off entirely.
+- A word in half the documents: $\log2\approx0.69$.
+- "masterpiece" in 5 of 1,000 reviews: $\log200\approx5.3$, a **high weight**.
+
+<Callout variant="corrected" title="High IDF means high weight, not 'high penalisation'" source="Definition of IDF">
+My notebook says a rare word gets "IDF ≈ 5.3 → high penalisation". It is the opposite: a high IDF *boosts* the word. Common words are the ones suppressed.
+</Callout>
+
+**Smoothed IDF.** scikit-learn uses $\ln\frac{1+N}{1+\mathrm{df}}+1$: the +1s act like one extra document containing every word (no division by zero), and the outer +1 keeps words in every document from vanishing entirely.
+
+<Stepper
+	title="From corpus to TF-IDF"
+	steps={[
+		{ title: 'Corpus and vocabulary', body: 'Five documents: "I love cats", "I love dogs", "cats are animals", "dogs are animals", "I love animals". Lower-case, split on spaces, sort the distinct words: **animals, are, cats, dogs, i, love** (6 words).' },
+		{ title: 'Bag of words', body: 'Count each vocabulary word in each document. Every row has three 1s; order is gone.', grids: [{ caption: 'Document–term matrix', colLabels: ['animals', 'are', 'cats', 'dogs', 'i', 'love'], rowLabels: ['D1', 'D2', 'D3', 'D4', 'D5'], rows: [[0, 0, 1, 0, 1, 1], [0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0], [1, 1, 0, 1, 0, 0], [1, 0, 0, 0, 1, 1]], heat: true }] },
+		{ title: 'Document frequency and IDF', body: 'Count the documents containing each word, then $\\mathrm{IDF}=\\ln(5/\\mathrm{df})$. Words in 3 documents get 0.511; words in only 2 get 0.916.', grids: [{ colLabels: ['animals', 'are', 'cats', 'dogs', 'i', 'love'], rowLabels: ['df', 'IDF'], rows: [[3, 2, 2, 2, 3, 3], [0.511, 0.916, 0.916, 0.916, 0.511, 0.511]], highlight: [[1, 2], [1, 3]] }] },
+		{ title: 'TF-IDF', body: 'Divide each count by the document length (3), multiply by IDF. In "I love cats", **cats** (0.305) now outweighs **i** and **love** (0.170 each): the rarer, more specific word wins.', grids: [{ colLabels: ['animals', 'are', 'cats', 'dogs', 'i', 'love'], rowLabels: ['D1', 'D2', 'D3', 'D4', 'D5'], rows: [[0, 0, 0.305, 0, 0.17, 0.17], [0, 0, 0, 0.305, 0.17, 0.17], [0.17, 0.305, 0.305, 0, 0, 0], [0.17, 0.305, 0, 0.305, 0, 0], [0.17, 0, 0, 0, 0.17, 0.17]], heat: true, highlight: [[0, 2]] }] },
+	]}
+/>
+
+<Calculator
+	client:visible
+	title="TF-IDF of one word"
+	inputs={[
+		{ id: 'c', label: 'Count of the word in this document', min: 1, max: 20, value: 3 },
+		{ id: 'L', label: 'Document length (words)', min: 10, max: 2000, value: 200, log: true },
+		{ id: 'N', label: 'Documents in the corpus', min: 10, max: 1000000, value: 1000, log: true },
+		{ id: 'df', label: 'Documents containing the word', min: 1, max: 1000000, value: 5, log: true },
+	]}
+	outputs={[
+		{ label: 'TF', expr: 'c/L', digits: 4 },
+		{ label: 'IDF ln(N/df)', expr: 'log(N/min(df,N))', digits: 3 },
+		{ label: 'TF-IDF', expr: '(c/L)*log(N/min(df,N))', digits: 4, main: true },
+		{ label: 'Smoothed IDF (sklearn)', expr: 'log((1+N)/(1+min(df,N)))+1', digits: 3 },
+	]}
+	caption="Push df up to N: IDF falls to 0 and the word disappears, however often it appears in this document."
+/>
+
+### What all three still cannot do
+
+| Property | One-hot | BoW | TF-IDF |
+| --- | --- | --- | --- |
+| Unit | word | document | document |
+| Word meaning | no | no | no |
+| Word order | — | lost | lost |
+| Common words | — | dominate | suppressed |
+| Rare words | unknown token | no special weight | rewarded |
+| Dimensions | vocabulary size | vocabulary size | vocabulary size |
+| Sparsity | ~100% zeros | 95–99%+ | 95–99%+ |
+
+"The movie was excellent" and "the movie was wonderful" share no signal for "excellent" vs "wonderful" in any of these. A classifier that learned "excellent → positive" must learn "wonderful → positive" separately. What we want are **dense, low-dimensional vectors learned from context**, built on the **distributional hypothesis**: "You shall know a word by the company it keeps" (Firth, 1957). Words that occur in similar contexts ("cat" and "dog" near "pet", "fur", "owner") have similar meanings. That is exactly what [Word2Vec](/nlp/text-representation/word2vec/) learns.
+
+<Added>
+### BM25: TF-IDF's production successor
+
+Search engines and RAG systems use **BM25**, which fixes two TF-IDF weaknesses: term frequency **saturates** (the 10th "python" adds much less than the 1st) and documents are normalised by their length relative to the average:
+
+$$
+\mathrm{BM25}(q,d)=\sum_{w\in q}\mathrm{IDF}(w)\cdot\frac{c(w,d)\,(k_1+1)}{c(w,d)+k_1\big(1-b+b\,\frac{|d|}{\overline{|d|}}\big)}
+$$
+
+with typical $k_1\approx1.2$–2 and $b\approx0.75$. **Hybrid retrieval** combines BM25 (exact terms, names, IDs, rare jargon) with dense embedding search (meaning, paraphrases), usually by reciprocal rank fusion, and is the default in many RAG systems.
+</Added>
+
+## A worked example
+
+The step-through above computes the 5-document corpus by hand. In "I love cats": TF of every word is 1/3; "cats" appears in 2 of 5 documents (IDF 0.916) while "i" and "love" appear in 3 (IDF 0.511), so TF-IDF ranks **cats 0.305 > i = love = 0.170**. scikit-learn's `TfidfVectorizer` gives different numbers (raw counts × smoothed IDF, then each row scaled to unit length): for the same document `cats 0.648, i 0.538, love 0.538` — the same ranking.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+TF-IDF is how you skim: you notice words that are frequent *in this article* but unusual *in general*. "The" is everywhere, so you ignore it; "photosynthesis" mentioned five times tells you what the article is about.
+</TabItem>
+<TabItem label="🏭 Production">
+- Use BM25 (Elasticsearch/OpenSearch, Lucene, `rank_bm25`) for lexical retrieval; combine with dense embeddings for hybrid search.
+- TF-IDF + logistic regression is a strong, fast, interpretable baseline for text classification; always try it before a large model.
+- Watch the tokeniser: scikit-learn's default pattern drops single-letter tokens such as "I".
+</TabItem>
+<TabItem label="🎤 Interview">
+**"BoW vs TF-IDF?"** BoW counts words. TF-IDF multiplies a length-normalised count by log(N/df), so words common to every document go to 0 and distinctive words get high scores. **"Can TF-IDF tell that 'good' and 'great' are related?"** No: each word is its own independent dimension. That needs dense embeddings learned from context.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+corpus = ["I love cats", "I love dogs", "cats are animals", "dogs are animals", "I love animals"]
+vec = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b")       # keep one-letter words like "I"
+X = vec.fit_transform(corpus)
+print(vec.get_feature_names_out())
+print(X.toarray()[0].round(3))                              # "I love cats"
+```
+
+Expected output: `['animals' 'are' 'cats' 'dogs' 'i' 'love']` and `[0. 0. 0.648 0. 0.538 0.538]`.
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Comparing TF-IDF numbers across libraries">
+Raw vs normalised TF, plain vs smoothed IDF, and row normalisation all differ between implementations. Compare rankings, not raw values.
+</Callout>
+
+<Callout variant="gotcha" title="Expecting semantic matches">
+TF-IDF retrieval misses paraphrases ("car" vs "automobile"). Pair it with dense retrieval when meaning matters.
+</Callout>

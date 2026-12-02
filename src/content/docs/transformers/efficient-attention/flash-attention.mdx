@@ -1,0 +1,288 @@
+---
+title: FlashAttention (1, 2, 3) and Flash-Decoding
+description: Exact attention computed tile by tile in on-chip SRAM so the N×N score matrix never touches GPU memory — the memory hierarchy, online softmax with a worked example, what FA2 and FA3 changed, and Flash-Decoding for long KV caches.
+tags: [transformers, attention, gpu, inference, training]
+level: advanced
+prerequisites: [transformers/attention/scaled-dot-product-attention, foundations/building-blocks/softmax]
+related: [transformers/efficient-attention/kv-cache, transformers/attention/attention-masking, transformers/position/alibi, foundations/numerics/floating-point-formats]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 4
+tldr:
+  - "Standard attention writes the $N\\times N$ scores and weights to HBM and reads them back: memory traffic, not FLOPs, is the bottleneck (32K tokens × 32 heads = 69 GB of scores per layer)."
+  - "FlashAttention tiles Q, K, V into SRAM-sized blocks and uses **online softmax** (running max $m$, running sum $\\ell$, running output $O$, rescaled by $e^{m_{old}-m_{new}}$) so the score matrix is never stored."
+  - "Result: **exact** attention (same math, tiny floating-point differences), $O(N)$ extra memory, HBM traffic $\\Theta(N^2d^2/M)$ instead of $\\Theta(N^2)$, and 2–4× faster; the backward pass recomputes scores instead of storing them."
+  - "FA2: Q-outer loop, fewer non-matmul FLOPs, split-Q warps, parallel over sequence: 50–73% of A100 peak. FA3 (H100): async TMA, warp specialisation, FP8: up to 75% of peak, 1.5–2× FA2."
+  - "Decode has one query, so **Flash-Decoding** splits the KV cache across blocks and merges partial softmaxes with the same rescaling rule."
+key_formulas:
+  - label: Online softmax update for a new block j
+    tex: 'm_j=\max(m_{j-1},\max s_j),\quad \ell_j=e^{m_{j-1}-m_j}\ell_{j-1}+\textstyle\sum e^{s_j-m_j},\quad O_j=e^{m_{j-1}-m_j}O_{j-1}+e^{s_j-m_j}V_j'
+  - label: Final output
+    tex: 'o=O_T/\ell_T'
+  - label: HBM accesses (Dao et al. 2022, Thm 2)
+    tex: '\text{standard: }\Theta(Nd+N^2)\qquad\text{Flash: }\Theta\!\left(\frac{N^2d^2}{M}\right)'
+quick_gotchas:
+  - "FlashAttention reduces memory traffic and memory use, not FLOPs; it is still quadratic compute."
+  - "Not bitwise identical to standard attention (different summation order); differences are at floating-point rounding level."
+  - "Arbitrary additive bias tensors and very large head dims (e.g. MLA's 576) need other kernels."
+coverage:
+  covered: [definition, motivation, math, code, cost, tradeoffs, production, interview]
+  added: [visual, failure-modes]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_3_2.md (all)
+  - Fine_Tuning/11_Inference_Optimization/Lesson_11_6.md (all)
+  - llm_basic/04_attention.ipynb § Flash Attention (memory hierarchy, parallel execution, online softmax proof and numerical walkthrough, positional embeddings, FA1/2/3)
+references:
+  - title: Dao et al. (2022). FlashAttention — Fast and Memory-Efficient Exact Attention with IO-Awareness
+    url: https://arxiv.org/abs/2205.14135
+  - title: Dao (2023). FlashAttention-2 — Faster Attention with Better Parallelism and Work Partitioning
+    url: https://arxiv.org/abs/2307.08691
+  - title: Shah et al. (2024). FlashAttention-3 — Fast and Accurate Attention with Asynchrony and Low-precision
+    url: https://arxiv.org/abs/2407.08608
+  - title: Dao, Haziza, Massa & Sizov (2023). Flash-Decoding for long-context inference
+    url: https://pytorch.org/blog/flash-decoding/
+  - title: Milakov & Gimelshein (2018). Online normalizer calculation for softmax
+    url: https://arxiv.org/abs/1805.02867
+practice:
+  recall:
+    - q: Why is standard attention slow on GPUs even though the math is simple?
+      a: "It materialises the N×N scores and weights in HBM: write S, read S for softmax, write P, read P for P·V. These element-wise steps move far more bytes than they compute on, so the GPU waits on HBM bandwidth (~2 TB/s) instead of using its compute (~312 TFLOPS on A100)."
+    - q: Walk through online softmax.
+      a: "Keep a running max m, running sum ℓ and running unnormalised output O per query. For each new block of keys: compute scores, set m_new = max(m_old, block max), rescale ℓ and O by e^(m_old − m_new), add the block's e^(s − m_new) to ℓ and e^(s − m_new)·V to O. After the last block output = O/ℓ. It is exact."
+    - q: How does FlashAttention handle the backward pass?
+      a: "It stores only the output and the per-row softmax statistics (m, ℓ, i.e. the log-sum-exp), not the N×N matrix, and recomputes scores tile by tile during the backward pass. The extra FLOPs are cheaper than the HBM traffic saved, so even the backward pass gets faster."
+    - q: What changed in FlashAttention-2?
+      a: "Loop order (Q blocks outer, K/V inner, so each output block is written once), fewer non-matmul FLOPs (defer the final division, cheaper rescaling), parallelism over the sequence length as well as batch and heads, and split-Q work partitioning across warps to avoid shared-memory communication. 50–73% of A100 peak, ~2× FA1."
+  grill:
+    - q: Does FlashAttention make attention O(N) in time?
+      a: "No. FLOPs are unchanged, still O(N²d). What changes is extra memory (O(N) instead of O(N²)) and HBM traffic (Θ(N²d²/M) instead of Θ(Nd + N²)), which for d = 64–128 and M ≈ 100K elements is several times to ~25× fewer accesses. It is faster because attention was bandwidth-bound."
+    - q: Why does decode need Flash-Decoding?
+      a: "FlashAttention parallelises over batch, heads and query blocks. In decode there is one query per sequence, so with small batches most SMs sit idle while one block streams the long KV cache. Flash-Decoding splits the KV sequence into chunks processed in parallel, each producing (m, ℓ, O), then merges them with the online-softmax rule."
+    - q: How do RoPE and ALiBi interact with FlashAttention?
+      a: "RoPE is applied to Q and K before the kernel, so the kernel needs nothing extra. ALiBi's bias depends on positions, so it is computed inside the kernel from tile indices and per-head slopes; FlashAttention-2 supports this natively since v2.4. Arbitrary learned bias tensors (T5-style) are not supported efficiently."
+  runit:
+    - prompt: "Online softmax over the row [2, 4, 1, 5] split into blocks [2, 4] and [1, 5]. After merging, what is the final weight on the score 4? (4 decimals)"
+      code: |
+        import numpy as np
+        blocks = [np.array([2.0, 4.0]), np.array([1.0, 5.0])]
+        m, l, num = -np.inf, 0.0, []
+        for b in blocks:
+            m_new = max(m, b.max())
+            scale = np.exp(m - m_new)              # rescale everything seen so far
+            l = l * scale + np.exp(b - m_new).sum()
+            num = [x * scale for x in num] + list(np.exp(b - m_new))
+            m = m_new
+        w = np.array(num) / l
+        print(w.round(4), "| standard:", (np.exp([2, 4, 1, 5]) / np.exp([2, 4, 1, 5]).sum()).round(4))
+        print(round(w[1], 4))
+      answer: 0.2562
+      tolerance: 0.0002
+      explain: "Block 1 gives m = 4, ℓ = 1.1353. Block 2 raises the max to 5, so block 1's terms are scaled by e^(−1) = 0.3679: ℓ = 0.4177 + 1.0183 = 1.4360. Weight on 4 = e^(−1)/1.4360 = 0.2562, the same as a normal softmax."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the FlashAttention lesson, the inference lesson and the notebook's walkthrough; resolved the IO-complexity contradiction; corrected 'bitwise identical', the O(N) traffic claim and the unsourced speed table; verified the tiled algorithm and worked example in NumPy.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Attention](/transformers/attention/scaled-dot-product-attention/) is a few matrix multiplies and a softmax, yet the naive implementation runs far below the GPU's capability. The reason is **where the data lives**.
+
+| Memory | Size (A100) | Bandwidth |
+| --- | --- | --- |
+| Registers + SRAM (on-chip, per SM) | ~256 KB + ~192 KB, ~20 MB total | ~19 TB/s |
+| HBM (the "GPU memory") | 40–80 GB | ~1.5–2 TB/s |
+| CPU DRAM (over PCIe/NVLink) | Hundreds of GB | 50–600 GB/s |
+
+Standard attention computes the $N\times N$ scores in SRAM, but they do not fit there, so it writes them to HBM, reads them back for the softmax, writes the weights, and reads them again to multiply by $V$. For $N=32{,}768$ and 32 heads in FP16, one layer's score matrix is about **69 GB**. These steps do very little arithmetic per byte moved, so the GPU spends most of its time waiting on HBM.
+
+## The key idea
+
+Never store the score matrix. Split $Q$ into row blocks and $K, V$ into column blocks small enough for SRAM. For each block of queries, stream the key/value blocks through SRAM one at a time and accumulate the output, keeping only a few running numbers per query. The obstacle is the softmax, which needs the maximum and the sum over **all** keys; **online softmax** removes it.
+
+## How it works
+
+### Online softmax
+
+For one query, process the keys in blocks $j=1..T$ while keeping a running max $m$, a running sum $\ell$ and a running unnormalised output $O$:
+
+$$
+m_j=\max(m_{j-1},\max s_j),\qquad \ell_j=e^{m_{j-1}-m_j}\,\ell_{j-1}+\sum e^{s_j-m_j},\qquad O_j=e^{m_{j-1}-m_j}\,O_{j-1}+e^{s_j-m_j}V_j
+$$
+
+Start with $m_0=-\infty$, $\ell_0=0$, $O_0=0$, and at the end output $O_T/\ell_T$. Earlier terms were computed relative to the old maximum; multiplying them by $e^{m_{old}-m_{new}}$ re-expresses them relative to the new maximum. The result is **exactly** the softmax-weighted sum.
+
+<Stepper
+	title="Online softmax on the scores [2, 4, 1, 5] (from my notebook)"
+	steps={[
+		{ title: 'Block 1: [2, 4]', body: 'm = 4. ℓ = e^(2−4) + e^(4−4) = 0.1353 + 1 = 1.1353. Unnormalised terms [0.1353, 1].' },
+		{ title: 'Block 2: [1, 5]', body: 'Local max 5, local sum e^(−4) + 1 = 1.0183, terms [0.0183, 1].' },
+		{ title: 'Merge', body: 'New max m = 5. Block 1 was relative to 4, so scale it by e^(4−5) = 0.3679: ℓ = 1.1353 × 0.3679 + 1.0183 = 1.4360; terms [0.0498, 0.3679, 0.0183, 1].' },
+		{ title: 'Normalise', body: 'Divide by 1.4360: [0.0347, 0.2562, 0.0128, 0.6964]. A one-pass softmax over all four scores gives exactly the same numbers.' },
+	]}
+/>
+
+<Added>
+Checked in NumPy: a tiled implementation (blocks of 32 keys) of attention on 256 random tokens matches the standard computation to within $3\times10^{-16}$.
+</Added>
+
+### FlashAttention-1 (Dao et al. 2022)
+
+- **Tiling:** load blocks of $K, V$ (and $Q$) into SRAM, compute that tile's scores, update $m$, $\ell$, $O$, never write scores to HBM.
+- **Recomputation:** the backward pass needs the attention weights. Instead of storing them ($O(N^2)$), FlashAttention stores only the output and the per-row log-sum-exp and recomputes the scores tile by tile. More FLOPs, far less memory traffic, and faster overall.
+- **Result:** exact attention, $O(N)$ extra memory, 2–4× faster than standard attention (3× end-to-end on GPT-2 training in the paper), and long contexts that previously ran out of memory.
+
+**HBM traffic.** Standard attention needs $\Theta(Nd+N^2)$ HBM accesses; FlashAttention needs $\Theta(N^2d^2/M)$ for SRAM size $M$. With $d=64$–128 and $M\approx100$K elements, $d^2/M$ is 0.04–0.16: 6–25× fewer accesses.
+
+<Callout variant="conflict" title="Is FlashAttention's memory traffic O(N·d) or O(N²d²/M)?">
+My lesson first states "Total IO: O(N × d) — no N² term!" and then "Formally: O(N² d² / M)"; my inference lesson says "HBM traffic drops from O(N²) to O(N)". The second statement is the paper's theorem: each query block must still meet every key block, so traffic remains **quadratic in $N$**, but the factor $d^2/M$ is much smaller than 1. What is linear in $N$ is the **extra memory** (no stored score matrix). The paper also proves no exact algorithm can do asymptotically better for all $M$ in that range.
+</Callout>
+
+<Callout variant="corrected" title="Exact, but not bitwise identical" source="Dao et al. (2022); floating-point arithmetic">
+My notebook says FlashAttention's output "is bitwise identical to the output of a standard PyTorch attention". The algorithm is mathematically exact, but it adds terms in a different order (and FA3 can use FP8), so results differ at the level of floating-point rounding, as they do between any two implementations. Tests should compare with a tolerance.
+</Callout>
+
+### FlashAttention-2 (Dao 2023)
+
+| Change | Why it helps |
+| --- | --- |
+| Loop order: Q blocks **outer**, K/V blocks **inner** | Each output block stays in SRAM and is written once |
+| Fewer non-matmul FLOPs: rescale less often, divide by $\ell$ only at the end | On A100, matmuls run at 312 TFLOPS but other FP32 ops at ~19.5 (16× slower) |
+| Parallelise over sequence length too (not just batch × heads) | Keeps SMs busy for long sequences with small batches |
+| Split-Q across warps (FA1 split K/V, needing shared-memory exchange) | Less synchronisation between warps |
+| Skip fully masked tiles under a causal mask | Causal attention costs about half |
+
+Result: about 2× FA1, reaching 50–73% of the A100's theoretical peak.
+
+### FlashAttention-3 (Shah et al. 2024)
+
+Built for H100 (Hopper):
+
+- **Asynchrony:** the Tensor Memory Accelerator (TMA) loads the next tiles while the tensor cores work on the current ones; **warp specialisation** splits warps into producers (loading) and consumers (computing).
+- **Overlap softmax with matmul:** "ping-pong" scheduling between warpgroups hides the slow exponentials behind matrix multiplies.
+- **FP8:** with block quantisation and incoherent processing (a Hadamard rotation that spreads outliers), reaching about 1.2 PFLOPS with lower error than naive FP8.
+
+Result: up to ~740 TFLOPS in FP16 (75% of H100 peak), 1.5–2× FA2.
+
+### Flash-Decoding (Dao, Haziza, Massa, Sizov 2023)
+
+During decode there is **one query** per sequence. FlashAttention's parallelism over query blocks has nothing to split, so at small batch sizes most of the GPU idles while one block streams a long KV cache. Flash-Decoding splits the **keys/values** into chunks processed in parallel, each producing $(m_s,\ell_s,O_s)$, then merges them with the same rule:
+
+$$
+m=\max_s m_s,\qquad \ell=\sum_s e^{m_s-m}\ell_s,\qquad o=\frac{\sum_s e^{m_s-m}O_s}{\ell}
+$$
+
+The published benchmark reports up to 8× faster decoding at very long context.
+
+<Mermaid
+	client:visible
+	caption="Flash-Decoding: split the KV cache, compute partial softmaxes in parallel, merge exactly."
+	chart={`flowchart LR
+    q["1 query"] --> A1["Block 1: K,V[0:N/4] → (m₁, ℓ₁, O₁)"]
+    q --> A2["Block 2: K,V[N/4:N/2] → (m₂, ℓ₂, O₂)"]
+    q --> A3["Block 3 …"]
+    q --> A4["Block 4 …"]
+    A1 --> R["Merge with rescaling → exact output"]
+    A2 --> R
+    A3 --> R
+    A4 --> R`}
+/>
+
+### Positional encodings
+
+- [RoPE](/transformers/position/rope/) is applied to $Q$ and $K$ **before** the kernel; nothing changes inside.
+- [ALiBi](/transformers/position/alibi/) is added **inside** the kernel from the tile's position indices and a per-head slope (FlashAttention-2 ≥ 2.4).
+- Causal, sliding-window and document masks are handled by index arithmetic, skipping fully masked tiles.
+
+## A worked example: memory at 8K tokens
+
+LLaMA-2-7B (32 heads), sequence 8,192, FP16:
+
+- Standard attention: scores per layer $8{,}192^2\times32\times2$ bytes ≈ **4.3 GB**, and training keeps the weights of every layer for the backward pass (32 layers ≈ 137 GB without checkpointing).
+- FlashAttention: per layer it keeps the output and two numbers per row and head, a few MB.
+
+<Calculator
+	client:visible
+	title="Score matrix vs FlashAttention memory (one layer, batch 1, FP16)"
+	inputs={[
+		{ id: 'N', label: 'Sequence length N', min: 512, max: 1048576, value: 32768, log: true },
+		{ id: 'h', label: 'Heads', min: 1, max: 128, value: 32 },
+		{ id: 'd', label: 'Head dim', min: 32, max: 256, step: 32, value: 128 },
+	]}
+	outputs={[
+		{ label: 'Materialised scores h·N² (FP16)', expr: 'h*N*N*2', format: 'bytes', main: true },
+		{ label: 'FlashAttention extra: output + softmax stats', expr: 'h*N*(d*2 + 8)', format: 'bytes' },
+		{ label: 'HBM-access ratio d²/M (M = 100K)', expr: 'd*d/100000', format: 'fixed' },
+	]}
+	caption="At 32K tokens and 32 heads the scores alone are 69 GB per layer; FlashAttention needs about 280 MB for the output and statistics."
+/>
+
+<Callout variant="verify" title="Speed-up tables in my inference notes">
+My inference lesson lists speed-ups such as "FlashAttention-3: 8–12× vs baseline", "N = 32,768: ~15× faster" and peak-memory figures (~18 GB vs ~2 GB at 8K). I could not find these numbers in the papers and they do not match the arithmetic above (one layer's scores at 8K are already 4.3 GB). The published figures are: FA1 2–4× vs standard attention (3× end-to-end GPT-2); FA2 ~2× FA1; FA3 1.5–2× FA2; speed-ups grow with sequence length. Measure on your own hardware and shapes.
+</Callout>
+
+## Code
+
+```python
+import torch
+import torch.nn.functional as F
+
+q = torch.randn(1, 32, 8192, 128, device="cuda", dtype=torch.bfloat16)
+k, v = torch.randn_like(q), torch.randn_like(q)
+
+# PyTorch picks a fused kernel (FlashAttention / memory-efficient) automatically:
+out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+# Hugging Face models:
+# AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.bfloat16,
+#                                      attn_implementation="flash_attention_2")   # or "sdpa"
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Cooking from a recipe book on a high shelf (HBM) at a tiny counter (SRAM). The naive cook carries every intermediate bowl back to the shelf and fetches it again. The Flash cook brings a few ingredients at a time, keeps a running tally on a sticky note ($m$, $\ell$, $O$), and never shelves an intermediate.
+</TabItem>
+<TabItem label="💾 Cost">
+Same FLOPs (plus the backward recomputation), $O(N)$ extra memory, and HBM traffic reduced by roughly $M/d^2$. Because attention was bandwidth-bound, fewer bytes means faster. Compute remains quadratic, so very long contexts still need sparse or linear attention.
+</TabItem>
+<TabItem label="🏭 Production">
+- Default in PyTorch SDPA, Hugging Face (`sdpa`, `flash_attention_2`), vLLM, TGI, and training frameworks (Axolotl, Unsloth, LLaMA-Factory).
+- Supports causal, sliding-window, ALiBi, GQA/MQA, variable-length (packed) batches and paged KV caches; head dims up to 256.
+- Hardware: FA2 for Ampere/Ada/Hopper; FA3 for Hopper; vendor or Triton kernels elsewhere. MLA uses FlashMLA.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why is FlashAttention faster?"** Attention is memory-bound; tiling plus online softmax avoids writing the $N\times N$ matrices to HBM. **"Is it approximate?"** No, exact. **"Complexity?"** Same FLOPs; $O(N)$ memory; $\Theta(N^2d^2/M)$ HBM accesses. **"FA2 vs FA1?"** Loop order, fewer non-matmul FLOPs, sequence parallelism, split-Q.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Standard | FlashAttention-2/3 | Sparse / linear attention |
+| --- | --- | --- | --- |
+| Result | Exact | Exact | Approximate |
+| FLOPs | $O(N^2d)$ | $O(N^2d)$ (+ recompute in backward) | Sub-quadratic |
+| Extra memory | $O(N^2)$ | $O(N)$ | Depends |
+| HBM traffic | $\Theta(Nd+N^2)$ | $\Theta(N^2d^2/M)$ | Lower |
+| Needs | Any framework | Custom kernels | Custom kernels + retraining |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Silently falling back to the slow path">
+PyTorch SDPA chooses a backend from dtype, head dim, mask type and hardware. FP32 inputs, an arbitrary float mask, or an unsupported head size can make it fall back to the math kernel with $O(N^2)$ memory. Use BF16/FP16, `is_causal=True` instead of an explicit mask, and check the selected backend when memory explodes.
+</Callout>
+
+<Callout variant="gotcha" title="Output attentions">
+Requesting attention weights (`output_attentions=True`) forces materialising the $N\times N$ matrix, so libraries switch to the eager path. Diagnostics should use a small batch.
+</Callout>

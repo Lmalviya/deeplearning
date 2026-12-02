@@ -1,0 +1,202 @@
+---
+title: Dropout
+description: Randomly zero activations during training so units cannot co-adapt — an implicit ensemble of sub-networks. Inverted dropout, typical rates, and why LLM pretraining often turns it off.
+tags: [regularization, training]
+level: beginner
+prerequisites: [foundations/regularization/bias-variance]
+related: [foundations/regularization/overfitting-underfitting, foundations/regularization/early-stopping, fine-tuning/peft/lora, foundations/normalization/batch-norm]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 3
+tldr:
+  - "During training, zero each activation with probability $p$; at test time use the whole network."
+  - "Why it works: an implicit **ensemble** of $2^n$ sub-networks, and no unit can rely on a specific partner (**no co-adaptation**)."
+  - "**Inverted dropout** (PyTorch): scale survivors by $1/(1-p)$ during training so the expected activation is unchanged and inference needs no correction."
+  - "Typical p: 0.5 for big fully-connected layers, 0.1 in classic Transformers (attention, residual, embeddings), `lora_dropout` 0.05–0.1. Large LLM pretraining often uses 0."
+  - "Too high → slow training, high loss floor. Too low → overfitting gap. Leaving it on at evaluation silently degrades metrics."
+key_formulas:
+  - label: Inverted dropout
+    tex: '\tilde a=\frac{m\odot a}{1-p},\quad m_i\sim\mathrm{Bernoulli}(1-p)\ \Rightarrow\ \mathbb E[\tilde a]=a'
+quick_gotchas:
+  - "model.eval() turns dropout off; forgetting it makes validation look worse and outputs random."
+  - "Training loss is always best at dropout 0 — choose p on validation loss."
+  - "Different places (attention weights, residual, embeddings, LoRA input) can want different rates."
+coverage:
+  covered: [definition, motivation, intuition, math, code, failure-modes, interview, tradeoffs]
+  added: [visual, production]
+  thin: []
+sources:
+  - re/Regularization/Chapter_1.md § 5 Dropout, § 6 Inverted dropout, § 9 (interview questions)
+  - Issues_and_Debugging/04_regularization.md § D3 Dropout misconfiguration
+references:
+  - title: Srivastava et al. (2014). Dropout — A Simple Way to Prevent Neural Networks from Overfitting
+    url: https://jmlr.org/papers/v15/srivastava14a.html
+  - title: Vaswani et al. (2017). Attention Is All You Need (P_drop = 0.1)
+    url: https://arxiv.org/abs/1706.03762
+  - title: Biderman et al. (2023). Pythia (no dropout in pretraining)
+    url: https://arxiv.org/abs/2304.01373
+practice:
+  recall:
+    - q: What does dropout do during training and at test time?
+      a: "Training: each activation is zeroed independently with probability p, so each forward pass uses a random sub-network. Test: dropout is off and the full network is used, approximating the average of all those sub-networks."
+    - q: Give the two explanations of why dropout regularises.
+      a: "Ensemble: with n units there are 2ⁿ sub-networks sharing weights, and the full network approximates their average. Co-adaptation: no unit can rely on a particular other unit being present, so each must be useful on its own."
+    - q: What is inverted dropout and why is it preferred?
+      a: "Scale the surviving activations by 1/(1 − p) during training so their expected value equals the no-dropout value. Then inference needs no scaling and runs the same code as a model without dropout. PyTorch's nn.Dropout does this."
+    - q: How do you tell dropout is too high or too low?
+      a: "Too high: training loss falls unusually slowly or plateaus high. Too low or absent: a growing train/validation gap. Sweep p (0, 0.1, 0.3, 0.5) and pick by validation loss."
+  grill:
+    - q: Why do many LLM pretraining runs use dropout 0?
+      a: "They see each token about once, so there is little opportunity to memorise and overfitting is not the bottleneck; dropout would just slow learning and waste capacity. Regularisation comes from data scale and weight decay. Dropout returns in fine-tuning on small datasets (e.g. lora_dropout)."
+  breakit:
+    - title: Validation accuracy swings between identical evaluations
+      symptoms: "Evaluating the same checkpoint twice on the same validation set gives accuracies of 81.2% and 79.6%; both are lower than expected from the training curve."
+      postmortem: "The evaluation loop never called model.eval(), so dropout stayed active: predictions were random and degraded. It looked like a training problem, but it was an evaluation-mode bug. Call model.eval() (and torch.inference_mode()) for evaluation; repeated evaluations should be identical."
+      root_cause: Dropout left on during evaluation.
+  runit:
+    - prompt: "Inverted dropout with p = 0.3 on an activation of 2.0. Average the output over 1,000,000 random masks: what do you get?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        p, a = 0.3, 2.0
+        mask = rng.random(1_000_000) > p            # keep with probability 0.7
+        out = mask * a / (1 - p)
+        print("kept value:", round(a / (1 - p), 4), " variance:", round(out.var(), 3))
+        print(round(out.mean(), 3))
+      answer: 2.0
+      tolerance: 0.01
+      explain: "Survivors become 2.0 / 0.7 = 2.857, kept 70% of the time, so the mean is 0.7 × 2.857 = 2.0: the expectation is unchanged, which is the point of the 1/(1 − p) scaling. The variance a²·p/(1 − p) = 1.71 is the noise dropout injects."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the dropout and inverted-dropout sections with debugging D3; added LLM practice (dropout 0 in pretraining, lora_dropout), the expectation demo and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A large network can fit its training set in fragile ways: unit A learns to correct unit B's mistakes, unit C only works when A and B are both present, and together they memorise quirks of the training data. Penalising weight size ([L1/L2](/foundations/regularization/l1-l2-elastic-net/)) does not directly stop this kind of brittle co-operation.
+
+## The key idea
+
+During training, **randomly switch units off**. Each forward pass zeroes every activation independently with probability $p$, so every step trains a different random sub-network. No unit can depend on a particular partner, so each must learn features that are useful on their own. At test time all units are on, and the full network behaves like the average of the many sub-networks seen during training.
+
+## How it works
+
+```
+Normal:        Input → [n1, n2, n3, n4, n5] → Output
+Dropout p=0.5: Input → [n1,  0, n3,  0, n5] → Output   (pass 1)
+               Input → [ 0, n2,  0, n4, n5] → Output   (pass 2)
+```
+
+**Two views of why it works.** *Ensemble:* with $n$ units there are $2^n$ possible sub-networks, all sharing weights; the full network at test time approximates averaging all of them, an ensemble without the cost of training separate models. *No co-adaptation:* because any partner may vanish, units cannot form fragile coalitions.
+
+### Train/test mismatch and inverted dropout
+
+At test time all units are active. If a unit was kept only with probability $1-p$ during training, the next layer saw, on average, $(1-p)$ times the activation it sees at test time. Something must correct that mismatch.
+
+- **Standard dropout** multiplies activations by $(1-p)$ at test time. Test code then differs from training code, which invites deployment bugs.
+- **Inverted dropout** scales the survivors **up** by $1/(1-p)$ during training and does nothing at test time:
+
+$$
+\tilde a=\frac{m\odot a}{1-p},\qquad m_i\sim\mathrm{Bernoulli}(1-p),\qquad \mathbb E[\tilde a]=(1-p)\cdot\frac{a}{1-p}+p\cdot0=a
+$$
+
+PyTorch's `nn.Dropout` is inverted dropout, so inference code is identical to a model without dropout.
+
+<Calculator
+	client:visible
+	title="What inverted dropout does to one activation"
+	inputs={[
+		{ id: 'a', label: 'Activation a', min: 0.5, max: 5, step: 0.1, value: 2 },
+		{ id: 'p', label: 'Drop probability p', min: 0, max: 0.9, step: 0.05, value: 0.3 },
+	]}
+	outputs={[
+		{ label: 'Value when kept', expr: 'a/(1-p)', digits: 3 },
+		{ label: 'Probability kept', expr: '1-p', digits: 2 },
+		{ label: 'Expected value', expr: '(1-p)*a/(1-p)', digits: 3, main: true },
+		{ label: 'Injected variance a²·p/(1−p)', expr: 'a*a*p/(1-p)', digits: 3 },
+	]}
+	caption="The mean is always the original activation; only the noise grows with p. At p = 0.9 the variance is 9a²: training becomes very noisy, which is why high rates slow learning."
+/>
+
+### Where and how much
+
+- **Fully-connected layers:** classic CNN heads used $p=0.5$ on big dense layers.
+- **Convolutional layers:** plain dropout is less effective because neighbouring pixels are correlated; spatial dropout (whole channels) or BatchNorm are used instead.
+- **Transformers:** $p=0.1$ on attention weights, on residual sub-layer outputs and on embeddings in the original Transformer and BERT.
+- **Placement:** usually after the activation function.
+
+<Added>
+**Modern LLM practice.** Large pretraining runs often use **dropout 0** (for example Pythia and OLMo): the model sees each token roughly once, so memorisation is not the bottleneck and dropout only slows learning. Dropout comes back in **fine-tuning** on small datasets: `lora_dropout` of 0.05–0.1 on the LoRA input is common ([LoRA](/fine-tuning/peft/lora/)), and classifier heads still use it.
+</Added>
+
+### Diagnosing a bad rate
+
+<Mermaid
+	client:visible
+	caption="From my debugging notes."
+	chart={`flowchart TD
+    A["Suspect dropout<br/>misconfiguration"] --> B{"Training loss unusually<br/>slow or high floor?"}
+    B -- Yes --> C["Lower dropout.<br/>Training loss improves?"]
+    C -- Yes --> D["Dropout too high"]
+    B -- "No, but a train–val gap" --> E["Add / raise dropout.<br/>Gap narrows?"]
+    E -- Yes --> F["Dropout too low / absent"]`}
+/>
+
+**Confirming experiment.** Sweep $p$ (0, 0.1, 0.3, 0.5) with everything else fixed and plot training loss and the train/validation gap for each. Choose by **validation** loss: training loss always looks best at $p=0$. Tune per location (attention, feed-forward, embeddings) rather than one global value.
+
+<Callout variant="gotcha" title="Dropout left on during evaluation">
+Without `model.eval()`, dropout keeps zeroing activations at evaluation time: metrics drop and vary between runs, which looks like a training problem. Confirm evaluation mode before adjusting the training rate.
+</Callout>
+
+## A worked example
+
+Activation $a=2.0$, $p=0.3$. With inverted dropout the unit outputs $2.0/0.7=2.857$ with probability 0.7 and 0 otherwise. Its average is $0.7\times2.857=2.0$, the same as without dropout, so the next layer sees the right scale on average and at test time. The price is noise: the variance $a^2p/(1-p)=1.71$, which is the regularising signal.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A team where random members are absent each day: nobody can be the only person who knows how to do a task, so knowledge spreads and the team becomes robust. On the final day (test time) everyone turns up.
+</TabItem>
+<TabItem label="🏭 Production">
+- Hugging Face configs: `attention_dropout`, `hidden_dropout` / `resid_pdrop`, `embd_pdrop`; many LLM configs set them to 0.0.
+- PEFT: `LoraConfig(lora_dropout=0.05)`.
+- Monte Carlo dropout (keeping dropout on at inference and averaging several passes) is a cheap uncertainty estimate, done deliberately, never by accident.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What does dropout do at train vs test time?"** Training: each activation is zeroed with probability p and survivors are scaled by 1/(1 − p) (inverted dropout), so each pass trains a random sub-network. Test: off, full network, no scaling needed; it approximates the ensemble average.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+drop = torch.nn.Dropout(p=0.3)
+x = torch.full((8,), 2.0)
+drop.train()
+print(drop(x))            # zeros and 2.857s
+drop.eval()
+print(drop(x))            # unchanged 2.0s: no scaling at inference
+```
+
+Expected output: in training mode a mix of `0.0000` and `2.8571`; in eval mode all `2.0`.
+
+## Trade-offs and comparisons
+
+| Regulariser | Acts on | Cost | Typical use |
+| --- | --- | --- | --- |
+| Dropout | Activations (random masks) | Slower convergence, noise | Dense layers, small-data fine-tuning |
+| L2 / weight decay | Weight size | One extra term | Almost everywhere |
+| Early stopping | Training length | A validation set | Almost everywhere |
+| Data augmentation | Inputs | Data pipeline work | Vision, audio, some text |

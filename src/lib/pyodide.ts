@@ -7,6 +7,7 @@ const INDEX_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
 
 export interface PyodideLike {
 	loadPackage(names: string | string[]): Promise<unknown>;
+	loadPackagesFromImports(code: string): Promise<unknown>;
 	runPythonAsync(code: string, options?: { globals?: unknown }): Promise<unknown>;
 	setStdout(opts: { batched: (s: string) => void }): void;
 	setStderr(opts: { batched: (s: string) => void }): void;
@@ -52,6 +53,12 @@ export function runPython(code: string): Promise<RunResult> {
 		let stderr = '';
 		py.setStdout({ batched: (s) => (stdout += s + '\n') });
 		py.setStderr({ batched: (s) => (stderr += s + '\n') });
+		// Load any Pyodide-provided packages the snippet imports (scipy, scikit-learn, …).
+		try {
+			await py.loadPackagesFromImports(code);
+		} catch {
+			/* unknown packages surface as a normal ImportError below */
+		}
 		const globals = py.globals.get('dict')();
 		const t0 = performance.now();
 		try {

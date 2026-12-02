@@ -1,0 +1,294 @@
+---
+title: AdamW and Decoupled Weight Decay
+description: Adam with weight decay applied directly to the weights instead of through the gradient — the default optimizer for Transformers — plus how to read weight-decay symptoms.
+tags: [optimization, regularization, training]
+level: intermediate
+prerequisites: [foundations/optimization/adam, foundations/regularization/l1-l2-elastic-net]
+related: [pretraining/hyperparameters/pretraining-hyperparameters, foundations/regularization/overfitting-underfitting, fine-tuning/hyperparameters/fine-tuning-hyperparameters]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 7
+sidebar:
+  order: 4
+tldr:
+  - "L2 regularisation adds $\\lambda\\theta$ to the gradient. In SGD that equals shrinking weights by $(1-\\eta\\lambda)$ each step: **weight decay**."
+  - "In Adam the added $\\lambda\\theta$ is divided by $\\sqrt{\\hat v}$, so parameters with large gradients are barely regularised and ones with tiny gradients are crushed."
+  - "**AdamW decouples** them: $\\theta\\leftarrow\\theta-\\eta\\big(\\hat m/(\\sqrt{\\hat v}+\\epsilon)+\\lambda\\theta\\big)$, with the decay term *outside* the adaptive scaling. Every weight shrinks at the same rate."
+  - "Typical λ: 0.1 for LLM pretraining, 0.01 for BERT-style and many fine-tunes; often 0 for biases and norm weights."
+  - "Diagnose λ from the **train–validation gap**: growing gap → too little decay; both losses high and flat → too much. Fix instability (spikes) before tuning λ."
+key_formulas:
+  - label: AdamW update (PyTorch form)
+    tex: '\theta_t=\theta_{t-1}-\eta\left(\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}+\lambda\,\theta_{t-1}\right)'
+  - label: Adam + L2 (what AdamW fixes)
+    tex: 'g_t\leftarrow g_t+\lambda\theta_{t-1}\ \Rightarrow\ \text{decay is divided by }\sqrt{\hat v_t}'
+quick_gotchas:
+  - "In PyTorch AdamW the decay is multiplied by the current learning rate, so schedules and LR sweeps also change the effective decay."
+  - "torch.optim.Adam(weight_decay=…) is L2, not decoupled; use torch.optim.AdamW."
+  - "Copying λ from an unrelated task or data scale without re-sweeping is a common silent mistake."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual, intuition, cost, production]
+  thin: []
+sources:
+  - re/Optimizer/Chapter_1.md § 7 AdamW, § 9–10
+  - LLM_Training/Chapter_04/lesson_01.md § 2–5 (hyperparameter list, AdamW update, worked step, config)
+  - LLM_Training/Chapter_04/lesson_06.md § 2–4 (weight decay symptoms, combined LR/WD flow)
+  - Issues_and_Debugging/04_regularization.md § D4 Weight decay issues
+  - re/Regularization/Chapter_1.md § 2 L2 regularization (weight decay)
+references:
+  - title: Loshchilov & Hutter (2019). Decoupled Weight Decay Regularization
+    url: https://arxiv.org/abs/1711.05101
+  - title: PyTorch docs — torch.optim.AdamW
+    url: https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html
+  - title: Touvron et al. (2023). LLaMA (AdamW, β₂ = 0.95, weight decay 0.1)
+    url: https://arxiv.org/abs/2302.13971
+  - title: Devlin et al. (2019). BERT (weight decay 0.01)
+    url: https://arxiv.org/abs/1810.04805
+practice:
+  recall:
+    - q: What does 'decoupled' mean in decoupled weight decay?
+      a: "The decay term λθ is applied directly to the weights, separately from the gradient-based Adam step, instead of being added to the gradient (L2). So it is not divided by √v̂ and shrinks every weight at the same relative rate."
+    - q: Why is L2 regularisation inside Adam broken?
+      a: "The L2 gradient λθ goes through Adam's adaptive scaling: it is divided by √v̂. Weights with large gradient history get very little decay, weights with tiny gradients get a lot. The regularisation strength becomes uneven and mostly weaker than intended."
+    - q: Write the AdamW update and point to each hyperparameter.
+      a: "$\\theta\\leftarrow\\theta-\\eta\\,(\\hat m/(\\sqrt{\\hat v}+\\epsilon)+\\lambda\\theta)$: η is the (scheduled) learning rate, β₁ and β₂ set m and v, ε the denominator floor, λ the weight decay, applied outside the adaptive fraction; g is the (clipped) gradient."
+    - q: How do you tell weight decay too low from too high?
+      a: "Too low: training loss keeps improving while validation loss plateaus or rises (growing gap). Too high: both training and validation loss are high and flat, or training loss falls very slowly from the start."
+  grill:
+    - q: Loss curve is smooth, no spikes, train and validation track closely, but final loss is worse than a published recipe at the same scale. Weight decay or LR?
+      a: "LR first. A small train/val gap is not the overfitting signature that points at weight decay; a smooth but underperforming curve is the classic 'learning rate too conservative' symptom. Compare with the reference LR for the scale and re-run higher."
+    - q: Spikes and a growing train/val gap appear in the same run. What do you fix first?
+      a: "The instability. Spiky, unstable training produces unreliable loss numbers, so any weight-decay diagnosis made from them is untrustworthy. Stabilise (LR, warmup, clipping, precision) first, then read the gap."
+    - q: Why exclude biases and LayerNorm weights from weight decay?
+      a: "Decay pulls parameters towards 0. For norm gains, 0 means switching the layer's output off, and biases do not add the kind of capacity weight decay is meant to limit. Excluding them is standard in BERT and most LLM recipes; the effect is usually small but it avoids pointless harm."
+  breakit:
+    - title: Copied weight decay over-regularises a small fine-tune
+      symptoms: "A team copies an LLM pretraining config (AdamW, λ = 0.1) to full fine-tuning on 3,000 examples for 10 epochs. Training loss stalls well above what a smaller run achieved, validation loss is similar to training loss, and outputs look generic."
+      postmortem: "Both curves high and flat with a small gap is the over-regularisation signature. With many epochs at a modest learning rate, decay keeps pulling the fine-tuned weights back towards zero, fighting the task signal. λ tuned for pretraining was never re-swept for this data scale. Sweep λ (e.g. 0, 0.01, 0.1) with everything else fixed and pick by validation loss; for small fine-tunes λ = 0–0.01 is common."
+      root_cause: Weight decay copied from an unrelated setup without re-tuning.
+  runit:
+    - prompt: "AdamW with η = 1e−3 and λ = 0.1, task gradient zero: what fraction of a weight is left after 1,000 steps (decoupled decay only)?"
+      code: |
+        import numpy as np
+        p, lr, wd, b1, b2, eps = 1.0, 1e-3, 0.1, 0.9, 0.999, 1e-8
+        m = v = 0.0
+        for t in range(1, 1001):
+            g = 0.0                                   # no gradient signal at all
+            p -= lr * wd * p                          # decoupled weight decay (AdamW)
+            m = b1 * m + (1 - b1) * g; v = b2 * v + (1 - b2) * g * g
+            p -= lr * (m / (1 - b1 ** t)) / (np.sqrt(v / (1 - b2 ** t)) + eps)
+        print("closed form (1 - lr*wd)^1000:", round((1 - lr * wd) ** 1000, 4))
+        print(round(p, 4))
+      answer: 0.9048
+      tolerance: 0.005
+      explain: "Each step multiplies the weight by (1 − ηλ) = 0.9999, so after 1,000 steps it is 0.9999¹⁰⁰⁰ ≈ e^(−0.1) ≈ 0.905, the same for every weight regardless of its gradient history."
+  explain:
+    prompt: Explain AdamW and why it replaced Adam with L2, in two minutes.
+    script: |
+      Weight decay shrinks every weight a little each step, pulling the model towards simpler solutions. In plain SGD that is identical to adding an L2 penalty, because the penalty's gradient, lambda times theta, is just added to the step.
+
+      Adam changes that. Adam divides every gradient by the square root of that parameter's running squared gradient. If you add the L2 term to the gradient, it gets divided too. So weights with large gradients are barely regularised, and weights with tiny gradients are decayed hard. The regularisation becomes uneven and mostly weaker than you asked for.
+
+      AdamW fixes this by decoupling: it does the normal Adam step on the task gradient, and separately subtracts learning rate times lambda times theta from each weight. Every weight shrinks at the same relative rate. It generalises better and became the default for Transformers. Typical lambda is 0.1 for LLM pretraining and around 0.01 for fine-tuning, usually not applied to biases and norm weights. To tune it, look at the gap between training and validation loss: a growing gap means more decay, both losses stuck high means less.
+changelog:
+  - date: 2026-12-01
+    summary: Merged five notes on AdamW and weight decay; corrected the 'penalty added to the loss' description and the worked step (bias correction at t = 100); added the L2-vs-decoupled experiment and parameter-group code.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Weight decay is the most common regulariser in deep learning: every step, shrink every weight a little towards zero, so the model prefers small weights and smoother functions unless the data strongly argues otherwise. In plain SGD it is implemented by adding an **L2 penalty** $\tfrac{\lambda}{2}\lVert\theta\rVert^2$ to the loss. Its gradient, $\lambda\theta$, is added to the task gradient:
+
+$$
+\theta\leftarrow\theta-\eta(g+\lambda\theta)=(1-\eta\lambda)\,\theta-\eta g
+$$
+
+The factor $(1-\eta\lambda)$ shrinks every weight by the same fraction each step, which is why "L2 regularisation" and "weight decay" are used as synonyms. For SGD they are the same thing. For [Adam](/foundations/optimization/adam/) they are not.
+
+## The key idea
+
+Adam divides every gradient by $\sqrt{\hat v}$, the typical size of that parameter's gradients. If the L2 term is added to the gradient, it gets divided too. **Decouple it**: do the Adam step on the task gradient alone, and apply weight decay to the weights separately. That is AdamW (Loshchilov & Hutter, 2019): the "W" stands for decoupled **W**eight decay.
+
+## How it works
+
+### Adam + L2: uneven regularisation
+
+With L2 folded into the gradient, the effective decay a parameter receives is roughly $\eta\lambda\theta/\sqrt{\hat v}$. So:
+
+- a weight with **large** gradients (big $\sqrt{\hat v}$) is barely regularised;
+- a weight with **tiny** gradients (small $\sqrt{\hat v}$) is decayed hard.
+
+That is close to the opposite of what you want: the parameters the data pushes hardest are the ones that most need a counterweight.
+
+### AdamW: the same pull on every weight
+
+$$
+\theta_t=\theta_{t-1}-\eta\left(\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}+\lambda\,\theta_{t-1}\right)
+$$
+
+The decay term $\lambda\theta$ sits **outside** the adaptive fraction, so every weight shrinks by the same factor $(1-\eta\lambda)$ per step, whatever its gradient history. In PyTorch's implementation the decay is multiplied by the current learning rate, so a learning-rate schedule also schedules the decay. (The original paper scales it by the schedule multiplier instead; the idea is the same.)
+
+<Callout variant="corrected" title="AdamW's weight decay is not a penalty added to the loss" source="Loshchilov & Hutter (2019)">
+My hyperparameter lesson describes weight decay as "an L2-style penalty added to the loss" and then, correctly, says AdamW applies it decoupled from the gradient. Those two statements contradict each other. In AdamW nothing is added to the loss: the decay is a separate shrinking step on the weights. Adding $\tfrac{\lambda}{2}\lVert\theta\rVert^2$ to the loss is exactly the L2 approach that AdamW replaces.
+</Callout>
+
+Here is the difference measured. Two weights both start at 1.0; one gets noisy task gradients of size ~1, the other of size ~0.001 (both with zero mean, so only regularisation should shrink them). After 1,000 steps at η = 1e−3, λ = 0.1:
+
+| Optimizer | Weight with large gradients | Weight with tiny gradients |
+| --- | --- | --- |
+| Adam + L2 (`Adam(weight_decay=0.1)`) | 0.92 | **0.26** |
+| AdamW (`AdamW(weight_decay=0.1)`) | 0.86 | 0.91 |
+| Intended: $(1-\eta\lambda)^{1000}$ | 0.905 | 0.905 |
+
+With Adam + L2, the quiet weight is crushed and the busy one is barely touched. AdamW decays both by close to the intended 0.905 (the busy weight also drifts a little from its noisy steps).
+
+<Calculator
+	client:visible
+	title="Effective per-step decay: Adam + L2 vs AdamW"
+	inputs={[
+		{ id: 'lr', label: 'Learning rate η', min: 0.00001, max: 0.001, step: 0.00001, value: 0.0001 },
+		{ id: 'wd', label: 'λ (weight decay)', min: 0, max: 0.3, step: 0.01, value: 0.1 },
+		{ id: 'g', label: "This weight's typical gradient size √v̂", min: 0.0001, max: 1, step: 0.0001, value: 0.01 },
+		{ id: 'th', label: 'Weight value θ', min: 0.01, max: 1, step: 0.01, value: 0.1 },
+	]}
+	outputs={[
+		{ label: 'AdamW shrink per step', expr: 'lr*wd*th', format: 'sci', digits: 2, main: true },
+		{ label: 'Adam + L2 shrink per step (≈ ηλθ/√v̂)', expr: 'lr*wd*th/g', format: 'sci', digits: 2 },
+		{ label: 'Ratio Adam+L2 / AdamW', expr: '1/g', format: 'x' },
+	]}
+	caption="Under Adam + L2, decay is inversely proportional to the weight's gradient size: a weight with √v̂ = 0.01 is decayed 100× harder than intended, one with √v̂ = 1 exactly as intended. (Approximation valid when the task gradient dominates v̂.)"
+/>
+
+### Every hyperparameter in one equation
+
+My hyperparameter lesson makes a good point: you should be able to write the update and put a finger on every knob.
+
+$$
+\begin{aligned}
+m_t&=\beta_1m_{t-1}+(1-\beta_1)g_t,\qquad v_t=\beta_2v_{t-1}+(1-\beta_2)g_t^2\\
+\theta_t&=\theta_{t-1}-\eta_t\Big(\frac{m_t/(1-\beta_1^t)}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon}+\lambda\,\theta_{t-1}\Big)
+\end{aligned}
+$$
+
+| Knob | Where it acts | Typical LLM pretraining value |
+| --- | --- | --- |
+| Peak learning rate, warmup, decay | $\eta_t$ scales the whole update | 3e−4 (7B) to 1.5e−4 (70B), ~2k warmup steps, cosine decay |
+| β₁ | first moment $m$ | 0.9 |
+| β₂ | second moment $v$ | 0.95 |
+| ε | denominator floor | 1e−8 |
+| Weight decay λ | the decoupled $\lambda\theta$ term | 0.1 |
+| Gradient clip norm | applied to $g_t$ before everything | 1.0 |
+| Batch size, sequence length | set the noise in $g_t$ | ~4M tokens per step, 4,096 tokens |
+
+<Callout variant="corrected" title="The worked AdamW step at t = 100" source="Direct calculation; Kingma & Ba (2015) bias correction">
+The lesson's worked step ($\theta=0.5$, $g=0.02$, $m_{t-1}=0.01$, $v_{t-1}=0.0005$, $\eta=10^{-3}$, λ = 0.01, $t=100$) treated bias correction as negligible and got an update of ≈ 4.96×10⁻⁴. With β₂ = 0.999, $1-\beta_2^{100}\approx0.095$, so $\hat v\approx10.5\,v$. Correctly: $\hat m=0.0110$, $\sqrt{\hat v}=0.0725$, update $=10^{-3}\times(0.152+0.005)=1.57\times10^{-4}$, and $\theta\to0.49984$. Details on the [Adam](/foundations/optimization/adam/) page.
+</Callout>
+
+### Reading weight-decay symptoms
+
+Weight decay is easiest to diagnose from the **gap** between training and validation loss over time, not from either curve alone.
+
+| Symptom | Diagnosis | Change λ |
+| --- | --- | --- |
+| Training loss keeps improving, validation loss plateaus or worsens (growing gap) | Under-regularised: overfitting | Increase |
+| Both losses plateau early and high; final loss worse than expected for this size and data | Over-regularised: decay fights the fit | Decrease |
+| Training loss falls very slowly from the very start | Decay acting as a constant pull against every step | Decrease |
+| Train and validation track closely and both improve | λ is reasonable | Leave it |
+
+Learning rate and weight decay interact, so read them together, and fix instability first: a spiky run gives unreliable loss numbers for everything else.
+
+<Mermaid
+	client:visible
+	caption="Combined LR / weight-decay diagnosis from my hyperparameter notes."
+	chart={`flowchart TD
+    A["Converged loss worse<br/>than a reference"] --> B{"Large train–val gap?"}
+    B -->|Yes| C["Overfitting signature:<br/>look at weight decay first"]
+    B -->|No, both plateau together| D{"Curve smooth,<br/>no spikes?"}
+    D -->|Yes| E["LR probably too conservative:<br/>try a higher LR first"]
+    D -->|No, spikes| F["LR too aggressive: stabilise first<br/>(instability playbook), then revisit λ"]`}
+/>
+
+**Confirming experiment.** Sweep λ with everything else fixed, and track both training loss and the validation gap. Pick the value that minimises validation loss without needlessly hurting training loss. Re-sweep whenever the task or data scale changes: a λ copied from a different setup is a common silent mistake.
+
+## A worked example
+
+A 7B LLaMA-style pretraining step uses AdamW with $\eta=3\times10^{-4}$ (after warmup) and λ = 0.1. The decoupled decay alone multiplies every decayed weight by $1-\eta\lambda=1-3\times10^{-5}$ per step. Over 10,000 steps at that learning rate the decay factor is $(1-3\times10^{-5})^{10000}\approx e^{-0.3}\approx0.74$: decay is a slow but steady pull, balanced continuously by the task gradient. With Adam + L2 instead, a weight whose $\sqrt{\hat v}$ is 0.001 would feel roughly 1,000× that pull, and one with $\sqrt{\hat v}=1$ about the intended amount.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Why L2 = weight decay only for SGD.** For SGD, $\theta-\eta(g+\lambda\theta)=(1-\eta\lambda)\theta-\eta g$. For a preconditioned method $\theta-\eta P(g+\lambda\theta)$ with $P=\mathrm{diag}(1/\sqrt{\hat v})$, the decay becomes $\eta P\lambda\theta$: a different shrink rate per coordinate. Decoupling writes the update as $(1-\eta\lambda)\theta-\eta Pg$ instead.
+
+**Equilibrium norm.** With decay, weights settle where the shrink balances the update size. For scale-invariant layers (followed by normalisation), weight decay effectively controls the *effective learning rate*, which is part of why its tuning interacts so strongly with η.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Weight decay is a gentle rubber band tied to every weight, pulling it towards zero. In Adam + L2 the band's strength gets divided by how much that weight is being pushed around, so busy weights have a slack band and quiet ones a very tight one. AdamW gives every weight the same band.
+</TabItem>
+<TabItem label="💾 Cost">
+No extra memory beyond Adam: still two FP32 states (8 B/param). The decay is one extra multiply per parameter per step, fused into the optimizer kernel.
+</TabItem>
+<TabItem label="🏭 Production">
+- LLM pretraining: λ = 0.1 with β₂ = 0.95 (LLaMA, GPT-3, most open recipes). BERT used 0.01.
+- Fine-tuning: λ = 0–0.01 is common; LoRA often uses 0 or 0.01 on the adapter weights.
+- Use **parameter groups** to exclude biases, LayerNorm/RMSNorm weights, and often embeddings from decay.
+- Remember that in PyTorch the decay is scaled by the learning rate: a LR sweep is also a decay sweep.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What does the W in AdamW mean?"** Decoupled weight decay: the decay term is applied directly to the weights, outside Adam's division by √v̂, instead of being added to the gradient as L2. With L2 inside Adam, weights with large gradients are barely regularised; AdamW decays every weight at the same rate and generalises better.
+
+**"How would you tune weight decay?"** Read the train/validation gap; sweep λ with everything else fixed; fix instability first; re-sweep when data scale or task changes.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+def param_groups(model, weight_decay=0.1):
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        # biases and normalisation weights (1-D) are usually not decayed
+        (no_decay if p.ndim < 2 or "norm" in name.lower() else decay).append(p)
+    return [{"params": decay, "weight_decay": weight_decay},
+            {"params": no_decay, "weight_decay": 0.0}]
+
+model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.LayerNorm(16), torch.nn.Linear(16, 4))
+opt = torch.optim.AdamW(param_groups(model), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
+print([len(g["params"]) for g in opt.param_groups])
+```
+
+Expected output: `[2, 4]` (two weight matrices decayed; two biases and the LayerNorm weight and bias not decayed).
+
+## Trade-offs and comparisons
+
+| | SGD + L2 | Adam + L2 | AdamW |
+| --- | --- | --- | --- |
+| Decay per weight | Uniform $(1-\eta\lambda)$ | Uneven: ∝ $1/\sqrt{\hat v}$ | Uniform $(1-\eta\lambda)$ |
+| Generalisation | Good | Often worse | Better than Adam + L2 |
+| PyTorch | `SGD(weight_decay=λ)` | `Adam(weight_decay=λ)` | `AdamW(weight_decay=λ)` |
+| Use | CNNs | Avoid when decaying | Default for Transformers |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Using Adam with weight_decay and calling it AdamW">
+`torch.optim.Adam(weight_decay=λ)` is L2 through the gradient. Only `torch.optim.AdamW` decouples.
+</Callout>
+
+<Callout variant="gotcha" title="Decaying norm gains and biases">
+Pulling LayerNorm/RMSNorm gains towards zero shrinks the layer's output for no benefit. Exclude 1-D parameters from decay.
+</Callout>
+
+<Callout variant="gotcha" title="Copying λ across tasks">
+A λ tuned for pretraining can over-regularise a small, many-epoch fine-tune, and vice versa. Re-sweep when the data scale changes.
+</Callout>

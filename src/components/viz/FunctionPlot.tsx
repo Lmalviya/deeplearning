@@ -142,7 +142,7 @@ export default function FunctionPlot({
 	const fmt = (v: number) => {
 		const a = Math.abs(v);
 		if (a !== 0 && (a >= 1e5 || a < 1e-3)) return v.toExponential(1);
-		return Number(v.toPrecision(4)).toLocaleString();
+		return Number(v.toPrecision(4)).toLocaleString('en-US');
 	};
 
 	useEffect(() => {
@@ -175,7 +175,7 @@ export default function FunctionPlot({
 						<label key={p.id} className="field field-range">
 							<span className="field-label">
 								{p.label}
-								<span className="num">{vals[p.id].toLocaleString(undefined, { maximumFractionDigits: 4 })}</span>
+								<span className="num">{vals[p.id].toLocaleString('en-US', { maximumFractionDigits: 4 })}</span>
 							</span>
 							<input
 								type="range"
@@ -280,7 +280,7 @@ export default function FunctionPlot({
 									<span className="kg-swatch" style={{ background: `var(--fn-cat-${(i % 12) + 1})` }} />
 									{curves[i].label}: {(() => {
 										const y = f([hx, ...pv]);
-										return Number.isFinite(y) ? Number(y.toPrecision(digits + 1)).toLocaleString() : '—';
+										return Number.isFinite(y) ? Number(y.toPrecision(digits + 1)).toLocaleString('en-US') : '—';
 									})()}
 								</span>
 							) : null,

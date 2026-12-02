@@ -1,0 +1,296 @@
+---
+title: Sentence-BERT (Bi-Encoders and Contrastive Losses)
+description: Fine-tune BERT in a siamese setup so each sentence gets one vector you can compare with cosine similarity — pooling, triplet, contrastive and multiple-negatives ranking (InfoNCE) losses, and bi- vs cross-encoders.
+tags: [nlp, embeddings, retrieval, encoders]
+level: intermediate
+prerequisites: [nlp/encoder-models/bert, foundations/math/distance-and-similarity]
+related: [foundations/math/cosine-similarity-pitfalls, foundations/building-blocks/softmax, foundations/losses/cross-entropy]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 2
+tldr:
+  - "Raw BERT gives poor sentence vectors, and a BERT cross-encoder needs one forward pass per pair (49,995,000 passes to compare 10,000 sentences, ≈ 65 hours)."
+  - "**SBERT** = BERT + pooling + **siamese fine-tuning**: the same weights encode each sentence separately, and a loss pulls similar sentences together and pushes others apart."
+  - "**Mean pooling** over real tokens (masking out padding) is the default; it beat [CLS] and max pooling in the SBERT paper."
+  - "Losses: **triplet** max(0, m + d(a,p) − d(a,n)); **contrastive** on labelled pairs; **multiple-negatives ranking (InfoNCE)** — softmax over in-batch negatives, the modern default."
+  - "**Bi-encoder** (SBERT) for fast retrieval over millions of vectors; **cross-encoder** for accurate reranking of the top few dozen."
+key_formulas:
+  - label: Masked mean pooling
+    tex: 'u=\frac{\sum_i m_iE_i}{\sum_i m_i}'
+  - label: Triplet loss
+    tex: '\mathcal L=\max\big(0,\ m+d(a,p)-d(a,n)\big)'
+  - label: Multiple-negatives ranking (InfoNCE)
+    tex: '\mathcal L_i=-\log\frac{e^{s(a_i,p_i)/\tau}}{\sum_{j=1}^{B}e^{s(a_i,p_j)/\tau}}'
+quick_gotchas:
+  - "Mean pooling must use the attention mask; averaging padding vectors shifts every embedding."
+  - "Embedding models only compare well with the metric and normalisation they were trained with."
+  - "InfoNCE with in-batch negatives gets better with larger batches and is hurt by false negatives (duplicates in a batch)."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes]
+  added: [visual, cost, production, interview]
+  thin: []
+sources:
+  - llm_basic/05_bert_and_sbert.ipynb § Sentence BERT (all sections), § Problem in BERT Model
+references:
+  - title: Reimers & Gurevych (2019). Sentence-BERT — Sentence Embeddings using Siamese BERT-Networks
+    url: https://arxiv.org/abs/1908.10084
+  - title: Henderson et al. (2017). Efficient Natural Language Response Suggestion (multiple-negatives ranking)
+    url: https://arxiv.org/abs/1705.00652
+  - title: van den Oord et al. (2018). Representation Learning with Contrastive Predictive Coding (InfoNCE)
+    url: https://arxiv.org/abs/1807.03748
+  - title: Sentence-Transformers documentation — losses and pretrained models
+    url: https://sbert.net/
+  - title: MTEB — Massive Text Embedding Benchmark leaderboard
+    url: https://huggingface.co/spaces/mteb/leaderboard
+practice:
+  recall:
+    - q: What is a siamese network and why must the weights be shared?
+      a: "Two (or more) branches with the same weights encode each input separately. Sharing guarantees that both sentences are mapped into the same vector space by the same function, so distances between them are meaningful (and identical inputs get identical vectors)."
+    - q: Write masked mean pooling and explain the mask.
+      a: "u = Σ m_i E_i / Σ m_i, where m_i = 1 for real tokens and 0 for padding. Without the mask, padding vectors are averaged in and the embedding depends on how much padding the batch needed."
+    - q: Write the triplet loss and say when it is zero.
+      a: "L = max(0, m + d(a,p) − d(a,n)). It is zero once the negative is at least margin m farther from the anchor than the positive: d(a,n) ≥ d(a,p) + m."
+    - q: What are in-batch negatives in multiple-negatives ranking loss?
+      a: "For a batch of (anchor, positive) pairs, each anchor's positive is the correct answer and the other B−1 positives in the batch serve as negatives. The loss is cross-entropy over the B×B similarity matrix (divided by τ) with the diagonal as labels."
+  grill:
+    - q: Bi-encoder or cross-encoder — when?
+      a: "Bi-encoders embed each text once, so millions of documents can be pre-embedded and searched with a vector index in milliseconds; quality is lower because query and document never interact. Cross-encoders read the pair together, which is more accurate but costs a forward pass per pair. Standard design: bi-encoder retrieves the top 50–100, cross-encoder reranks them."
+    - q: What does the temperature τ do in InfoNCE?
+      a: "It scales cosine similarities (in [−1, 1]) before the softmax. Small τ (0.05) makes the softmax sharp, so the loss focuses on the hardest negatives and demands a clear margin; large τ (1.0) makes it soft, so even a correct ranking keeps a large loss (≈ 0.98 in the page example) and gradients stay spread out."
+    - q: Why does InfoNCE need big batches?
+      a: "The batch supplies the negatives. With B = 4 each anchor sees 3 negatives, mostly easy ones; with B = 256 it sees 255, including some hard ones. Larger batches give a tighter bound and better embeddings; tricks like GradCache or hard-negative mining stretch small hardware."
+  breakit:
+    - title: Embeddings change when the batch size changes
+      symptoms: "A custom embedding pipeline returns slightly different vectors for the same sentence depending on what other sentences are in the batch, and retrieval quality drops when batching is enabled."
+      postmortem: "Mean pooling was implemented as last_hidden_state.mean(dim=1), without the attention mask. Short sentences in a batch with long ones are padded, and the padding vectors are averaged into their embeddings. Fix: (E * mask).sum(1) / mask.sum(1)."
+      root_cause: Mean pooling without the attention mask.
+  runit:
+    - prompt: "In-batch InfoNCE with τ = 0.05: an anchor has similarity 0.78 to its positive and 0.15, 0.22, 0.18 to three in-batch negatives. What is the loss if the positive similarity drops to 0.5? (3 decimals)"
+      code: |
+        import numpy as np
+        def infonce(pos, negs, tau):
+            z = np.array([pos] + negs) / tau
+            return -(z[0] - np.log(np.exp(z).sum()))
+        negs = [0.15, 0.22, 0.18]
+        for tau in (0.05, 1.0):
+            for pos in (0.78, 0.5):
+                print(f"tau={tau} pos={pos}: loss={infonce(pos, negs, tau):.5f}")
+        print(round(infonce(0.5, negs, 0.05), 3))
+      answer: 0.006
+      tolerance: 0.001
+      explain: "At 0.78 the loss is about 0.00002: the positive is 11 logit units above every negative. At 0.5 it rises to 0.0063. With τ = 1.0 the same rankings give 0.98 and 1.16, because unscaled cosines barely separate."
+  explain:
+    prompt: Explain how Sentence-BERT turns BERT into a sentence embedder, in two minutes.
+    script: |
+      BERT gives one vector per token, and using its CLS token or a plain average as a sentence vector works badly, because nothing in its pretraining asked whether two sentences mean the same thing. You could feed both sentences into BERT together and get an accurate similarity score, but then every comparison costs a forward pass, and comparing ten thousand sentences pairwise takes about fifty million passes.
+
+      Sentence-BERT fixes this by fine-tuning. The same BERT, with shared weights, encodes each sentence separately; a pooling layer, usually the mean of the token vectors ignoring padding, turns that into one vector. A loss then shapes the space: a triplet loss pushes a negative at least a margin farther away than a positive; the modern default, multiple-negatives ranking, treats every other pair in the batch as a negative and applies a softmax cross-entropy over the similarity matrix, with a small temperature.
+
+      After training, each sentence is embedded once and compared with cosine similarity, so millions of documents can be indexed and searched in milliseconds. Because query and document never interact inside the model, the usual system retrieves with this bi-encoder and reranks the top results with a slower, more accurate cross-encoder.
+changelog:
+  - date: 2026-12-02
+    summary: Merged the SBERT notebook into one page; corrected the InfoNCE worked example, the gradient-sign explanation, the '~25× faster' claim and the 'SBERT uses triplet loss' history; added bi- vs cross-encoder, a real model run and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+You want one vector per sentence so that similar sentences have high cosine similarity: for semantic search, clustering, deduplication and retrieval-augmented generation. [BERT](/nlp/encoder-models/bert/) does not give you that:
+
+- its `[CLS]` vector and plain token averages were never trained for sentence similarity, and score below averaged GloVe vectors on similarity benchmarks;
+- its embeddings are anisotropic (all in a narrow cone), so cosine scores are uniformly high;
+- the accurate alternative, a **cross-encoder** that reads both sentences together, needs a forward pass for **every pair** and produces no vectors you could store in a vector database.
+
+My notes' analogy for the cross-encoder: to compare sentences you must put them in the same room and watch them interact. Fine for two sentences, catastrophic for 10,000.
+
+## The key idea
+
+Keep BERT, but **fine-tune it so that its pooled output is a good sentence vector**. Encode each sentence independently with the *same* network (a siamese setup), pool the token vectors into one vector, and train with a loss that pulls paraphrases together and pushes unrelated sentences apart. SBERT is not a new architecture; it is BERT + pooling + the right training objective.
+
+<Mermaid
+	client:visible
+	caption="Siamese training: one network, applied to each sentence separately; the loss sees only the two pooled vectors."
+	chart={`flowchart LR
+    A["Sentence A"] --> E1["BERT (shared weights)"] --> P1["Mean pooling"] --> U["u (384-d)"]
+    B["Sentence B"] --> E2["BERT (shared weights)"] --> P2["Mean pooling"] --> V["v (384-d)"]
+    U --> L["Loss on cos(u, v)"]
+    V --> L`}
+/>
+
+## How it works
+
+### Pooling
+
+BERT outputs $E\in\mathbb R^{n\times d}$, one row per token, and an attention mask $m_i$ (1 for real tokens, 0 for padding).
+
+| Pooling | Formula | Notes |
+| --- | --- | --- |
+| **Mean** (default) | $u=\sum_im_iE_i/\sum_im_i$ | Uses every real token; smooth gradients. Best in the SBERT paper. |
+| Max | $u_j=\max_iE_{ij}$ | Keeps the strongest feature per dimension; gradient reaches only the max token. |
+| `[CLS]` | $u=E_1$ | Cheap, but only useful if training shapes `[CLS]` for this. |
+
+Worked example from my notes: "Good morning" padded to 7 tokens has mask `1 1 1 1 0 0 0`, so the mean divides by 4, not 7, and the three padding vectors contribute nothing.
+
+### Losses
+
+You use **one** loss per training run, chosen by the data you have.
+
+**Triplet loss**, for (anchor, positive, negative) triples:
+
+$$
+\mathcal L=\max\big(0,\ m+d(a,p)-d(a,n)\big)
+$$
+
+The loss is zero once the negative is at least margin $m$ farther from the anchor than the positive. My notebook's worked example: with cosine distances $d(a,p)=0.648$, $d(a,n)=0.822$ and $m=0.5$, the loss is $\max(0,\,0.5+0.648-0.822)=0.326$. The positive is closer, but not by the required margin, so training continues to push them apart.
+
+<Callout variant="corrected" title="Which way the gradient pushes" source="Standard gradient descent; verified against the loss">
+My notes say $\partial\mathcal L/\partial d(a,p)=+1$ "because we want to increase this distance" and $\partial\mathcal L/\partial d(a,n)=-1$ "because we want to decrease" it. The derivatives are right but the interpretation is reversed: gradient descent moves *against* the gradient, so a +1 derivative **decreases** $d(a,p)$ (pulls the positive in) and a −1 derivative **increases** $d(a,n)$ (pushes the negative out). Both derivatives are 0 when the loss is already 0.
+</Callout>
+
+**Contrastive loss**, for labelled pairs ($y=1$ similar, $y=0$ dissimilar):
+
+$$
+\mathcal L=y\,d^2+(1-y)\max(0,\ m-d)^2
+$$
+
+Similar pairs are pulled together; dissimilar pairs are pushed out until they are at least $m$ apart. With $m=1$: a similar pair at distance 0.8 costs 0.64; a dissimilar pair at 0.3 costs $0.7^2=0.49$; a dissimilar pair at 0.6 costs 0.16.
+
+**Multiple-negatives ranking (MNR) loss**, also called in-batch InfoNCE, for (anchor, positive) pairs only. In a batch of $B$ pairs, every other positive is a negative for anchor $i$:
+
+$$
+\mathcal L_i=-\log\frac{e^{s(a_i,p_i)/\tau}}{\sum_{j=1}^{B}e^{s(a_i,p_j)/\tau}}
+$$
+
+with $s$ = cosine similarity and temperature $\tau$ (0.05 is the sentence-transformers default, written as scale 20). This is exactly [softmax](/foundations/building-blocks/softmax/) [cross-entropy](/foundations/losses/cross-entropy/) over the $B\times B$ similarity matrix with the diagonal as the correct labels. Positive pairs alone are easy to collect (question–answer, title–body, paraphrases), and negatives come free, which is why it is the modern default.
+
+<FunctionPlot
+	client:visible
+	title="InfoNCE loss for one anchor vs its positive similarity (negatives at 0.15, 0.22, 0.18)"
+	x={[-0.2, 1]}
+	y={[0, 4]}
+	xLabel="cosine similarity to the positive"
+	yLabel="loss"
+	params={[{ id: 't', label: 'temperature τ', min: 0.02, max: 1, step: 0.01, value: 0.05 }]}
+	curves={[{ label: 'loss', expr: '-(x/t - log(exp(x/t) + exp(0.15/t) + exp(0.22/t) + exp(0.18/t)))' }]}
+	caption="Small τ: the loss drops to ~0 once the positive clearly beats the negatives, and is steep near them (focus on hard cases). Large τ: even a perfect ranking leaves a large loss, because cosines in [−1, 1] barely separate after the softmax."
+/>
+
+<Callout variant="corrected" title="The InfoNCE worked example" source="Recomputed in Python">
+My notebook computes the loss for positive similarity 0.78 (τ = 0.05) as 0.013 and for 0.5 as 0.006, calling the second "larger". Two slips: $e^{15.6}$ is 5,956,538, not 10,854.7, and a lower positive similarity must give a **higher** loss. Correct values: **0.00002** at 0.78 and **0.0063** at 0.5. With τ = 1.0 they are 0.98 and 1.16.
+</Callout>
+
+<Callout variant="corrected" title="What the original SBERT paper used" source="Reimers & Gurevych (2019), §3">
+My notes say the original paper "used triplet loss initially". SBERT was mainly trained on NLI data with a **classification objective** (softmax over the concatenation $(u, v, |u-v|)$), plus a regression objective (MSE on cosine) for STS; triplet loss was used for the Wikipedia sections dataset. MNR loss became the standard later in the sentence-transformers library.
+</Callout>
+
+| | Triplet | Contrastive | MNR / InfoNCE |
+| --- | --- | --- | --- |
+| Data | (a, p, n) triples | Labelled pairs | Positive pairs only |
+| Negatives | Supplied (mining needed) | Supplied | Rest of the batch (free) |
+| Batch-size dependence | Low | Low | High: bigger is better |
+| Today | Niche | Niche | Default (plus mined hard negatives) |
+
+### Bi-encoder vs cross-encoder
+
+<Calculator
+	client:visible
+	title="Comparing every pair of N sentences"
+	inputs={[
+		{ id: 'N', label: 'Sentences N', min: 100, max: 1000000, value: 10000, log: true },
+		{ id: 'r', label: 'Forward passes per second', min: 10, max: 10000, value: 213, log: true },
+	]}
+	outputs={[
+		{ label: 'Cross-encoder passes N(N−1)/2', expr: 'N*(N-1)/2', format: 'int' },
+		{ label: 'Cross-encoder time (hours)', expr: 'N*(N-1)/2/r/3600', format: 'fixed', main: true },
+		{ label: 'Bi-encoder passes N', expr: 'N', format: 'int' },
+		{ label: 'Bi-encoder time (seconds)', expr: 'N/r', format: 'fixed' },
+	]}
+	caption="At ≈ 213 pairs per second, 10,000 sentences take about 65 hours with a cross-encoder (the SBERT paper's V100 figure). The bi-encoder embeds each sentence once; the N² cosine comparisons are a cheap matrix multiply (the paper reports about 5 seconds)."
+/>
+
+<Callout variant="corrected" title="'~25× faster' undersells it" source="Reimers & Gurevych (2019), §1">
+My notes describe SBERT as "~25× faster than BERT for similarity tasks". The paper's comparison is about 65 hours vs about 5 seconds to find the most similar pair among 10,000 sentences: a factor of roughly 47,000. The gap grows with N, because the cross-encoder is quadratic in forward passes and the bi-encoder is linear.
+</Callout>
+
+<Added>
+The standard production design uses both: a bi-encoder retrieves the top 50–100 candidates from millions of pre-embedded documents in milliseconds, and a cross-encoder reranks those few for accuracy.
+</Added>
+
+## A worked example
+
+A real run of `all-MiniLM-L6-v2` (6 layers, 384-dimensional output, mean pooling then L2 normalisation) on my notebook's three sentences:
+
+| | cat on mat | feline on rug | machine learning |
+| --- | --- | --- | --- |
+| "The cat is on the mat" | 1.000 | **0.585** | −0.025 |
+| "The feline is on the rug" | 0.585 | 1.000 | −0.031 |
+| "Machine learning is fun" | −0.025 | −0.031 | 1.000 |
+
+The paraphrase scores 0.585 despite sharing only "the", "is", "on"; the unrelated sentence scores about 0. Raw BERT would rate all three pairs high.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Training arranges a room: every sentence is a point, and each training pair is a rubber band (pull together) while the batch's other points are magnets of the same pole (push apart). After enough pairs, sentences with similar meaning end up in the same neighbourhood.
+</TabItem>
+<TabItem label="💾 Cost">
+Embedding is one encoder pass per text. Search over $N$ normalised vectors is a dot product with each, or sublinear with an approximate nearest-neighbour index (HNSW, IVF). Storage: $N\times d\times$ 4 bytes, e.g. 1M × 384 × 4 = 1.5 GB in FP32.
+</TabItem>
+<TabItem label="🏭 Production">
+- Pick models by MTEB results on tasks like yours, then validate on your own data.
+- `all-MiniLM-L6-v2` (22M parameters, 384-d) is a fast baseline; `all-mpnet-base-v2` (109M, 768-d) is stronger. Newer models (E5, BGE, GTE, Nomic and LLM-based embedders) are stronger still, and many need a query/document prefix.
+- Normalise embeddings and use the similarity the model was trained with.
+- Fine-tune with MNR loss on in-domain (query, relevant passage) pairs plus mined hard negatives.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How would you build semantic search?"** Bi-encoder embeddings for all documents in a vector index; embed the query and retrieve the top-k by cosine; rerank with a cross-encoder; evaluate with recall@k and nDCG on labelled queries. Train or fine-tune the bi-encoder with multiple-negatives ranking loss.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+from sentence_transformers import SentenceTransformer, util
+
+model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+sents = ["The cat is on the mat", "The feline is on the rug", "Machine learning is fun"]
+emb = model.encode(sents, normalize_embeddings=True)
+print(emb.shape)
+print(util.cos_sim(emb, emb).numpy().round(3))
+```
+
+Expected output (measured):
+
+```
+(3, 384)
+[[ 1.     0.585 -0.025]
+ [ 0.585  1.    -0.031]
+ [-0.025 -0.031  1.   ]]
+```
+
+Masked mean pooling by hand, for when you use a plain `AutoModel`:
+
+```python
+mask = batch["attention_mask"].unsqueeze(-1).float()        # (B, n, 1)
+emb = (last_hidden_state * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
+```
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="False negatives in the batch">
+If two pairs in a batch share the same answer or are paraphrases, MNR loss pushes apart things that are actually similar. Deduplicate batches (sentence-transformers offers a no-duplicates batch sampler).
+</Callout>
+
+<Callout variant="gotcha" title="No universal similarity threshold">
+A cosine of 0.6 means "very similar" for one model and "unrelated" for another. Calibrate thresholds on labelled pairs for your model; see [cosine similarity pitfalls](/foundations/math/cosine-similarity-pitfalls/).
+</Callout>

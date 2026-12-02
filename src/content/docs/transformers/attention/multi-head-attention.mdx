@@ -1,0 +1,270 @@
+---
+title: Multi-Head Attention
+description: Run h smaller attentions in parallel, each with its own projections, so a token can attend to several relationships at once — at the same compute and parameter cost as one full-width head.
+tags: [transformers, attention]
+level: intermediate
+prerequisites: [transformers/attention/scaled-dot-product-attention]
+related: [transformers/attention/attention-masking, transformers/efficient-attention/mqa-gqa, transformers/efficient-attention/kv-cache, transformers/efficient-attention/flash-attention, transformers/attention/attention-collapse]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 3
+tldr:
+  - "One attention head produces one softmax distribution per token, so it must trade off syntax, coreference and position against each other."
+  - "**MHA** runs $h$ heads with their own $W_Q^i, W_K^i, W_V^i$ (width $d_k=d_{model}/h$), concatenates the outputs and mixes them with $W_O$."
+  - "Because $d_k=d_{model}/h$, FLOPs and parameters ($4d_{model}^2$ per layer) are the same as one full-width head: the extra perspectives are free."
+  - "Implementation: one fused $d\\times3d$ projection, then reshape $(B,N,d)\\to(B,h,N,d_k)$ and run all heads as a batched matmul."
+  - "Many heads are redundant and prunable; KV-cache memory (2·d_model per token per layer) motivated MQA and GQA."
+key_formulas:
+  - label: Multi-head attention
+    tex: '\mathrm{MHA}(X)=\mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)\,W_O,\quad \mathrm{head}_i=\mathrm{Attention}(XW_Q^i,XW_K^i,XW_V^i)'
+  - label: Parameters per layer
+    tex: '3\cdot h\cdot d_{model}\,d_k+h\,d_v\,d_{model}=4d_{model}^2\quad(d_k=d_v=d_{model}/h)'
+quick_gotchas:
+  - "Scale scores by √(d_model/h), the per-head width."
+  - "After transpose(1, 2) call .contiguous() before .view(), or use .reshape()."
+  - "The (B, h, N, N) score tensor is what explodes at long context, not the weights."
+coverage:
+  covered: [definition, motivation, math, code, cost, failure-modes, interview]
+  added: [visual, tradeoffs, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_1_3.md (all)
+  - llm_basic/04_attention.ipynb § Multi-Head Attention (MHA)
+  - existing site page deep-learning/attention-mechanism.mdx § Multi-head attention, multi_head.py snippet
+references:
+  - title: Vaswani et al. (2017). Attention Is All You Need, §3.2.2
+    url: https://arxiv.org/abs/1706.03762
+  - title: Clark et al. (2019). What Does BERT Look At? An Analysis of BERT's Attention
+    url: https://arxiv.org/abs/1906.04341
+  - title: Voita et al. (2019). Analyzing Multi-Head Self-Attention — Specialized Heads Do the Heavy Lifting, the Rest Can Be Pruned
+    url: https://arxiv.org/abs/1905.09418
+  - title: Michel, Levy & Neubig (2019). Are Sixteen Heads Really Better than One?
+    url: https://arxiv.org/abs/1905.10650
+  - title: Shazeer (2019). Fast Transformer Decoding — One Write-Head is All You Need (MQA)
+    url: https://arxiv.org/abs/1911.02150
+practice:
+  recall:
+    - q: Why use several heads instead of one?
+      a: "A single head gives each token one softmax distribution that sums to 1, so attending strongly to one relation (e.g. the subject) means attending weakly to others (e.g. the previous token). h heads give h independent distributions, each in its own learned subspace."
+    - q: Why d_k = d_model / h?
+      a: "So the total cost matches a single full-width head: h projections of width d_model/h are together d_model wide, and h score computations of O(N² d_model/h) sum to O(N² d_model). Parameters stay 4 d_model²."
+    - q: What does W_O do?
+      a: "It maps the concatenated head outputs (width h·d_v) back to d_model, mixing information across heads and writing it into the residual stream."
+    - q: Count MHA parameters for d_model = 768, h = 12 (no biases).
+      a: "Q, K, V: 3 × 768 × 768 = 1,769,472; W_O: 768 × 768 = 589,824; total 2,359,296 ≈ 2.36M per layer, 28.3M over GPT-2 small's 12 layers."
+  grill:
+    - q: Could you drop W_O and add the concatenation straight into the residual stream?
+      a: "The shapes would work, and later layers' projections would still mix the heads, so information is not lost. But W_O lets each head write into any direction of the residual stream instead of a fixed d_k-wide slice, and it costs only d_model² parameters. Every standard architecture keeps it."
+    - q: Does MHA multiply KV-cache memory by h?
+      a: "Not relative to one full-width head: h heads of width d_model/h store 2·d_model numbers per token per layer, the same as one head of width d_model. MHA's cache is large because every head has its own K and V; MQA and GQA shrink it by sharing K and V across query heads."
+    - q: What if you add heads but keep d_k fixed?
+      a: "Then projection and attention cost grow linearly with h (h·N²·d_k), as do parameters. Unusual; most models keep h·d_k = d_model (some large models use slightly larger total head width)."
+  runit:
+    - prompt: "Batch 1, 32 heads, 32,768 tokens, FP16. How many GB does the full attention score tensor (B, h, N, N) take if materialised?"
+      code: |
+        B, h, N, bytes_ = 1, 32, 32_768, 2
+        gb = B * h * N * N * bytes_ / 1e9
+        print(f"{gb:.1f} GB per layer")
+        print(round(gb, 1))
+      answer: 68.7
+      tolerance: 0.2
+      explain: "32 × 32,768² × 2 bytes = 68.7 GB for one layer's scores. This is why FlashAttention never materialises the matrix."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the MHA lesson, notebook section and the old demo page's MHA part; corrected the KV-cache 'h times' claim and the MQA motivation; resolved the W_O 'siloed heads' wording; added calculator and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import CodeRunner from '../../../../components/CodeRunner';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import mhaCode from '../../../../snippets/attention/multi_head.py?raw';
+
+## The problem
+
+A single [attention](/transformers/attention/scaled-dot-product-attention/) head learns one set of projections, so it looks at every token through **one lens**. But language has several relationships at once:
+
+- **Syntactic:** "*The cats* that live next door *are* loud" (verb ↔ subject);
+- **Coreference:** "*John* said *he* was tired";
+- **Positional:** the previous or next token;
+- **Long-range:** a pronoun and its antecedent many tokens away.
+
+One head gives each token one softmax distribution that sums to 1. Attending strongly to the subject means attending weakly to everything else. And one pair $W_Q, W_K$ must serve every relation, compressing away signals useful for the others.
+
+## The key idea
+
+Run $h$ attentions in parallel, each with its own projections into a smaller subspace, then concatenate and mix:
+
+$$
+\mathrm{head}_i=\mathrm{softmax}\!\left(\frac{(XW_Q^i)(XW_K^i)^\top}{\sqrt{d_k}}\right)XW_V^i,\qquad\mathrm{MHA}(X)=\mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)\,W_O
+$$
+
+Each head sees the full input through a different learned lens, and the total cost is unchanged.
+
+<Mermaid
+	client:visible
+	caption="h heads in parallel, each with its own Q, K, V projections; outputs are concatenated and mixed by W_O."
+	chart={`flowchart TD
+    X["Input X (N × d_model)"] --> H1["Head 1<br/>Q₁,K₁,V₁ → attention"]
+    X --> H2["Head 2<br/>Q₂,K₂,V₂ → attention"]
+    X --> Hh["Head h<br/>Qₕ,Kₕ,Vₕ → attention"]
+    H1 --> C["Concat → (N × h·d_v)"]
+    H2 --> C
+    Hh --> C
+    C --> O["× W_O → (N × d_model)"]`}
+/>
+
+## How it works
+
+### Why $d_k=d_{model}/h$ costs nothing extra
+
+| | One head, width $d_{model}$ | $h$ heads, width $d_{model}/h$ |
+| --- | --- | --- |
+| Q/K/V projections | $O(N d_{model}^2)$ | $h\cdot O(N d_{model}\cdot d_{model}/h)=O(Nd_{model}^2)$ |
+| Scores and mixing | $O(N^2d_{model})$ | $h\cdot O(N^2d_{model}/h)=O(N^2d_{model})$ |
+| Parameters | $4d_{model}^2$ | $4d_{model}^2$ |
+
+The per-head matrices are $h$ times narrower and there are $h$ of them, so the factors cancel. Original Transformer: $d_{model}=512$, $h=8$, $d_k=d_v=64$.
+
+### Shapes through the layer
+
+| Tensor | Shape |
+| --- | --- |
+| Input $X$ | $(B,N,d_{model})$ |
+| $XW_Q$, split into heads | $(B,N,d_{model})\to(B,N,h,d_k)\to(B,h,N,d_k)$ |
+| Scores and weights per head | $(B,h,N,N)$ |
+| Head outputs | $(B,h,N,d_k)$ |
+| Concatenate (transpose + reshape) | $(B,N,h\cdot d_k)=(B,N,d_{model})$ |
+| $\cdot W_O$ | $(B,N,d_{model})$ |
+
+In practice the $h$ separate $W_Q^i$ are one $d_{model}\times d_{model}$ matrix (often all of Q, K, V fused into $d_{model}\times3d_{model}$); the reshape does the splitting, so all heads run as one batched matrix multiply.
+
+### The output projection $W_O$
+
+After concatenation, each head's result sits in its own $d_k$-wide slice. $W_O$ ($h\,d_v\times d_{model}$) mixes the heads and writes them into the residual stream, which needs shape $(N,d_{model})$.
+
+<Callout variant="conflict" title="Would heads stay 'siloed' without W_O?">
+My lesson says that without $W_O$ "each head's output would remain in its own silo". The later layers' own projections (and the feed-forward network) are dense over all $d_{model}$ dimensions, so heads would still be mixed downstream. The better reason for $W_O$: it lets each head write to **any** direction of the residual stream rather than a fixed slice, at a cost of only $d_{model}^2$ parameters. Both views agree that every practical model keeps it.
+</Callout>
+
+### Parameter count: GPT-2 small
+
+$d_{model}=768$, $h=12$, $d_k=d_v=64$:
+
+- per head: $W_Q^i, W_K^i, W_V^i$ each $768\times64=49{,}152$;
+- 12 heads × 3 × 49,152 = 1,769,472;
+- $W_O$: $768\times768=589{,}824$;
+- total **2,359,296 ≈ 2.36M per layer**, 28.3M across 12 layers (plus 3,072 biases per layer in GPT-2).
+
+<Calculator
+	client:visible
+	title="MHA size and the score tensor"
+	inputs={[
+		{ id: 'd', label: 'd_model', min: 256, max: 16384, value: 4096, log: true },
+		{ id: 'h', label: 'Heads h', min: 1, max: 128, value: 32 },
+		{ id: 'N', label: 'Sequence length N', min: 128, max: 262144, value: 32768, log: true },
+	]}
+	outputs={[
+		{ label: 'Head width d_k = d/h', expr: 'd/h', format: 'fixed' },
+		{ label: 'Attention parameters per layer 4d²', expr: '4*d*d', format: 'params' },
+		{ label: 'Score tensor h·N² in FP16 (B = 1, one layer)', expr: 'h*N*N*2', format: 'bytes', main: true },
+		{ label: 'KV cache per token per layer (FP16)', expr: '2*d*2', format: 'bytes' },
+	]}
+	caption="The parameter count does not depend on h. The score tensor does: 32 heads × 32,768² × 2 bytes = 68.7 GB for one layer, which is why FlashAttention never materialises it."
+/>
+
+### What heads learn
+
+Analyses of trained models (Clark et al. 2019, Voita et al. 2019) find heads that specialise, without being told to:
+
+| Head type | Attends to |
+| --- | --- |
+| Positional | The previous or next token |
+| Syntactic | Dependency relations (verb → subject, object → verb) |
+| Coreference | Pronoun → antecedent |
+| Special-token | `[SEP]`, `[CLS]` or the first token (often a "no-op" default) |
+| Rare-word / copy | Rare tokens elsewhere in the sequence |
+
+Many heads are redundant. Voita et al. pruned 38 of 48 encoder heads in a translation model for a 0.15 BLEU drop; Michel et al. removed a large fraction of heads at test time with little loss.
+
+### Attention dropout
+
+The original Transformer applies dropout to the attention **weights** (after the softmax, before multiplying by $V$). That randomly removes information pathways between specific token pairs, so the model cannot over-rely on one route; it regularises routing, unlike dropout in the feed-forward layers, which regularises features. Most modern LLM pretraining sets attention dropout to 0.
+
+## A worked example
+
+Run the NumPy implementation: it prints every intermediate shape, checks that each head's weights sum to 1, and shows how the number of attention scores grows with $n$.
+
+<CodeRunner client:visible code={mhaCode} title="multi_head.py" />
+
+The same thing in PyTorch, as used in practice:
+
+```python
+import torch, torch.nn as nn, torch.nn.functional as F
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.h, self.d_k = n_heads, d_model // n_heads
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)   # fused projection
+        self.out = nn.Linear(d_model, d_model, bias=False)       # W_O
+
+    def forward(self, x, causal=True):
+        B, N, D = x.shape
+        q, k, v = self.qkv(x).split(D, dim=-1)
+        q, k, v = (t.view(B, N, self.h, self.d_k).transpose(1, 2) for t in (q, k, v))
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=causal)  # (B, h, N, d_k)
+        return self.out(y.transpose(1, 2).reshape(B, N, D))
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A panel of readers instead of one. One tracks grammar, one tracks who "he" is, one looks at the neighbours. Each writes a short note ($d_k$ numbers); $W_O$ is the editor combining the notes into one summary.
+</TabItem>
+<TabItem label="📐 Math">
+Each head's similarity $x_i^\top W_Q^iW_K^{i\top}x_j$ uses a matrix of rank at most $d_k$. One full-width head has one rank-$d_{model}$ bilinear form and one softmax; $h$ heads have $h$ low-rank forms and $h$ softmaxes. The total rank budget is the same; what MHA adds is $h$ independent normalisations.
+</TabItem>
+<TabItem label="💾 Cost">
+FLOPs and parameters equal one full head. The memory problems are the $(B,h,N,N)$ score tensor (solved by FlashAttention) and the KV cache of $2\cdot d_{model}$ values per token per layer (reduced by [MQA and GQA](/transformers/efficient-attention/mqa-gqa/)).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why d_k = d_model/h?"** Keeps compute and parameters equal to one full head. **"What does W_O do?"** Mixes heads and maps back to $d_{model}$ for the residual. **"Can heads be pruned?"** Yes, many are redundant (Voita, Michel 2019).
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | MHA | [GQA](/transformers/efficient-attention/mqa-gqa/) | MQA |
+| --- | --- | --- | --- |
+| Query heads | $h$ | $h$ | $h$ |
+| K/V heads | $h$ | $g$ ($1<g<h$) | 1 |
+| KV cache | $2hd_k$ per token per layer | $2gd_k$ | $2d_k$ |
+| Quality | Baseline | ≈ MHA | Slightly lower |
+
+<Callout variant="corrected" title="What KV-cache cost MHA really has" source="KV-cache arithmetic; Shazeer (2019)">
+My lesson says that with $h$ heads the KV cache is "$h$ times the storage of single-head attention". Compared with one head of full width $d_{model}$, it is the same: $h\cdot d_k=d_{model}$ keys and values per token. The cache is "large" relative to MQA/GQA, which keep $h$ query heads but share fewer K/V heads.
+
+The lesson also says head redundancy "directly motivated MQA and GQA". Shazeer's MQA paper was motivated by **memory bandwidth during incremental decoding** (reloading all K/V at every step), and GQA (Ainslie et al. 2023) by recovering MHA quality at MQA-like speed. Prunability shows that the heads *can* share, but it was not the stated motivation.
+</Callout>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="view() after transpose()">
+`x.transpose(1, 2)` returns a non-contiguous tensor, and `.view(B, N, D)` then raises an error. Use `.contiguous().view(...)` or `.reshape(...)`.
+</Callout>
+
+<Callout variant="gotcha" title="Scaling by the model width">
+Use $\sqrt{d_k}=\sqrt{d_{model}/h}$. Dividing by $\sqrt{d_{model}}$ makes every head's softmax too flat.
+</Callout>
+
+<Callout variant="gotcha" title="Heads collapsing to the same pattern">
+If many heads learn the same pattern (often all attending to the first token), the layer behaves like a single head. See [attention collapse](/transformers/attention/attention-collapse/) for diagnosis.
+</Callout>

@@ -1,0 +1,169 @@
+---
+title: Linformer (Low-Rank Attention)
+description: Attention matrices are approximately low-rank, so project the N keys and values down to k learned summaries before attending — O(N·k) cost, why only K and V are projected, the fixed-length and encoder-only constraints, and the long-tail patterns it loses.
+tags: [transformers, attention, long-context, efficiency]
+level: advanced
+prerequisites: [transformers/attention/scaled-dot-product-attention, foundations/math/svd-low-rank]
+related: [transformers/long-context-attention/longformer, transformers/long-context-attention/linear-attention, transformers/long-context-attention/performer]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 8
+tldr:
+  - "The attention matrix $P=\\mathrm{softmax}(QK^\\top/\\sqrt d)$ is approximately **low-rank**: a few singular values hold most of its energy."
+  - "Linformer learns projections $E,F\\in\\mathbb R^{k\\times N}$ along the **sequence** axis: $K'=EK$, $V'=FV$ ($k\\times d$). Attention $\\mathrm{softmax}(QK'^\\top/\\sqrt d)V'$ is $N\\times k$: cost $O(Nkd)$."
+  - "Only K and V are projected: Q's rows are the outputs (one per token); K/V rows are just the things attended to."
+  - "Limits: $E,F$ assume the whole, **fixed-length** sequence is visible, so Linformer is encoder-only (RoBERTa-style) and cannot do causal decoding."
+  - "Low-rank truncation keeps broad patterns but blurs **rare, sharp** ones: a measured previous-token head keeps only 36% of its energy in the top 32 of 206 singular values."
+key_formulas:
+  - label: Linformer attention
+    tex: '\mathrm{softmax}\!\left(\frac{Q\,(EK)^\top}{\sqrt d}\right)(FV),\quad E,F\in\mathbb R^{k\times N}'
+  - label: Cost
+    tex: 'O(N\cdot k\cdot d)\ \text{instead of}\ O(N^2d)'
+quick_gotchas:
+  - "E and F have N columns, so the maximum sequence length is fixed at training time; shorter inputs are padded."
+  - "Projections can be shared across heads and layers to save parameters (the paper's 'layerwise sharing')."
+coverage:
+  covered: [definition, motivation, math, cost, tradeoffs, failure-modes, interview]
+  added: [visual, code, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/linear_time_complexity/03_lesson.md (all)
+references:
+  - title: Wang, Li, Khabsa, Fang & Ma (2020). Linformer — Self-Attention with Linear Complexity
+    url: https://arxiv.org/abs/2006.04768
+  - title: Bhojanapalli et al. (2020). Low-Rank Bottleneck in Multi-head Attention Models
+    url: https://arxiv.org/abs/2002.07028
+practice:
+  recall:
+    - q: What does Linformer project, and along which axis?
+      a: "Keys and values, along the sequence (token) axis: K' = EK and V' = FV with learned E, F of shape k × N, turning N key/value vectors into k learned summaries. Then ordinary softmax attention between the N queries and the k summaries: an N × k score matrix."
+    - q: Why is Q never projected?
+      a: "Each query row produces one output row; the model must output one vector per input token, so Q must keep its N rows. K and V rows only define what is attended over, so shrinking them to k is safe."
+    - q: Why is Linformer encoder-only?
+      a: "E and F mix all N positions at once, including future ones, and have a fixed size N. In causal decoding token i may only use tokens ≤ i and the visible set grows each step, which these projections cannot respect without leaking the future."
+  grill:
+    - q: Why does low-rank compression lose information that sparse attention keeps?
+      a: "Truncating to rank k keeps the top singular directions: broad, shared patterns (local smoothing, attention to special tokens). Rare, sharp, one-to-one links (a pronoun pointing at one distant noun, a previous-token head) live in the long tail of singular values and get smoothed away. Sparse methods compute exact scores on the pairs they keep; they fail by coverage, not precision."
+    - q: Linformer and Longformer are both O(N). Which would you choose?
+      a: "For a fixed-length encoder task where broad context matters and exact rare links less, Linformer is simple and fast. If you need causal decoding, variable length, or precise long-range links via chosen tokens, Longformer (window + global) is safer. Today, FlashAttention makes exact attention practical for most encoder lengths, which is why neither is common."
+  runit:
+    - prompt: "Score-matrix entries per head per layer at N = 16,384 for full attention vs Linformer with k = 256. How many times fewer for Linformer?"
+      code: |
+        N, k = 16_384, 256
+        full, lin = N * N, N * k
+        print(f"full {full:,}  linformer {lin:,}  ratio {full // lin}x")
+        print(full // lin)
+      answer: 64
+      tolerance: 0.001
+      explain: "N² / (N·k) = N / k = 64. The saving grows linearly with N because k is fixed."
+changelog:
+  - date: 2026-12-02
+    summary: Converted the Linformer study notes; added a measured singular-value analysis of real attention heads (low-rank in late layers, full-rank previous-token head), the fixed-length constraint, projection sharing and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Attention computes an $N\times N$ matrix $P=\mathrm{softmax}(QK^\top/\sqrt d)$. But does it really carry $N^2$ independent numbers' worth of information? If most of its rows are mixtures of a few common patterns, computing every entry is wasteful.
+
+## The key idea
+
+$P$ is approximately **low-rank** ([SVD](/foundations/math/svd-low-rank/): a few singular values dominate). So compress the $N$ keys and values into $k$ learned summaries **before** attention, and let each query attend to the summaries instead of all tokens:
+
+$$
+\mathrm{softmax}\!\left(\frac{Q\,(EK)^\top}{\sqrt d}\right)(FV),\qquad E,F\in\mathbb R^{k\times N}
+$$
+
+## How it works
+
+### Shapes
+
+| Tensor | Shape |
+| --- | --- |
+| $Q$ | $N\times d$ (unchanged) |
+| $K'=EK$, $V'=FV$ | $(k\times N)(N\times d)=k\times d$ |
+| Scores $QK'^\top$ | $N\times k$ (not $N\times N$) |
+| Output $\mathrm{softmax}(\cdot)V'$ | $N\times d$ |
+
+$E$ and $F$ are ordinary learned matrices, but they act on the **sequence** axis, unlike normal linear layers that act on features: like PCA over token positions, learned end to end. Cost: $O(Nkd)$ with $k$ fixed, so linear in $N$. The paper also shares $E,F$ across heads and even across layers with little loss.
+
+### Why only K and V
+
+The number of **query** rows is the number of outputs: every token needs an updated vector, so $Q$ keeps all $N$ rows. The number of **key/value** rows is only the number of things each query can look at, so shrinking it to $k$ changes what is attended over, not how many outputs there are.
+
+### Why it is encoder-only
+
+$E$ and $F$ mix all $N$ positions at once, future ones included, and have exactly $N$ columns. Causal decoding needs token $i$ to see only tokens $\le i$ and a growing set of positions; the projections can do neither without leaking the future. The paper built on RoBERTa, a bidirectional encoder with fixed-length inputs.
+
+## A worked example: is attention really low-rank?
+
+<Added>
+Measured on `all-MiniLM-L6-v2` with a 206-token passage: fraction of each head's attention-matrix energy ($\sum\sigma_i^2$) captured by the top singular values, averaged over 12 heads:
+
+| Layer | Top 8 | Top 32 | Top 64 | Worst head, top 32 |
+| --- | --- | --- | --- | --- |
+| 0 | 0.74 | 0.90 | 0.95 | **0.36** |
+| 3 | 0.92 | 0.98 | 1.00 | 0.88 |
+| 5 | 0.98 | 1.00 | 1.00 | 0.99 |
+
+Later layers are strongly low-rank: rank 32 captures almost everything, so Linformer's premise holds there. But in layer 0 one head keeps only **36%** of its energy in the top 32 directions. That is the **previous-token head** (each token puts all its weight on the token before it): a shifted identity matrix, which is full-rank by nature. Exactly the kind of sharp, one-to-one pattern that low-rank compression cannot represent.
+</Added>
+
+<Calculator
+	client:visible
+	title="Score entries: full vs Linformer"
+	inputs={[
+		{ id: 'N', label: 'Sequence length N', min: 512, max: 1048576, value: 16384, log: true },
+		{ id: 'k', label: 'Projected length k', min: 32, max: 2048, value: 256, log: true },
+	]}
+	outputs={[
+		{ label: 'Full attention N²', expr: 'N*N', format: 'int' },
+		{ label: 'Linformer N·k', expr: 'N*k', format: 'int' },
+		{ label: 'Reduction N/k', expr: 'N/k', format: 'x', main: true },
+	]}
+	caption="The saving is N/k per head per layer and grows with sequence length. The quality cost depends on how much of the attention lives in the long tail."
+/>
+
+## Where it breaks: the long tail
+
+Write $P=\sum_i\sigma_iu_iv_i^\top$ with $\sigma_1\ge\sigma_2\ge\dots$ Keeping rank $k$ keeps the first $k$ terms and drops the **long tail**. Small singular values are small **on average**, not unimportant for every input. The tail tends to hold rare, sharp, specific links: a pronoun near the end of a document resolving to one noun mentioned once, far earlier, or a head that attends exactly one position back. Low-rank projection smooths these away.
+
+[Sparse methods](/transformers/long-context-attention/sparse-attention/) fail differently: they compute **exact** scores on a chosen subset of pairs and miss only what falls outside it.
+
+| | Low-rank (Linformer) | Sparse ([Longformer](/transformers/long-context-attention/longformer/), BigBird) |
+| --- | --- | --- |
+| What is approximated | Every score, through a shared compressed basis | Nothing; pairs outside the pattern are skipped |
+| Error type | **Precision**: rare sharp links blurred | **Coverage**: out-of-pattern links missed |
+| Causal decoding | No | Yes (window) |
+| Variable length | No (fixed $N$) | Yes |
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Instead of letting every student ask every other student, the class elects $k$ representatives who summarise everyone's notes; each student asks only the representatives. It works when the class mostly agrees, and fails when one student holds a unique fact.
+</TabItem>
+<TabItem label="💾 Cost">
+$O(Nkd)$ time, $O(Nk)$ memory for scores, plus $2kN$ parameters per projection pair (less with sharing). Fixed $N$ means padding short inputs to the maximum.
+</TabItem>
+<TabItem label="🎤 Interview">
+**Expected at whiteboard level:** the projection shapes, why only K/V, $O(Nk)$ cost, encoder-only limitation, and the precision-vs-coverage contrast with sparse attention. The Johnson–Lindenstrauss-based proof of the low-rank bound is rarely asked.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Fixed maximum length">
+$E$ and $F$ are $k\times N_{max}$. Longer inputs cannot be processed without new projections; shorter ones are padded (and the padding must be masked before projection, or it leaks into the summaries).
+</Callout>
+
+<Callout variant="gotcha" title="Choosing k">
+Too small a $k$ blurs even common patterns; too large erases the speed-up. The paper found $k$ of 128–256 competitive with RoBERTa at lengths 512–4,096; re-check for your data, especially if exact retrieval matters.
+</Callout>

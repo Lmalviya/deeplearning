@@ -19,9 +19,9 @@ tldr:
   - "Neither cosine similarity nor $1-\\cos$ is a true metric, so search structures that rely on the triangle inequality need care."
 key_formulas:
   - label: Cosine similarity
-    tex: \cos\theta=\frac{u\cdot v}{\lVert u\rVert_2\,\lVert v\rVert_2}
+    tex: '\cos\theta=\frac{u\cdot v}{\lVert u\rVert_2\,\lVert v\rVert_2}'
   - label: Euclidean distance on unit vectors
-    tex: \lVert \hat u-\hat v\rVert_2=\sqrt{2\,(1-\cos\theta)}
+    tex: '\lVert \hat u-\hat v\rVert_2=\sqrt{2\,(1-\cos\theta)}'
 quick_gotchas:
   - "Scale tabular features before using Euclidean or Manhattan distance, or the feature with the biggest units wins."
   - "On un-normalised vectors, dot-product search favours long vectors, not similar ones."

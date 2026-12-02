@@ -14,8 +14,13 @@ for f in files:
             in_list = ln.strip() in LIST_KEYS
         elif in_list and re.match(r'^  - ', ln):
             item = ln[4:]
-            if not item.startswith(('"', "'")):
+            fully_quoted = len(item) > 1 and item[0] in '"\'' and item.rstrip()[-1] == item[0]
+            if not fully_quoted:
                 ln = '  - ' + json.dumps(item, ensure_ascii=False)
+        # key_formulas tex values: single-quote (YAML single quotes keep backslashes literal)
+        tm = re.match(r'^(\s+tex: )(.*)$', ln)
+        if tm and tm.group(2) and not tm.group(2).startswith(("'", '"', '|', '>')):
+            ln = tm.group(1) + "'" + tm.group(2).replace("'", "''") + "'"
         out.append(ln)
     fm = '\n'.join(out)
     if fm != m.group(1):

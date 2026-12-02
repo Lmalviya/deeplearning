@@ -1,0 +1,260 @@
+---
+title: Attention Masking (Causal, Padding, Combined)
+description: How masks decide which tokens may attend to which — the causal mask that makes next-token training honest, the padding mask for batches, how they combine, and the NaN traps in real implementations.
+tags: [transformers, attention]
+level: intermediate
+prerequisites: [transformers/attention/scaled-dot-product-attention]
+related: [nlp/encoder-models/bert, transformers/attention/cross-attention, transformers/efficient-attention/kv-cache, transformers/long-context-attention/attention-sinks]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 2
+tldr:
+  - "A mask $M$ is **added to the scores before the softmax**: 0 = allowed, $-\\infty$ = blocked. $e^{-\\infty}=0$, so blocked keys get exactly zero weight and the rest still sum to 1."
+  - "**Causal mask**: token $i$ sees only $j\\le i$ (lower triangle). Without it, next-token training lets the model copy the answer and it fails at inference."
+  - "**Padding mask**: block **keys** that are [PAD] so real tokens never read padding."
+  - "Decoders combine both; encoders (BERT) use padding only; cross-attention uses the encoder's padding mask only."
+  - "Traps: a fully masked row gives **NaN**; `0 × −∞ = NaN` when building masks by multiplication; PyTorch's boolean masks mean *opposite* things in `F.scaled_dot_product_attention` (True = attend) and `nn.MultiheadAttention` (True = block)."
+key_formulas:
+  - label: Masked attention
+    tex: '\mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}+M\right)V,\qquad M_{ij}\in\{0,-\infty\}'
+  - label: Causal mask
+    tex: 'M_{ij}=\begin{cases}0&j\le i\\-\infty&j>i\end{cases}'
+quick_gotchas:
+  - "Mask keys, not queries, for padding."
+  - "Rows with no allowed key (e.g. left-padded queries) turn into NaN with true −∞."
+  - "Build additive masks with masked_fill, never by multiplying a 0/1 tensor by −∞."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual, production]
+  thin: [cost]
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_1_2.md (all)
+  - llm_basic/04_attention.ipynb § Masked Attention
+references:
+  - title: Vaswani et al. (2017). Attention Is All You Need, §3.2.3
+    url: https://arxiv.org/abs/1706.03762
+  - title: PyTorch documentation — torch.nn.functional.scaled_dot_product_attention
+    url: https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
+  - title: PyTorch documentation — torch.nn.MultiheadAttention (attn_mask, key_padding_mask)
+    url: https://pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html
+practice:
+  recall:
+    - q: How is a mask applied in attention, and why does −∞ work?
+      a: "It is added to the scaled scores before the softmax: 0 where allowed, −∞ where blocked. exp(−∞) = 0, so blocked keys get exactly zero weight, and the softmax's own normalisation makes the remaining weights sum to 1."
+    - q: What does the causal mask look like for 4 tokens?
+      a: "Zeros on and below the diagonal, −∞ above it: token 1 sees only itself, token 4 sees tokens 1–4. torch.triu(torch.full((n, n), -inf), diagonal=1)."
+    - q: For a padding mask, do you block queries or keys? Why?
+      a: "Keys. No real token should read information from a [PAD] position. Pad queries can run; their outputs are simply ignored (and excluded from the loss)."
+    - q: Which masks do BERT, GPT and a translation model's cross-attention use?
+      a: "BERT: padding only (bidirectional). GPT: causal + padding. Cross-attention: only the encoder's padding mask on K/V; the decoder's causality is enforced in its own self-attention."
+  grill:
+    - q: Is masking after the softmax wrong?
+      a: "Zeroing future weights and renormalising gives exactly the same weights as the pre-softmax −∞ mask. Zeroing without renormalising is wrong (rows no longer sum to 1). The pre-softmax form is preferred because it is one fused, standard operation and never computes probabilities for blocked positions."
+    - q: Why do causal models train in parallel but generate one token at a time?
+      a: "With teacher forcing, the whole target sequence is known, so one forward pass with a causal mask computes all next-token predictions at once. At inference the next token does not exist until it is sampled, so generation is sequential; the KV cache avoids recomputing past keys and values."
+    - q: When can a row of the mask be entirely −∞, and what happens?
+      a: "When a query has no allowed key: e.g. left-padded batches where a pad query is causally limited to pad keys, or sliding-window or document masks that exclude everything. softmax of all −∞ is 0/0 = NaN, which then spreads through the network. Use a large finite negative (−1e9 or the dtype's min), or detect such rows and zero their outputs."
+  breakit:
+    - title: Loss is NaN from the first step after adding padding support
+      symptoms: "A decoder trains fine with batch size 1. With padded batches the loss is NaN immediately. The mask builder does pad.float() * float('-inf')."
+      postmortem: "For real tokens pad is 0, and 0 × −∞ = NaN, so every allowed position became NaN. Fix: mask = torch.zeros(...).masked_fill(pad, float('-inf')), or pass a boolean mask to the attention function. Also check for fully masked rows."
+      root_cause: Building an additive mask by multiplying 0/1 by −∞.
+  runit:
+    - prompt: "Token 2 has scaled scores [1.2, 0.8, 0.5, 0.9] over 4 keys and a causal mask. What weight does it give key 1?"
+      code: |
+        import numpy as np
+        scores = np.array([1.2, 0.8, 0.5, 0.9])
+        mask = np.array([0.0, 0.0, -np.inf, -np.inf])    # token 2 sees keys 1 and 2
+        z = scores + mask
+        w = np.exp(z - z.max()); w /= w.sum()
+        print(w.round(4))
+        print(round(w[0], 3))
+      answer: 0.599
+      tolerance: 0.002
+      explain: "Only e^1.2 = 3.32 and e^0.8 = 2.23 survive; 3.32 / 5.55 = 0.599 and 0.401. Keys 3 and 4 get exactly 0."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the masking lesson and notebook; corrected the combined-mask code (0 × −∞ = NaN) and the 'handles all −∞ rows' claim; resolved the before/after-softmax conflict; added PyTorch's opposite boolean conventions and a mask explorer.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Plain [self-attention](/transformers/attention/scaled-dot-product-attention/) lets every token attend to every token, past and future. That is right for understanding tasks, where the whole sentence is available. It is wrong for **generation**: when predicting token $t$, tokens $t+1,t+2,\dots$ do not exist yet. If the model can see them during training, it learns to copy the answer, and then fails at inference when they are missing (a train–test mismatch).
+
+Batching causes a second problem. Sequences of different lengths are padded to the same length with `[PAD]` tokens, and real tokens must not pick up noise from them.
+
+## The key idea
+
+Decide, for every (query, key) pair, whether attention is allowed, and enforce it by **adding** a mask to the scores before the softmax:
+
+$$
+\mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}+M\right)V,\qquad M_{ij}=\begin{cases}0&\text{allowed}\\-\infty&\text{blocked}\end{cases}
+$$
+
+Since $e^{-\infty}=0$, blocked keys get exactly zero weight, and the softmax's own normalisation makes the remaining weights sum to 1.
+
+## How it works
+
+### The causal (look-ahead) mask
+
+Token $i$ may attend to $j\le i$ only:
+
+```
+         key 1   key 2   key 3   key 4
+query 1 [  0      -∞      -∞      -∞  ]
+query 2 [  0       0      -∞      -∞  ]
+query 3 [  0       0       0      -∞  ]
+query 4 [  0       0       0       0  ]
+```
+
+"Causal" means each token can only be influenced by tokens that precede it. With this one mask, a decoder computes **all** next-token predictions of a training sequence in a single parallel pass (teacher forcing), and each prediction is honest.
+
+### The padding mask
+
+Block the **keys** that are padding, for every query:
+
+```
+Sequence: ["The", "cat", "sat", "[PAD]", "[PAD]"]
+mask row (same for every query): [0, 0, 0, -∞, -∞]
+```
+
+Pad *queries* still produce outputs; they are ignored downstream and excluded from the loss.
+
+### Combining them
+
+Decoders need both. Both use the $-\infty$ convention, so the masks are combined by adding them (or with a logical AND on boolean "allowed" masks).
+
+<MaskGrid
+	client:visible
+	title="Mask explorer"
+	n={8}
+	showW={true}
+	wLabel="Window / prefix w"
+	showG={true}
+	gLabel="Pad tokens g"
+	g={2}
+	presets={[
+		{ label: 'Causal', expr: 'j <= i', note: 'Decoder self-attention (GPT, LLaMA).' },
+		{ label: 'Padding (right)', expr: 'j < n - g', note: 'Encoder self-attention (BERT): every query sees every real key; the last g keys are [PAD].' },
+		{ label: 'Causal + right padding', expr: 'j <= i && j < n - g', note: 'Decoder training batch. Every query still has at least key 0 available.' },
+		{ label: 'Causal + left padding', expr: 'j <= i && j >= g', note: 'Batched generation usually pads on the left. The first g rows have NO allowed key: with true −∞ they become NaN.' },
+		{ label: 'Prefix-LM', expr: 'j <= i || j < w', note: 'The first w tokens (the prompt) see each other bidirectionally; the rest are causal (T5 prefix-LM, some multimodal models).' },
+	]}
+	caption="Rows are queries, columns keys; filled cells are allowed. Change the pad count and the prefix to see how the patterns combine."
+/>
+
+### Masks by architecture
+
+| Model / layer | Mask |
+| --- | --- |
+| Encoder self-attention (BERT) | Padding only (bidirectional) |
+| Decoder self-attention (GPT, LLaMA) | Causal + padding |
+| Encoder–decoder cross-attention | Encoder padding mask on K/V only |
+
+<Mermaid
+	client:visible
+	caption="In cross-attention the encoder output is fully known, so only its [PAD] positions are masked. The decoder's causality was already enforced in its own self-attention layer."
+	chart={`flowchart TD
+    ENC["Encoder output<br/>(full source sentence)"] -->|"K, V — padding mask only"| ATT["Cross-attention"]
+    DEC["Decoder states<br/>(already causal from self-attention)"] -->|"Q"| ATT
+    ATT --> OUT["Output per decoder token"]`}
+/>
+
+BERT uses no causal mask because its task, masked-language modelling, needs context from both sides of each hidden word. GPT's task, next-token prediction, needs a causal mask for honest training and matches inference. (See [BERT](/nlp/encoder-models/bert/).)
+
+## A worked example
+
+Token 2 of 4 with scaled scores $[1.2, 0.8, 0.5, 0.9]$ and causal mask row $[0, 0, -\infty, -\infty]$:
+
+$$
+[1.2, 0.8, -\infty, -\infty]\ \xrightarrow{\exp}\ [3.32, 2.23, 0, 0]\ \xrightarrow{\div5.55}\ [0.599, 0.401, 0, 0]
+$$
+
+Keys 3 and 4 are invisible, and the weights still sum to 1.
+
+<Callout variant="conflict" title="Is masking after the softmax wrong?">
+My site's original attention page said masking after the softmax is wrong because "probability mass leaked from the future still shaped the other weights". My lesson says it is "mathematically equivalent but less clean". Both are partly right. Zeroing the future weights **and renormalising** gives exactly the same weights as the $-\infty$ mask (checked: both give $[0.599, 0.401, 0, 0]$ here). Zeroing **without** renormalising is wrong, because rows no longer sum to 1. The pre-softmax form is the standard because it is one fused operation and never has to fix up a distribution afterwards.
+</Callout>
+
+## Implementation
+
+```python
+import torch
+import torch.nn.functional as F
+
+def causal_mask(n):
+    # 0 on and below the diagonal, -inf above
+    return torch.triu(torch.full((n, n), float("-inf")), diagonal=1)
+
+def combined_mask(n, pad):                       # pad: (B, n) bool, True = [PAD]
+    causal = causal_mask(n).unsqueeze(0)         # (1, n, n)
+    key_pad = torch.zeros(pad.shape).masked_fill(pad, float("-inf")).unsqueeze(1)  # (B, 1, n)
+    return causal + key_pad                      # (B, n, n), broadcast over queries
+
+def attention(Q, K, V, mask=None):
+    scores = Q @ K.transpose(-2, -1) / Q.size(-1) ** 0.5
+    if mask is not None:
+        scores = scores + mask                   # additive, never multiplicative
+    return F.softmax(scores, dim=-1) @ V
+```
+
+<Callout variant="corrected" title="The combined-mask code produced NaN everywhere" source="Verified with PyTorch 2.12">
+My lesson builds the padding part with `pad = padding_mask.float() * float('-inf')`. For real tokens that is $0\times(-\infty)$, which is **NaN** in IEEE floating point, not 0: the code returns `[nan, nan, nan, -inf, -inf]`, and the whole attention output becomes NaN. Use `masked_fill` (as above) or pass a boolean mask.
+</Callout>
+
+<Callout variant="corrected" title="A row with no allowed key is NaN, not 'handled'" source="Verified with PyTorch 2.12">
+My lesson says the $-\infty$ trick "handles edge cases (e.g. all visible tokens get $-\infty$ scores) correctly". It does not: `softmax([-inf, -inf, -inf])` is $0/0$ = **NaN**. Such rows appear with left padding (a pad query whose only causal keys are pads), or with document and window masks. Fixes: use a large finite negative (`torch.finfo(dtype).min` or $-10^9$) so the row becomes uniform instead, or zero those rows' outputs explicitly.
+</Callout>
+
+<Added>
+**PyTorch's two boolean conventions are opposite.** In `F.scaled_dot_product_attention`, a boolean `attn_mask` means **True = may attend**. In `nn.MultiheadAttention` (`attn_mask` and `key_padding_mask`), **True = blocked**. Hugging Face `attention_mask` tensors use 1 = real token. Passing a mask from one API to another without flipping it silently inverts the pattern. Check with a tiny example whenever you switch APIs.
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A causal mask is an exam rule: when answering question $t$ you may look at your answers to questions $1\dots t$, never ahead. A padding mask is ignoring the blank pages stapled to the short essays so the pile has equal height.
+</TabItem>
+<TabItem label="💾 Cost">
+The mask itself is free, but it is wasted work for dense kernels: half of a causal score matrix is computed and then discarded. FlashAttention skips fully masked tiles, so causal attention costs about half of bidirectional. Storing explicit $(B,n,n)$ masks is expensive at long context; kernels take a `is_causal=True` flag instead.
+</TabItem>
+<TabItem label="🏭 Production">
+- Prefer `F.scaled_dot_product_attention(q, k, v, is_causal=True)` over a hand-built causal mask; it lets the kernel skip masked tiles.
+- For batched generation, pad on the **left** so new tokens line up at the end, and make sure fully masked rows cannot produce NaN.
+- Packed sequences (several documents in one row) need a block-diagonal causal "document mask" so documents cannot attend to each other.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why doesn't BERT use a causal mask?"** MLM needs both-side context. **"In cross-attention, which side is causal?"** Neither within cross-attention: K/V (encoder) get only a padding mask; the decoder's causality is enforced in its self-attention layer.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Bidirectional (padding only) | Causal |
+| --- | --- | --- |
+| Context per token | Both sides | Left only |
+| Training task | Masked-token prediction | Next-token prediction (every position trains) |
+| Can generate left-to-right | No | Yes |
+| Best for | Understanding, classification, extraction | Generation, completion |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Masking queries instead of keys">
+A padding mask applied over the **query** axis leaves real tokens free to read `[PAD]` keys. The mask must broadcast as $(B, 1, 1, n_k)$ over heads and queries.
+</Callout>
+
+<Callout variant="gotcha" title="Causal mask built for the wrong length with a KV cache">
+During cached generation the query length is 1 and the key length is $t$. A square causal mask of the query length is wrong; the new token may attend to every cached key. Most libraries handle this; hand-written loops often do not.
+</Callout>
+
+My lesson also connects masking to [attention sinks](/transformers/long-context-attention/attention-sinks/): under a causal mask the first tokens are visible to every query, and models learn to dump excess attention there.

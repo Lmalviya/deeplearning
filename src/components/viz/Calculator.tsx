@@ -75,10 +75,10 @@ export function compile(expr: string, ids: string[]): (vals: number[]) => number
 export function formatValue(v: number, format: Format = 'fixed', digits = 2): string {
 	if (!Number.isFinite(v)) return '—';
 	const abs = Math.abs(v);
-	const sig = (x: number, d = 3) => Number(x.toPrecision(d)).toLocaleString(undefined, { maximumFractionDigits: 3 });
+	const sig = (x: number, d = 3) => Number(x.toPrecision(d)).toLocaleString('en-US', { maximumFractionDigits: 3 });
 	switch (format) {
 		case 'int':
-			return Math.round(v).toLocaleString();
+			return Math.round(v).toLocaleString('en-US');
 		case 'params':
 		case 'tokens': {
 			const suffix = format === 'tokens' ? ' tokens' : '';
@@ -86,7 +86,7 @@ export function formatValue(v: number, format: Format = 'fixed', digits = 2): st
 			if (abs >= 1e9) return sig(v / 1e9) + 'B' + suffix;
 			if (abs >= 1e6) return sig(v / 1e6) + 'M' + suffix;
 			if (abs >= 1e3) return sig(v / 1e3) + 'K' + suffix;
-			return Math.round(v).toLocaleString() + suffix;
+			return Math.round(v).toLocaleString('en-US') + suffix;
 		}
 		case 'flops':
 			if (abs >= 1e18) return sig(v / 1e18) + ' EFLOP';
@@ -101,9 +101,9 @@ export function formatValue(v: number, format: Format = 'fixed', digits = 2): st
 			if (abs >= 1e3) return sig(v / 1e3) + ' KB';
 			return Math.round(v) + ' B';
 		case 'gb':
-			return (abs < 10 ? v.toFixed(2) : abs < 100 ? v.toFixed(1) : Math.round(v).toLocaleString()) + ' GB';
+			return (abs < 10 ? v.toFixed(2) : abs < 100 ? v.toFixed(1) : Math.round(v).toLocaleString('en-US')) + ' GB';
 		case 'mb':
-			return (abs < 10 ? v.toFixed(2) : Math.round(v).toLocaleString()) + ' MB';
+			return (abs < 10 ? v.toFixed(2) : Math.round(v).toLocaleString('en-US')) + ' MB';
 		case 'pct':
 			return (abs < 0.1 ? v.toFixed(4) : abs < 10 ? v.toFixed(2) : v.toFixed(1)) + '%';
 		case 'x':
@@ -111,7 +111,7 @@ export function formatValue(v: number, format: Format = 'fixed', digits = 2): st
 		case 'sci':
 			return v.toExponential(digits);
 		default:
-			return v.toLocaleString(undefined, { maximumFractionDigits: digits });
+			return v.toLocaleString('en-US', { maximumFractionDigits: digits });
 	}
 }
 
@@ -184,7 +184,7 @@ export default function Calculator({ title, inputs, presets, outputs = [], bars,
 								<span className="field-label">
 									{inp.label}
 									<span className="num">
-										{vals[inp.id].toLocaleString()}
+										{vals[inp.id].toLocaleString('en-US')}
 										{inp.unit ? ` ${inp.unit}` : ''}
 									</span>
 								</span>

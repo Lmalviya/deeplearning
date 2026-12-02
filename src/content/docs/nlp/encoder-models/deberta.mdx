@@ -1,0 +1,237 @@
+---
+title: DeBERTa (Disentangled Attention)
+description: An encoder that keeps "what a word is" and "where it is" as separate vectors, scores attention from content-to-content, content-to-position and position-to-content terms with relative positions, and re-injects absolute position only at the end.
+tags: [nlp, transformers, encoders, positional-encoding]
+level: advanced
+prerequisites: [nlp/encoder-models/bert]
+related: [transformers/attention/scaled-dot-product-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 3
+tldr:
+  - "BERT **adds** token and absolute position embeddings at the input, so content and position are fused into one vector before attention starts."
+  - "DeBERTa keeps two vectors per token — content $H_i$ and a **relative** position embedding — and splits the attention score into **content→content + content→position + position→content** (position→position is dropped)."
+  - "Relative distance $\\delta(i,j)$ is clipped to $[-k, k)$; the score is scaled by $1/\\sqrt{3d}$ because three terms are summed."
+  - "**Enhanced Mask Decoder (EMD)**: absolute positions are added back just before the MLM prediction layer, where they are needed (e.g. 'store' vs 'mall' in 'a new store opened beside the new mall')."
+  - "DeBERTa-v3 adds ELECTRA-style replaced-token detection and is still a top choice for fine-tuned classification and NER."
+key_formulas:
+  - label: Disentangled attention score
+    tex: 'A_{ij}=\underbrace{Q^c_iK^{c\top}_j}_{\text{c2c}}+\underbrace{Q^c_iK^{r\top}_{\delta(i,j)}}_{\text{c2p}}+\underbrace{K^c_jQ^{r\top}_{\delta(j,i)}}_{\text{p2c}}'
+  - label: Scaled attention
+    tex: '\mathrm{softmax}\!\left(\frac{A}{\sqrt{3d}}\right)V^c'
+  - label: Clipped relative distance
+    tex: '\delta(i,j)=\begin{cases}0&i-j\le-k\\2k-1&i-j\ge k\\i-j+k&\text{otherwise}\end{cases}'
+quick_gotchas:
+  - "Position→position is omitted because, with relative positions only, it carries no information about the tokens."
+  - "The relative-position table is shared across layers, but each layer has its own projections of it."
+  - "Without EMD, a relative-only model cannot tell absolute sentence role (e.g. subject vs object at the same relative distance)."
+coverage:
+  covered: [definition, motivation, math]
+  added: [visual, code, cost, tradeoffs, production, failure-modes, interview]
+  thin: []
+sources:
+  - llm_basic/05_deBerta.ipynb § 1 Context & motivation, § 2 Disentangled attention (intro)
+references:
+  - title: He, Liu, Gao & Chen (2021). DeBERTa — Decoding-enhanced BERT with Disentangled Attention
+    url: https://arxiv.org/abs/2006.03654
+  - title: He, Gao & Chen (2023). DeBERTaV3 — Improving DeBERTa using ELECTRA-Style Pre-Training with Gradient-Disentangled Embedding Sharing
+    url: https://arxiv.org/abs/2111.09543
+  - title: Shaw, Uszkoreit & Vaswani (2018). Self-Attention with Relative Position Representations
+    url: https://arxiv.org/abs/1803.02155
+practice:
+  recall:
+    - q: What does "disentangled" mean in DeBERTa?
+      a: "Each token keeps two separate vectors through every layer: a content vector and a (relative) position embedding. They are never summed at the input; attention combines them through separate score terms."
+    - q: Name the attention terms DeBERTa uses and the one it drops.
+      a: "Content-to-content (Q^c·K^c), content-to-position (token i's content query vs the relative-position key for δ(i,j)), and position-to-content (token j's content key vs the relative-position query for δ(j,i)). Position-to-position is dropped: with relative positions only it says nothing about the tokens."
+    - q: Why is the score divided by √(3d) instead of √d?
+      a: "Three dot products of similar variance are summed, so the variance is about three times larger; dividing by √(3d) keeps the softmax inputs at the same scale as in standard attention."
+    - q: What is the Enhanced Mask Decoder for?
+      a: "Relative positions alone cannot express absolute roles. EMD adds absolute position embeddings after the Transformer layers, right before the masked-token prediction head, so the model can use them for decoding without having them fused into content from the start."
+  grill:
+    - q: Why can't relative positions alone solve "a new store opened beside the new mall" with 'store' and 'mall' masked?
+      a: "Both masked words have the same local context ('new' before them) and similar relative distances to their neighbours. Which is the subject depends on absolute position in the sentence. EMD supplies that information at decoding time."
+    - q: How does DeBERTa differ from RoBERTa?
+      a: "RoBERTa improved BERT's training recipe (more data, dynamic masking, no NSP) but kept the architecture, including summed absolute positions. DeBERTa changes the architecture (disentangled attention with relative positions, EMD) and matched or beat RoBERTa-large while pretraining on about half the data."
+  runit:
+    - prompt: "With k = 4, what bucket index does DeBERTa's clipped relative distance δ(i, j) give for query i = 10 and key j = 3?"
+      code: |
+        def delta(i, j, k):
+            d = i - j
+            if d <= -k:
+                return 0
+            if d >= k:
+                return 2 * k - 1
+            return d + k
+        k = 4
+        print([delta(5, j, k) for j in range(11)])
+        print(delta(10, 3, k))
+      answer: 7
+      tolerance: 0.001
+      explain: "i − j = 7 ≥ k = 4, so it is clipped to the last bucket, 2k − 1 = 7. Distances −3…3 map to buckets 1…7 via d + k; anything ≤ −4 goes to bucket 0."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the DeBERTa notebook (motivation and attention intro); completed the disentangled-attention math, EMD, v3 and results from the papers; added the relative-distance visual and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[BERT](/nlp/encoder-models/bert/) builds each token's input as
+
+$$
+\text{input}_i=\text{embed}(\text{token}_i)+\text{embed}(\text{position}_i)+\text{embed}(\text{segment}_i)
+$$
+
+My notes name two consequences:
+
+1. **Content and position are entangled.** "bank" at position 5 becomes one fused vector. When you read "He sat by the river bank", you do two separate things: use the *content* of nearby words ("river") for meaning, and use their *distance* to weigh relevance. BERT's attention has to untangle both from one dot product.
+2. **Absolute positions are the wrong signal for syntax.** In "The cat sat" "cat" is at position 2; in "Honestly, the cat sat" it is at position 4, but its relation to "sat" (one step before) is identical. What matters is mostly **relative** distance.
+
+RoBERTa improved BERT's training but did not touch either limitation.
+
+## The key idea
+
+Keep two separate "files" per token, as my notes' detective analogy puts it: a **description** (content) and a **location log** (position). Cross-reference them during attention, and merge them only at the very end. Concretely:
+
+| Problem | DeBERTa's fix |
+| --- | --- |
+| Content and position fused too early | **Disentangled attention**: separate vectors, separate score terms |
+| Relative positions not modelled explicitly | Relative-position embeddings inside attention |
+| Absolute position still needed for some predictions | **Enhanced Mask Decoder**: re-inject absolute positions just before the output |
+
+## How it works
+
+### Disentangled attention
+
+Standard attention computes one score per pair, $q_i\cdot k_j/\sqrt d$, from fused vectors. DeBERTa has content vectors $H$ and a shared table of relative-position embeddings $P$ (one row per distance bucket), and projects both:
+
+$$
+Q^c=HW_q,\quad K^c=HW_k,\quad V^c=HW_v,\qquad Q^r=PW_{q,r},\quad K^r=PW_{k,r}
+$$
+
+In principle a pair (content or position of $i$) × (content or position of $j$) gives four terms. DeBERTa uses three:
+
+$$
+A_{ij}=\underbrace{Q^c_iK^{c\top}_j}_{\text{content→content}}+\underbrace{Q^c_iK^{r\top}_{\delta(i,j)}}_{\text{content→position}}+\underbrace{K^c_jQ^{r\top}_{\delta(j,i)}}_{\text{position→content}}
+$$
+
+$$
+H_{\text{out}}=\mathrm{softmax}\!\left(\frac{A}{\sqrt{3d}}\right)V^c
+$$
+
+<Stepper
+	title="Reading the three terms for “river” → “bank”"
+	steps={[
+		{ title: 'Content → content', body: 'Does the *meaning* of "bank" (query) match the meaning of "river" (key)? This is ordinary attention without positions.' },
+		{ title: 'Content → position', body: 'Given that I am "bank", how much do I care about a word **one step to my left**? The query is content; the key is the relative-position embedding for δ(i, j).' },
+		{ title: 'Position → content', body: 'Given that "river" sits one step before me, how relevant is *its content* from that offset? The key is content of j; the query is the relative-position embedding for δ(j, i).' },
+		{ title: 'Position → position (dropped)', body: 'How much does offset −1 attend to offset −1? With relative positions only, this term is the same for every token pair at that distance and carries no information about the words, so DeBERTa omits it.' },
+		{ title: 'Scale and mix', body: 'Three terms of similar variance are summed, so divide by $\\sqrt{3d}$ instead of $\\sqrt d$, then softmax and weight the **content** values $V^c$.' },
+	]}
+/>
+
+### Relative distance, clipped
+
+Distances beyond $\pm k$ are rarely informative, so they are clipped into $2k$ buckets:
+
+$$
+\delta(i,j)=\begin{cases}0&i-j\le-k\\2k-1&i-j\ge k\\i-j+k&\text{otherwise}\end{cases}
+$$
+
+<MaskGrid
+	client:visible
+	title="Relative-distance bucket δ(i, j)"
+	n={12}
+	w={4}
+	wLabel="Max distance k"
+	presets={[
+		{ label: 'δ(i, j)', expr: 'i - j <= -w ? 0 : (i - j >= w ? 2*w - 1 : i - j + w)', note: 'Each diagonal is one bucket; everything farther than k shares the edge bucket. One embedding per bucket, so the table has 2k rows.' },
+		{ label: 'BERT absolute position (key j)', expr: 'j', note: 'With absolute positions, the key at column j always carries the same position signal regardless of the query.' },
+	]}
+	caption="Rows are query positions i, columns key positions j. The relative pattern is the same along every diagonal: 'one step to my left' means the same thing anywhere in the sentence. DeBERTa uses k = 512 in practice."
+/>
+
+### Enhanced Mask Decoder (EMD)
+
+Relative positions cannot express absolute role. The paper's example: in "a new **store** opened beside the new **mall**" with both nouns masked, local context ("new ___") is the same for both; which noun is the subject depends on where it is in the sentence. DeBERTa therefore adds **absolute** position embeddings **after** the Transformer layers, just before the softmax that predicts masked tokens (implemented as two extra decoding layers that share weights). Absolute information is available for decoding without contaminating the content stream throughout the network. For fine-tuning, the EMD is not needed; task heads sit on the encoder output.
+
+<Callout variant="verify" title="Implementation details of EMD">
+The "two shared-weight layers with absolute positions added to the query input" detail is my reading of the paper's §3.2 and the reference code. If you implement DeBERTa yourself, check the official `microsoft/DeBERTa` repository.
+</Callout>
+
+## A worked example
+
+<Added>
+Results from the papers:
+
+- DeBERTa-large, pretrained on 78 GB of text, matched or beat RoBERTa-large (160 GB) on GLUE, SQuAD and RACE: about half the data.
+- A 1.5B-parameter DeBERTa was the first single model to exceed the human baseline on SuperGLUE (89.9 vs 89.8; ensemble 90.3), in early 2021.
+- **DeBERTa-v3** replaced masked-token prediction with ELECTRA's **replaced-token detection** (a small generator fills in masks; the main model classifies every token as original or replaced, so every position gives a training signal) plus *gradient-disentangled embedding sharing*. DeBERTa-v3-base became a default for fine-tuned classification, NER and cross-encoder reranking.
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Two separate files per suspect: a description and a location log. Asking "does this description fit someone who was near the crime?" is easy when the files are separate, and impossible once they are blended into one blurry profile.
+</TabItem>
+<TabItem label="💾 Cost">
+Extra per layer: the two relative-position projections $W_{q,r}, W_{k,r}$ ($2d^2$ parameters) and two extra score terms. Computing $Q^cK^{r\top}$ against all $2k$ buckets and gathering by $\delta$ costs about as much as a second attention-score computation, so attention is somewhat slower than BERT's. DeBERTa-v3 uses a 128K-token SentencePiece vocabulary, so its embedding table is large relative to its backbone.
+</TabItem>
+<TabItem label="🏭 Production">
+- For fine-tuned understanding tasks (classification, NER, NLI, reranking) on a modest budget, `microsoft/deberta-v3-base` / `-large` remain strong baselines; ModernBERT is a newer alternative with longer context.
+- DeBERTa is known to be sensitive in FP16 training; use BF16 or FP32 if losses go NaN.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What is disentangled attention?"** Content and relative position are kept as separate vectors; the attention score is the sum of content→content, content→position and position→content dot products (scaled by √(3d)), with relative distance clipped to ±k. Absolute positions are added only in the Enhanced Mask Decoder before the MLM head.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import numpy as np
+rng = np.random.default_rng(0)
+n, d, k = 6, 8, 3
+H = rng.normal(size=(n, d))                 # content vectors
+P = rng.normal(size=(2 * k, d))             # relative-position table (2k buckets)
+Wq, Wk, Wqr, Wkr = (rng.normal(size=(d, d)) / np.sqrt(d) for _ in range(4))
+
+Qc, Kc, Qr, Kr = H @ Wq, H @ Wk, P @ Wqr, P @ Wkr
+idx = np.arange(n)
+delta = np.clip(idx[:, None] - idx[None, :], -k, k - 1) + k   # (n, n) bucket ids, 0..2k-1
+
+c2c = Qc @ Kc.T
+c2p = np.take_along_axis(Qc @ Kr.T, delta, axis=1)        # query content vs key's relative position
+p2c = np.take_along_axis(Kc @ Qr.T, delta.T, axis=1).T     # key content vs query's relative position
+A = (c2c + c2p + p2c) / np.sqrt(3 * d)
+W = np.exp(A - A.max(1, keepdims=True)); W /= W.sum(1, keepdims=True)
+print(delta)
+print(W.sum(1).round(6))
+```
+
+Expected output: the bucket matrix, with 3 on the diagonal (distance 0), increasing to the lower left (5 at the clipped edge) and decreasing to the upper right (0 at the clipped edge), and a row of six 1.0s showing each attention row is a valid distribution. (This uses `np.clip`, which matches the formula: $i-j\le-k$ maps to 0 and $i-j\ge k$ to $2k-1$.)
+
+## Trade-offs and comparisons
+
+| | BERT / RoBERTa | DeBERTa | Decoder LLMs (RoPE) |
+| --- | --- | --- | --- |
+| Position signal | Absolute, added at input | Relative, separate terms + absolute at the end | Relative, by rotating q and k |
+| Score terms | 1 | 3 | 1 (position folded in by rotation) |
+| Extra cost | none | 2 projections and 2 score terms per layer | negligible |
+| Typical use | Baselines | Strong fine-tuned NLU | Generation |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Comparing the formulas across papers">
+Some explanations write the position→content term as $Q^r_{\delta(i,j)}K^c_j$. The paper uses $\delta(j,i)$ there: the relevant offset is that of the query *as seen from the key*. Getting the index direction wrong quietly flips the asymmetry between left and right context.
+</Callout>

@@ -1,0 +1,186 @@
+---
+title: Fine-Tuning Triage (Underfit, Overfit, Forgetting, Data Problems)
+description: Diagnosing a fine-tune that underperforms — reading train and validation curves (underfitting vs overfitting), separating overfitting from catastrophic forgetting, the "healthy curves, bad model" data problem, quick routes to reward hacking and mode collapse, and the fixes for each.
+tags: [fine-tuning, debugging, evaluation]
+level: intermediate
+prerequisites: [fine-tuning/hyperparameters/fine-tuning-hyperparameters, fine-tuning/objectives/sft-data-preparation]
+related: [fine-tuning/foundations/catastrophic-forgetting, pretraining/diagnostics/loss-curves, foundations/regularization/early-stopping, alignment/rewards/reward-hacking, alignment/practice/mode-collapse-alignment-tax]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Three-way triage: **training loss stays high** → underfitting; **validation rises while training falls** → overfitting; **both look fine but the capability eval still fails** → a data problem."
+  - "Fine-tuning underfitting is often a pipeline bug (over-masking) or a full-FT LR used for LoRA, not a capacity problem."
+  - "**Overfitting ≠ forgetting**: overfitting shows on in-distribution validation data; forgetting shows on unrelated capabilities (regression suite). A run can have either, both, or neither."
+  - "Low loss means the model fits the data, flaws included. Read 50–100 outputs and 100 training examples; most data problems are obvious once you look."
+  - "After preference tuning, also check reward hacking (reward up, win rate flat) and mode collapse (repetitive, narrow outputs)."
+key_formulas:
+  - label: Generalisation gap
+    tex: '\Delta=\mathcal L_{\text{val}}-\mathcal L_{\text{train}}'
+quick_gotchas:
+  - "A validation set made of near-duplicates of training examples hides overfitting; deduplicate before splitting."
+  - "Rising validation loss does not always mean worse generations; confirm with a generation-quality eval."
+coverage:
+  covered: [definition, failure-modes, interview, tradeoffs]
+  added: [code, visual, math]
+  thin: [cost, production]
+sources:
+  - LLM_Training/Chapter_07/lesson_08.md (all)
+  - Fine_Tuning/8_Model_Evaluation/Lesson_8_5 § Failure mode 1 Overfitting, § Failure mode 5 Data quality, § Diagnostic flowchart
+references:
+  - title: Zhou et al. (2023). LIMA (validation perplexity vs generation quality)
+    url: https://arxiv.org/abs/2305.11206
+  - title: Hugging Face TRL documentation — SFTTrainer and evaluation
+    url: https://huggingface.co/docs/trl/sft_trainer
+practice:
+  recall:
+    - q: Walk the three-way triage.
+      a: "1) Does training loss fall to a reasonably low value? No → underfitting. 2) Yes: does validation loss track it or diverge upward? Diverges → overfitting. 3) Both fine: does the capability-specific eval show the target gap closed? No → the data doesn't teach the behaviour (data problem). Yes → working."
+    - q: How do overfitting and catastrophic forgetting differ?
+      a: "Overfitting: the model memorises the training set, so validation data from the same distribution gets worse while training improves. Forgetting: abilities outside the fine-tuning task degrade, visible on a regression suite of unrelated capabilities. Different checks, different fixes (fewer epochs/lower rank vs lower LR/replay/PEFT)."
+  grill:
+    - q: Loss curves are textbook-perfect, but the tool-use eval shows the same gap as before. What's wrong?
+      a: "Likely the data: the model learned exactly what the examples show, including inconsistent argument formats or wrong 'correct' calls. Audit the training examples against the schema, check for label errors and template contamination, and confirm the eval measures what the data teaches. Good loss only proves the model fits the data."
+    - q: Training loss barely moves in a LoRA run at LR 1e-5. Capacity problem?
+      a: "Probably not. First rule out an LR far too low for LoRA (typical 1e-4–3e-4) and over-masking in the labels (decode a batch and check what is labelled). Only then consider rank, target modules or a different method."
+  runit:
+    - prompt: "A 60-parameter linear model trained on 40 noisy examples for 300 epochs. At which epoch is validation loss lowest?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d, n_tr, n_val = 60, 40, 400
+        w_true = np.zeros(d); w_true[:5] = rng.standard_normal(5)
+        X_tr, X_val = rng.standard_normal((n_tr, d)), rng.standard_normal((n_val, d))
+        y_tr = X_tr @ w_true + 0.5 * rng.standard_normal(n_tr)
+        y_val = X_val @ w_true + 0.5 * rng.standard_normal(n_val)
+        w = np.zeros(d); lr = 0.01; hist = []
+        for epoch in range(1, 301):
+            w -= lr * 2 * X_tr.T @ (X_tr @ w - y_tr) / n_tr
+            hist.append((epoch, np.mean((X_tr @ w - y_tr)**2), np.mean((X_val @ w - y_val)**2)))
+        for e, tr, va in hist[::50] + [hist[-1]]:
+            print(f"epoch {e:3d}: train {tr:.3f}  val {va:.3f}")
+        best = min(hist, key=lambda h: h[2])
+        print(f"best val at epoch {best[0]}: {best[2]:.3f}; final val {hist[-1][2]:.3f}")
+        print(best[0])
+      answer: 35
+      tolerance: 0
+      explain: "Validation loss bottoms out at epoch 35 (0.685) and climbs to 0.822 by epoch 300 while training loss keeps falling to 0.013: more parameters than examples lets the model fit the noise. Keeping the epoch-35 checkpoint is early stopping; fewer parameters (lower rank) or more diverse data push the turning point later."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 7 lesson 8 with the overfitting, data-quality and flowchart sections of FT Lesson 8.5; unified both flowcharts; added the LoRA-LR underfitting cause, the loss-vs-quality caveat and a numpy overfitting Run-it; flagged the 1:1–1:2 general-data ratio.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A fine-tune "didn't work". Pretraining-style curve reading doesn't transfer directly: fine-tuning has small data, few steps and a pretrained starting point, and it fails in its own ways, including a failure where every curve looks perfect.
+
+## The key idea
+
+Ask three questions in order (did it learn, did it generalise, did it learn the **right thing**), then check the failure modes that loss curves cannot see: forgetting and, after preference tuning, reward hacking and mode collapse.
+
+## How it works
+
+<Mermaid
+	client:visible
+	caption="My LT three-way triage merged with my FT evaluation flowchart."
+	chart={`flowchart TD
+    A["Fine-tune underperforms"] --> Q1{"Training loss falls<br/>to a reasonable value?"}
+    Q1 -->|No| U["UNDERFITTING<br/>LR too low (full-FT LR on LoRA?), over-masking bug,<br/>too little capacity / wrong method"]
+    Q1 -->|Yes| Q2{"Validation tracks training,<br/>or rises while training falls?"}
+    Q2 -->|"Rises"| O["OVERFITTING<br/>fewer epochs + best checkpoint, lower rank,<br/>dropout, more diverse data"]
+    Q2 -->|"Tracks"| Q3{"Capability eval shows<br/>the target gap closed?"}
+    Q3 -->|No| D["DATA PROBLEM<br/>read outputs + training examples;<br/>fix labels, formats, templates"]
+    Q3 -->|Yes| Q4{"Regression suite<br/>(general benchmarks) dropped?"}
+    Q4 -->|Yes| F["FORGETTING<br/>lower LR, replay general data, PEFT"]
+    Q4 -->|No| Q5{"Preference-tuned: reward up,<br/>win rate flat? Outputs narrow/repetitive?"}
+    Q5 -->|"Reward up, win rate flat"| R["REWARD HACKING → alignment pages"]
+    Q5 -->|"Narrow, repetitive"| M["MODE COLLAPSE → alignment pages"]
+    Q5 -->|No| OK["Working; monitor in production"]`}
+/>
+
+### Underfitting
+
+Fine-tuning-specific causes to check first:
+
+- **LR too low**: full-FT-sized LRs in a LoRA run, or warmup that never finishes in a short run.
+- **Over-masking**: labels masked beyond the prompt (part of the response, or every turn but one), leaving a fraction of the intended signal. Decode a batch.
+- **Capacity**: rank 4 on attention only for a broad behaviour change; a method-choice problem, not a hyperparameter one.
+
+### Overfitting
+
+Symptoms: training loss keeps falling while validation plateaus or rises; outputs echo training examples (verbatim phrases, identical structures); good on in-distribution prompts, poor on new ones.
+
+<FunctionPlot
+	client:visible
+	title="Typical shapes (illustrative)"
+	x={[0, 10]}
+	y={[0, 2]}
+	xLabel="epoch"
+	yLabel="loss"
+	params={[{ id: 'k', label: 'How fast the model memorises', min: 0.05, max: 0.6, value: 0.2, step: 0.01 }]}
+	curves={[
+		{ label: 'train', expr: '1.6*exp(-0.9*x) + 0.15*exp(-k*x)' },
+		{ label: 'validation', expr: '1.6*exp(-0.9*x) + 0.35 + k*0.6*max(0, x - 1.2/k)' },
+	]}
+	marks={[{ x: '1.2/k', label: 'best checkpoint' }]}
+	caption="Faster memorisation (small data, high rank, many epochs) moves the turning point earlier. Keep the checkpoint at the minimum of validation loss."
+/>
+
+| Fix | When |
+| --- | --- |
+| Fewer epochs + best checkpoint | Validation rises after epoch 1 → train ~1 epoch |
+| Lower LoRA rank (16 → 4–8), fewer modules | High rank on small data |
+| `lora_dropout` 0.1+ | Small data |
+| More diverse data (dedup, varied templates) | Repetitive examples |
+| Mix in general data | Also helps forgetting; my notes suggest 1:1–1:2 general:task ❓ (no source; tune it) |
+
+<Callout variant="gotcha" title="Overfitting is not forgetting">
+Overfitting shows on validation data **like** the training set; [catastrophic forgetting](/fine-tuning/foundations/catastrophic-forgetting/) shows on **unrelated** abilities. A run can do well on validation and still lose general skills, so run both checks.
+</Callout>
+
+<Added>
+**Validation loss vs quality.** LIMA found validation perplexity rising while human-rated quality kept improving. Treat a rising validation loss as a signal to inspect generations, and pick checkpoints with a generation-quality evaluation.
+</Added>
+
+### The data problem (healthy curves, bad model)
+
+Low loss only means the model predicts the training tokens well, flaws included. If tool-call examples use inconsistent argument formats or contain wrong "correct" calls, the model learns those.
+
+| Data problem | Model symptom |
+| --- | --- |
+| Responses in the wrong language | Occasional unexpected language |
+| Prompt/response format mismatch | Wrong format; confuses its own role |
+| Wrong labels | Confidently wrong on specific topics |
+| Truncated responses | Abruptly cut-off answers |
+| Toxic examples | Harmful outputs on specific triggers |
+| Template contamination | Literal placeholders: "[INSERT NAME]" |
+
+**Detection is mostly reading:** run 50–100 diverse prompts and read the outputs; sample 100 random training examples and read them. Then fix with dedup, quality filters, format validation and length checks ([data preparation](/fine-tuning/objectives/sft-data-preparation/)).
+
+## A worked example
+
+Based on my notes' tool-use example (details illustrative): training and validation loss fall together and plateau low, yet the tool-use eval shows the same argument errors as the base model. Reading a sample of training examples reveals that dates are formatted several different ways and some "correct" calls use parameters missing from the schema. Diagnosis: data problem. Fix: validate every example against the schema, normalise formats, regenerate the bad ones and retrain. The loss curves may look no different, but the eval gap is what should close.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A student who aces the practice exams but fails the real one has memorised the practice papers (overfitting); one who aces both but forgot last year's subjects has forgotten; one who aces practice papers that contain wrong answers has learned the wrong answers (data problem).
+</TabItem>
+<TabItem label="🎤 Interview">
+"How do you handle a fine-tune that underperforms?" Three-way triage, the overfitting/forgetting distinction, read outputs and data, and a capability-specific eval as the final judge, not the loss.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Contaminated validation split">
+If near-duplicates of training examples sit in validation, overfitting looks like great generalisation. Deduplicate before splitting, and keep a separate, fresh evaluation set the pipeline never touches.
+</Callout>

@@ -1,0 +1,199 @@
+---
+title: Hyperparameter Tuning Workflow (Shrink the Space, Then Search)
+description: How real teams tune large models — fix low-impact defaults, derive batch and warmup, spend the budget on learning rate, shrink the space with transfer, scaling curves, stage ratios and structural priors, refine coordinate-wise from a published baseline, and how this differs for SFT, DPO, vision and VLMs.
+tags: [hyperparameters, workflow, fine-tuning]
+level: intermediate
+prerequisites: [pretraining/hyperparameters/pretraining-hyperparameters, pretraining/hyperparameters/hyperparameter-search]
+related: [pretraining/hyperparameters/mu-p, pretraining/diagnostics/loss-curves, pretraining/diagnostics/training-instability]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Not every hyperparameter deserves search budget. Fix clip 1.0, β1 0.9, ε 1e-8; **derive** batch size (memory/parallelism) and warmup (~1–2% of steps); spend most of the budget on **learning rate**; give weight decay a small sweep."
+  - "The real skill is **shrinking the space** before searching: μP-style transfer, LR-vs-size scaling curves, known ratios between stages (fine-tune LR 10–100× below pretraining; DPO LR another ~10× lower), structural priors like layer-wise LR decay."
+  - "Then search what is left with a small parallel grid, starting from the closest published config and refining one dimension at a time, while checking for interactions (LR × batch size, LoRA rank × alpha)."
+  - "In practice: pretraining sweeps LR (4–6 values at proxy scale); SFT sweeps LR (3–5 values); DPO sweeps LR and β."
+  - "Validate with a short run at target scale before committing; instabilities pre-empt the plan."
+key_formulas:
+  - label: Layer-wise LR decay (layer i of L, top layer = L)
+    tex: '\eta_i=\eta_{\text{base}}\cdot\gamma^{\,L-i},\quad \gamma\in[0.8,0.95]'
+  - label: LR-vs-size scaling curve
+    tex: '\log\eta^\star=a\log N+b'
+quick_gotchas:
+  - "Coordinate-wise tuning can stall when dimensions interact; test a joint perturbation."
+  - "Extrapolating a fitted LR-vs-size curve far beyond the fitted range is unreliable."
+  - "Inherit configs only from genuinely similar settings (model family, task, scale, modality)."
+coverage:
+  covered: [definition, motivation, code, tradeoffs, interview, production]
+  added: [math, visual, failure-modes]
+  thin: [cost]
+sources:
+  - LLM_Training/Chapter_04/lesson_05.md (all)
+  - LLM_Training/Chapter_04/lesson_07.md (interview lab)
+  - LLM_Training/Chapter_10/lesson_02.md § 1, § 3–6
+  - LLM_Training/Chapter_10/lesson_03.md (all)
+  - LLM_Training/Chapter_10/lesson_04.md § 2–5
+  - LLM_Training/Chapter_10/lesson_05.md (all)
+  - LLM_Training/Chapter_10/lesson_06.md (interview lab)
+references:
+  - title: Google Research (2023). Deep Learning Tuning Playbook
+    url: https://github.com/google-research/tuning_playbook
+  - title: Bi et al. (2024). DeepSeek LLM — Scaling Open-Source Language Models with Longtermism (scaling laws for LR and batch size)
+    url: https://arxiv.org/abs/2401.02954
+  - title: Clark et al. (2020) / Bao et al. (2022). Layer-wise learning-rate decay for fine-tuning (ELECTRA, BEiT)
+    url: https://arxiv.org/abs/2106.08254
+practice:
+  recall:
+    - q: Which hyperparameters do you fix, derive, and search in from-scratch pretraining?
+      a: "Fix at defaults: gradient clip 1.0, β1 0.9, ε 1e-8 (and usually β2 0.95). Derive: batch size from memory and parallelism, warmup from total steps (~1–2%), schedule from the run length. Search: peak learning rate (most of the budget, via a μP proxy at large scale), then a small weight-decay sweep around 0.1. Validate with a short target-scale run."
+    - q: Name four ways to shrink the search space.
+      a: "(1) μP/MetaP-style transfer from a small proxy; (2) a fitted scaling curve of optimal LR vs model size/tokens; (3) known ratios between stages (fine-tuning LR 10–100× below pretraining, DPO LR another order lower, LoRA alpha ≈ 2 × rank); (4) structural priors such as layer-wise LR decay, which turns a per-layer search into base LR + a conventional decay factor."
+    - q: What does each training stage typically search?
+      a: "Pretraining: LR only, 4–6 log-spaced values at proxy scale. SFT: LR only (3–5 values scaled to model size); LoRA rank/alpha, batch size and epochs fixed by convention and hardware, with early stopping. Alignment (DPO): LR and β, a few values each, because β has no inherited prior."
+  grill:
+    - q: An interviewer asks which hyperparameter tuning method you have used. Answer without overclaiming.
+      a: "Describe the deliberate strategy: anchored betas, weight decay and schedule to closely related published configs; derived batch size and warmup; ran a small log-spaced LR grid on a cheaper proxy and picked by validation; explain why a small grid was as good as Bayesian optimisation once the space was one-dimensional and fully parallel. If you have used ASHA or BO on cheap trials, give that as a second, scale-appropriate example. Never claim methods you cannot discuss in detail."
+    - q: When is coordinate-wise refinement unsafe and how do you check?
+      a: "When dimensions interact strongly (LR with batch size via the scaling rule, LoRA rank with alpha): optimising one at a time can stop at a point that is not jointly optimal. After the coordinate-wise pass, perturb two dimensions together along the expected direction (e.g. raise LR and batch size together); a clear improvement means you need a small joint search over that pair."
+    - q: Why do VLM fine-tunes use different LRs per component?
+      a: "The vision backbone and language model are pretrained (small, careful updates; layer-wise decay on the vision tower), while the cross-modal projector is new or lightly trained and must learn a whole mapping, so it often gets the highest LR. A failure to ground language in images can come from any of the three being mistuned."
+  runit:
+    - prompt: "Layer-wise LR decay with base LR 1e-4, 12 layers, decay 0.9 (top layer gets 1e-4 × 0.9). What LR does the bottom layer (layer 0) get? (×1e-5, 2 decimals)"
+      code: |
+        def layerwise_lrs(base_lr, num_layers, decay):
+            return [base_lr * decay ** (num_layers - i) for i in range(num_layers)]
+        lrs = layerwise_lrs(1e-4, 12, 0.9)
+        print("bottom:", f"{lrs[0]:.2e}", " top:", f"{lrs[-1]:.2e}", " ratio:", round(lrs[-1] / lrs[0], 2))
+        print(round(lrs[0] * 1e5, 2))
+      answer: 2.82
+      tolerance: 0.02
+      explain: "1e-4 × 0.9¹² = 2.82 × 10⁻⁵ for the layer nearest the input, 9 × 10⁻⁵ for the top layer: general early features move ~3× less than task-specific late ones, and the whole per-layer search collapses to base LR + one decay factor."
+  explain:
+    prompt: Answer the interview question how did you tune hyperparameters for your fine-tune, using my four-part structure.
+    script: |
+      First, what I fixed and why: I started from a reference configuration for this model size, LoRA rank 16 and alpha 32 on the attention projections, standard AdamW betas and weight decay, because those have well-established values and I wanted to spend my limited budget where it mattered most, the learning rate.
+
+      Second, what I searched and how: three log-spaced learning rates, one times ten to the minus four, three times ten to the minus four and one times ten to the minus three, on short partial runs, comparing early loss curves before committing the full run.
+
+      Third, what I observed: the highest learning rate was noisy with early spikes, the lowest improved very slowly, and the middle one gave the smoothest, fastest-improving curve, so I used it.
+
+      Fourth, what I would do with more budget: a finer sweep around the winner, and a check that rank 16 was not limiting the task, since I fixed it by convention rather than evidence. That last part is a real gap in rigour, and I would rather say so than overclaim.
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 4 lessons 5 and 7 and chapter 10 lessons 2–6 into one workflow page; added a caution on extrapolating LR scaling curves (verified), the interaction check, stage and modality tables and the interview structure.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Search algorithms](/pretraining/hyperparameters/hyperparameter-search/) assume you can afford many trials. At large scale you cannot, and even at small scale, searching every hyperparameter jointly wastes most of the budget on dimensions that barely matter. What do experienced teams actually do?
+
+## The key idea
+
+**Shrink the space, then search what is left with the simplest method.** Most hyperparameters can be fixed by convention, derived from constraints, transferred from cheaper experiments or inherited from closely related published work. Usually one or two dimensions remain, and a small parallel grid suffices. My notes put it plainly: real teams do not out-search the problem with a fancier algorithm; they make the problem small.
+
+## How it works
+
+### 1. Prioritise by impact
+
+<Mermaid
+	client:visible
+	caption="Budget follows sensitivity (my training notes, chapter 4 lesson 5)."
+	chart={`flowchart TB
+    subgraph S["Search carefully"]
+        LR["Peak learning rate (most of the budget)"]
+        WD["Weight decay (small sweep around 0.1)"]
+    end
+    subgraph D["Derive from constraints"]
+        BS["Batch size ← memory, parallelism"]
+        WU["Warmup ← ~1–2% of total steps"]
+    end
+    subgraph F["Fix at defaults"]
+        C["clip 1.0, β1 0.9, ε 1e-8, β2 0.95"]
+    end`}
+/>
+
+**Sequence:** fix defaults → derive batch and warmup → sweep LR (directly on small models, via a [μP](/pretraining/hyperparameters/mu-p/) proxy on large ones) → small weight-decay sweep → **short validation run at target scale**, checked against the expected [loss-curve shape](/pretraining/diagnostics/loss-curves/) and [instability signals](/pretraining/diagnostics/training-instability/).
+
+**Budget example** (5% of a 13B run reserved for tuning): ~70% of it on the LR proxy sweep, ~10% on weight decay, ~20% on the short target-scale validation run; 0% on defaults and derived values.
+
+### 2. Shrink the space
+
+| Technique | Removes | Example |
+| --- | --- | --- |
+| μP / MetaP transfer | Full-scale LR search | Tune a 40M proxy, transfer by formula; Llama 4's MetaP |
+| Hyperparameter scaling curves | Full-scale LR (and batch) search | Fit $\log\eta^\star$ vs $\log N$ on small runs, extrapolate (DeepSeek LLM fitted LR and batch vs compute) |
+| Known stage ratios | Guessing later-stage LRs | Fine-tune LR 10–100× below pretraining; DPO ~10× below SFT; LoRA α ≈ 2r |
+| Structural priors | Per-layer LRs | Layer-wise LR decay: $\eta_i=\eta_{\text{base}}\gamma^{L-i}$, γ ≈ 0.8–0.95 |
+
+<Callout variant="verify" title="Extrapolating a fitted LR curve">
+My notes' example fits a power law through four (illustrative) optimal LRs at 60M–1B and extrapolates to 7B. Running it gives **6.7 × 10⁻⁵**, about 4–5× below the 3 × 10⁻⁴ LLaMA-7B actually used (with its own batch size and schedule). Extrapolating 7× beyond the fitted range compounds small slope errors, and the optimum also depends on batch size and token budget. Treat such curves as a starting anchor and confirm with a small sweep near the target scale.
+</Callout>
+
+### 3. Inherit, then refine coordinate-wise
+
+When a new method adds one hyperparameter to a well-tuned one, **inherit** the published best values for the shared dimensions, **search only the new one**, then optionally refine the inherited ones **one at a time** from the new best point. AlphaPO, built on SimPO, did exactly this: SimPO's β, γ/β and LR were inherited per model family, only α was searched, and the final optima deviated only slightly from SimPO's values.
+
+The inherited prior is only as good as its similarity: same model family, task type, scale and modality.
+
+**The interaction check.** Coordinate-wise search assumes weak interactions. After the pass, perturb two coupled dimensions together:
+
+```python
+def has_interaction(best, evaluate, a, b, step=0.2, threshold=1.02):
+    base = evaluate(best)
+    joint = dict(best, **{a: best[a] * (1 + step), b: best[b] * (1 + step)})
+    return evaluate(joint) > base * threshold      # better jointly → search a and b together
+```
+
+### 4. What each stage actually searches
+
+| Stage | Searched | Typical size | Inherited / fixed |
+| --- | --- | --- | --- |
+| Pretraining | LR | 4–6 log-spaced values at proxy scale | β1/β2, weight decay, clip, schedule shape |
+| SFT / instruction tuning | LR (rarely LoRA rank) | 3–5 values scaled to model size (e.g. 2e-6…1e-5 at 1B, 2e-5…1e-4 at 8B) | LoRA rank/α by convention, batch by hardware, 2–3 epochs + early stopping |
+| Alignment (DPO) | LR **and** β | 3–5 each (LR ~5e-7…1e-5; β 0.01–0.1 dominates) | The LR prior relative to SFT |
+
+Budget should follow the number of genuinely undetermined dimensions: alignment gets more than SFT because β has no inherited prior.
+
+### 5. Modalities
+
+<Added>
+| | Text LLMs | Vision / diffusion | VLMs |
+| --- | --- | --- | --- |
+| Shared pattern | Shrink the space, sweep LR | Same | Same |
+| Extra priors | Global LR | Layer-wise LR decay (ViT/CLIP fine-tuning); EMA of weights (decay 0.999–0.9999) for diffusion; gradient clipping monitored closely | **Per-component** LRs: low/decayed for the vision tower, fine-tuning LR or LoRA for the LM, often the **highest** LR for the new cross-modal projector |
+</Added>
+
+## A worked example: a full plan for a VLM fine-tune
+
+1. Anchor the language model's fine-tuning LR 10–100× below its published pretraining LR.
+2. Use layer-wise decay (γ = 0.9) on the vision backbone: one base LR instead of a per-layer search.
+3. Give the projector a higher LR, since it is learning a new mapping.
+4. What remains: one base LR (and maybe the projector multiplier), searched with a 4–5-point grid on a data subset.
+5. Short full-scale validation run; watch the train/validation gap and grounding metrics.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Packing for a trip: most items are on a standard checklist (defaults), some follow from the trip (derived: luggage size from the airline), and you only deliberate over the one or two things that really depend on this trip (learning rate).
+</TabItem>
+<TabItem label="🎤 Interview">
+Use the four-part answer (fixed and why → searched and how → what you observed → what you would do with more budget). Frame the small grid as a deliberate strategy once the space is small, and never overclaim methods you cannot defend in follow-ups.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Different setting, same config">
+Inheriting a 7B text DPO config for a 70B vision-language alignment run, without re-validation, stretches the prior beyond its evidence.
+</Callout>
+
+<Callout variant="gotcha" title="Continued pretraining is not from-scratch pretraining">
+Domain adaptation and continued pretraining need a much lower LR (to avoid overwriting what the model knows) and a different order of priorities than this from-scratch workflow.
+</Callout>

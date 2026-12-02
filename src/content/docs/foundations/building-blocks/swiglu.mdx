@@ -20,7 +20,7 @@ key_formulas:
   - label: SwiGLU feed-forward block
     tex: '\mathrm{FFN}_{\mathrm{SwiGLU}}(x)=\big(\mathrm{Swish}(xW_1)\otimes xV\big)W_2,\qquad \mathrm{Swish}(z)=z\,\sigma(z)'
   - label: Hidden size that keeps parameters equal to a 4d FFN
-    tex: 3\,d\,d_{ff}=2\,d\,(4d)\ \Rightarrow\ d_{ff}=\tfrac{8}{3}d
+    tex: '3\,d\,d_{ff}=2\,d\,(4d)\ \Rightarrow\ d_{ff}=\tfrac{8}{3}d'
 quick_gotchas:
   - "In LLaMA code the matrices are w1 (gate), w3 (up/value) and w2 (down): `w2(silu(w1(x)) * w3(x))`."
   - "Equal parameter count means equal FLOPs; SwiGLU is not more expensive than a 4d FFN when d_ff = 8d/3."

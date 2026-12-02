@@ -1,0 +1,230 @@
+---
+title: QLoRA (4-bit Base + LoRA)
+description: Fine-tuning a frozen 4-bit NF4 base model with BF16 LoRA adapters — NF4 quantile levels, block-wise absmax scales, double quantisation, paged optimizers, why the quantized weights must stay frozen (gradient of W vs gradient through W), a by-hand forward/backward walkthrough, memory budgets and configuration.
+tags: [fine-tuning, peft, quantization]
+level: intermediate
+prerequisites: [fine-tuning/peft/lora, foundations/numerics/floating-point-formats]
+related: [fine-tuning/peft/loftq, fine-tuning/peft/peft-overview, foundations/numerics/mixed-precision-training, pretraining/systems/gradient-checkpointing]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "LoRA leaves the frozen base in BF16 (2 bytes/param). **QLoRA** stores it in 4-bit **NF4** (~0.5 bytes/param), dequantizes block by block to BF16 for each matmul, and trains BF16 LoRA adapters on top. 65B fits on one 48 GB GPU."
+  - "**NF4**: 16 fixed levels at quantiles of N(0,1) (asymmetric, with an exact 0), applied to blocks of 64 weights scaled by their absmax. On Gaussian weights its error is ~0.85× absmax INT4 (measured)."
+  - "**Double quantisation**: store the per-block scales in 8-bit (blocks of 256) instead of FP32: 0.5 → 0.127 bits/param, saving 0.373 bits/param (≈ 3 GB on 65B)."
+  - "**Paged optimizers** move optimizer state to CPU RAM during memory spikes (long sequences + gradient checkpointing) instead of crashing."
+  - "Base weights stay frozen because rounding has no usable gradient: QLoRA never computes ∂L/∂W, but gradients do flow **through** the dequantized W to reach earlier adapters. Put adapters on **all linear layers**; rank matters little after that."
+key_formulas:
+  - label: Block-wise absmax NF4
+    tex: 'c=\max_i|w_i|,\quad q_i=\arg\min_j\left|\tfrac{w_i}{c}-\mathrm{NF4}_j\right|,\quad \hat w_i=c\cdot\mathrm{NF4}_{q_i}'
+  - label: Constant overhead (bits/param)
+    tex: '\tfrac{32}{64}=0.5\ \longrightarrow\ \tfrac{8}{64}+\tfrac{32}{64\cdot256}\approx0.127'
+  - label: QLoRA layer
+    tex: 'h=\mathrm{dequant}(W_{\text{NF4}})\,x+\tfrac{\alpha}{r}\,B A x'
+quick_gotchas:
+  - "Set bnb_4bit_compute_dtype=bfloat16; the default float32 compute is much slower."
+  - "Merging an adapter into the 4-bit weights re-quantizes them; merge into a BF16 copy."
+  - "sum(p.numel()) on a 4-bit model undercounts the base because two 4-bit values are packed per byte."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, interview, cost]
+  added: [visual, failure-modes]
+  thin: [production]
+sources:
+  - Fine_Tuning/3_PEFT_Methods/Lesson_3_5.md (all)
+  - LLM_Training/Chapter_07/lesson_05.md (all)
+  - re/Quantization/Lesson_7.md § QLoRA, § Why the base model has to stay frozen, § Paged optimizers, § QLoRA in practice, § Memory comparison
+references:
+  - title: Dettmers et al. (2023). QLoRA — Efficient Finetuning of Quantized LLMs
+    url: https://arxiv.org/abs/2305.14314
+  - title: bitsandbytes documentation (4-bit, NF4, paged optimizers)
+    url: https://huggingface.co/docs/bitsandbytes
+  - title: Bengio, Léonard & Courville (2013). Estimating or Propagating Gradients Through Stochastic Neurons (straight-through estimator)
+    url: https://arxiv.org/abs/1308.3432
+practice:
+  recall:
+    - q: Name QLoRA's three techniques and what each saves.
+      a: "NF4 4-bit storage of the frozen base (2 → ~0.5 bytes/param); double quantisation of the per-block scales (0.5 → 0.127 bits/param, ~3 GB on 65B); paged optimizers that spill optimizer state to CPU RAM during memory spikes so training doesn't OOM."
+    - q: Why are NF4 levels placed at normal quantiles, and why can they be fixed once?
+      a: "Pretrained weights are roughly zero-centred Gaussian, so equal-probability bins put more levels where most weights are. Because blocks differ (approximately) only in scale, normalising each block by its absmax lets one precomputed 16-value table serve every block, with no per-tensor quantile estimation."
+    - q: Why can't the 4-bit weights themselves be fine-tuned with ordinary backprop?
+      a: "The stored values are discrete codes produced by rounding, a step function whose derivative is zero almost everywhere. ∂L/∂W gives no usable update for the codes (STE approximations degrade at 4 bits). QLoRA freezes W and puts all learning in BF16 adapters; gradients with respect to activations still pass through the dequantized W, which is just a fixed linear map."
+  grill:
+    - q: Does QLoRA cost quality relative to 16-bit LoRA?
+      a: "In Dettmers et al., NF4 + double quantisation QLoRA matched 16-bit LoRA and 16-bit full fine-tuning on GLUE and MMLU (Super-NaturalInstructions/Alpaca/FLAN settings), while FP4 did not. Some later reports find small gaps on specific tasks, and training is slower because of dequantisation. Treat it as near-lossless, but evaluate on your task."
+    - q: LLaMA-2-70B QLoRA, r=16 on q,k,v,o — trainable parameter count?
+      a: "65,536,000. My notes print 83,886,080, which assumes k and v are 8192×8192; LLaMA-2-70B uses GQA so k_proj/v_proj are 8192→1024."
+    - q: Why does QLoRA need paged optimizers if the adapter optimizer state is tiny?
+      a: "Steady-state memory fits, but long sequences in a batch with gradient checkpointing cause transient spikes (recomputed activations, temporary buffers) that can exceed GPU memory near the limit. Paged optimizers use CUDA unified memory to evict optimizer state to CPU RAM during the spike, trading occasional slow steps for not crashing."
+  runit:
+    - prompt: "Quantize Gaussian weights in blocks of 64 with absmax INT4 and with the NF4 table. What is NF4's RMSE as a fraction of INT4's?"
+      code: |
+        import numpy as np
+        NF4 = np.array([-1.0,-0.6961928009986877,-0.5250730514526367,-0.39491748809814453,-0.28444138169288635,
+         -0.18477343022823334,-0.09105003625154495,0.0,0.07958029955625534,0.16093020141124725,0.24611230194568634,
+         0.33791524171829224,0.44070982933044434,0.5626170039176941,0.7229568362236023,1.0])
+        INT4 = np.arange(-7, 8) / 7.0
+        rng = np.random.default_rng(0)
+        blocks = (rng.standard_normal(64 * 20000) * 0.02).reshape(-1, 64)
+        def quant(blocks, table):
+            c = np.abs(blocks).max(1, keepdims=True)
+            idx = np.abs(blocks[..., None] / c[..., None] - table).argmin(-1)
+            return table[idx] * c
+        rmse = {n: np.sqrt(((quant(blocks, t) - blocks) ** 2).mean()) for n, t in [("INT4", INT4), ("NF4", NF4)]}
+        print({k: f"{v:.6f}" for k, v in rmse.items()})
+        bits_const, bits_dq = 32/64, 8/64 + 32/(64*256)
+        print(f"scale overhead {bits_const:.3f} -> {bits_dq:.3f} bits/param; 65B saves {(bits_const-bits_dq)*65e9/8/1e9:.2f} GB")
+        print(round(rmse["NF4"] / rmse["INT4"], 2))
+      answer: 0.85
+      tolerance: 0.01
+      explain: "NF4 cuts the error by ~15% at the same 4 bits, because its levels are dense near zero where most Gaussian weights are. Double quantisation saves 0.373 bits/param, about 3.03 GB for 65B."
+changelog:
+  - date: 2026-12-02
+    summary: Merged FT Lesson 3.5, LT chapter 7 lesson 5 and the QLoRA sections of quantization Lesson 7; corrected the NF4 levels diagram, the 70B trainable count (GQA), the r=64 all-linear count, and resolved conflicting memory budgets and the quality-gap claim; added NF4-vs-INT4 measurement and walkthrough stepper.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[LoRA](/fine-tuning/peft/lora/) removes gradients and optimizer state for the frozen weights, but the frozen weights themselves still sit in GPU memory in BF16: 14 GB for 7B, 26 GB for 13B, ~130 GB for 65B. For large models, the frozen base alone does not fit on one GPU.
+
+## The key idea
+
+Store the frozen base in **4 bits** instead of 16, using a format designed for how weights are distributed, and keep all learning in BF16 LoRA adapters. **QLoRA** (Dettmers et al., 2023) combines three pieces: **NF4** storage, **double quantisation**, and **paged optimizers**. Storage is 4-bit; arithmetic is BF16.
+
+## How it works
+
+### NF4: levels where the weights are
+
+Naive 4-bit (INT4) spreads 16 levels evenly over the range, wasting levels in the sparse tails of a bell-shaped weight distribution. **NF4** places the levels at quantiles of a standard normal so that each bin holds about the same share of weights. Construction details (from my quantization lesson): quantiles are taken separately for the negative (8) and positive (9) halves and merged, which gives an **exact zero** and an asymmetric table:
+
+| Code | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Value | −1 | −0.696 | −0.525 | −0.395 | −0.284 | −0.185 | −0.091 | 0 | 0.080 | 0.161 | 0.246 | 0.338 | 0.441 | 0.563 | 0.723 | 1 |
+
+<Callout variant="corrected" title="The real NF4 levels" source="bitsandbytes NF4 table; my quantization Lesson 7">
+My PEFT lesson's diagram shows NF4 as "−1.0, −0.69, −0.45, −0.24, 0, 0.24, 0.45, 0.69" (8 symmetric values). The real table has 16 values, is asymmetric (7 negative, 8 positive, plus 0), and its neighbours of −0.69 are −0.525 and −0.395. The idea is right; the numbers were not.
+</Callout>
+
+Weights are quantized in **blocks of 64**. Each block is divided by its **absmax** $c$ so it fits in [−1, 1], each weight is replaced by the code of the nearest table value, and only the 4-bit codes plus $c$ are stored. Because blocks differ (approximately) only in scale, one fixed table serves every block of every model, with no per-tensor quantile estimation, whose approximation error would be worst at the important outliers.
+
+On Gaussian blocks I measured NF4's RMSE at **0.85×** that of absmax INT4 (Practice). The QLoRA paper found NF4 clearly better than FP4 for fine-tuning quality.
+
+### Double quantisation
+
+One FP32 scale per 64 weights costs $32/64=0.5$ bits/param (438 MB for 7B). Double quantisation quantizes those scales to 8-bit in blocks of 256, each with its own FP32 second-level scale: $8/64+32/(64\cdot256)\approx0.127$ bits/param. Saving: **0.373 bits/param ≈ 3.03 GB on 65B**.
+
+### Paged optimizers
+
+Long sequences combined with [gradient checkpointing](/pretraining/systems/gradient-checkpointing/) produce transient memory spikes. Paged optimizers allocate optimizer state in CUDA **unified memory**, so it is evicted to CPU RAM during a spike and paged back later. When nothing spills, they cost nothing; when something does, that step is slower instead of crashing.
+
+### Why the base must stay frozen
+
+The stored weights are integer codes from a round-to-nearest step function, whose derivative is zero almost everywhere. So:
+
+| | Gradient **of** W (to update W) | Gradient **through** W (to reach earlier layers) |
+| --- | --- | --- |
+| Needed for | Changing the codes | Training adapters in earlier layers |
+| Blocked by rounding? | Yes (the straight-through estimator is only an approximation, poor at 4 bits) | No: for fixed codes, $\mathrm{dequant}(W)$ is a constant matrix |
+| Computed by QLoRA? | **Never** | Yes |
+
+All trainable capacity is in BF16 $A$ and $B$, which were never quantized.
+
+### By hand: forward and backward
+
+<Stepper
+	title="QLoRA on a 2×3 block (simplified 3-bit, 8-level palette; real NF4 has 16 levels and blocks of 64)"
+	steps={[
+		{ title: 'Frozen weights', body: 'Palette: −1, −0.65, −0.38, −0.13, 0.13, 0.38, 0.65, 1. Block absmax c = 1.5. LoRA rank 1: A = [0.1, −0.2, 0.05], B = [0.3, −0.1]ᵀ, α/r = 1. Input x = [1, 0.5, −1].', grids: [{ caption: 'W', rows: [[0.9, -1.3, 0.2], [1.5, 0.1, -0.7]], heat: true }] },
+		{ title: 'Normalise and store codes', body: 'W / c, then nearest palette entry. Only the codes and c = 1.5 are stored; no float weights.', grids: [{ caption: 'W / c', rows: [[0.6, -0.867, 0.133], [1.0, 0.067, -0.467]] }, { caption: 'codes stored', rows: [[6, 0, 4], [7, 4, 2]], highlight: [[1, 1]] }] },
+		{ title: 'Dequantize for the forward pass', body: 'code → palette value × c, in BF16, only for this matmul. 0.067 became 0.195: that gap is quantization error.', grids: [{ caption: 'dequant(W)', rows: [[0.975, -1.5, 0.195], [1.5, 0.195, -0.57]], heat: true, highlight: [[1, 1]] }] },
+		{ title: 'Two paths', body: 'Base: dequant(W)·x = [0.030, 2.1675]. LoRA: z = A·x = −0.05, B·z = [−0.015, 0.005]. Output h = [0.015, 2.1725].', grids: [{ caption: 'h', colLabels: ['base', 'LoRA', 'total'], rows: [[0.03, -0.015, 0.015], [2.1675, 0.005, 2.1725]] }] },
+		{ title: 'Backward', body: 'With dL/dh = [1, −0.5]: dL/dB = dL/dh · z = [−0.05, 0.025]; dL/dz = Bᵀ dL/dh = 0.35; dL/dA = 0.35 · x = [0.35, 0.175, −0.35]. dL/dW is never computed; the codes and c never change.', grids: [{ caption: 'gradients', rowLabels: ['dL/dA', 'dL/dB'], rows: [[0.35, 0.175, -0.35], [-0.05, 0.025, 0]] }] },
+	]}
+/>
+
+### Memory
+
+<Calculator
+	client:visible
+	title="Fine-tuning memory estimate (weights + training state; add activations)"
+	inputs={[
+		{ id: 'P', label: 'Parameters (billions)', min: 1, max: 405, value: 7, log: true },
+		{ id: 't', label: 'Trainable LoRA params (millions)', min: 1, max: 1000, value: 40, log: true },
+	]}
+	outputs={[
+		{ label: 'QLoRA: NF4 + DQ scales + adapters (16 B each)', expr: 'P*1e9*(4+0.127)/8 + t*1e6*16', format: 'bytes', main: true },
+		{ label: 'LoRA: BF16 base + adapters', expr: 'P*1e9*2 + t*1e6*16', format: 'bytes' },
+		{ label: 'Full FT, mixed-precision Adam (16 B/param)', expr: 'P*1e9*16', format: 'bytes' },
+	]}
+	caption="7B: QLoRA ≈ 4.2 GB before activations, LoRA ≈ 14.6 GB, full FT 112 GB. Activations (batch × sequence, reduced by gradient checkpointing) add roughly 1–10 GB for typical fine-tuning settings."
+/>
+
+<Callout variant="conflict" title="Three different 7B budgets in my notes" source="Arithmetic above; Dettmers et al. (2023)">
+My notes give full fine-tuning of 7B as ~60 GB, ~112 GB and ~126 GB, and QLoRA as ~6–8 GB, ~7.5 GB and ~10 GB. **Resolution:** full FT numbers differ by accounting: 60 GB counts FP16 weights, gradients and two 2-byte Adam moments with no FP32 master copy (8 bytes/param + activations); 112 GB is standard mixed precision (16 bytes/param); 126 GB adds FP32 gradients (18). QLoRA numbers differ mainly in activations (batch and sequence length): the fixed part is ~4 GB for 7B, and 6–10 GB is typical in practice.
+</Callout>
+
+<Callout variant="conflict" title="Is there a ~1% quality gap?" source="Dettmers et al. (2023), Tables 3–4">
+My FT lesson says QLoRA has a "~1% gap on most benchmarks"; my LT lesson says results are "close to full-precision LoRA". In the QLoRA paper, NF4 with double quantisation **matched** 16-bit LoRA and 16-bit full fine-tuning on GLUE and on MMLU across LLaMA 7B–65B, while FP4 lagged by about a point. QLoRA is slower to train (dequantisation, often quoted ~20–30% ❓), and later task-specific studies sometimes find small gaps, so evaluate; but "near-lossless" is the fairer summary.
+</Callout>
+
+### Configuration findings from the paper
+
+- **Adapters on all linear layers** (attention and MLP) were needed to match 16-bit performance; attention-only left a gap.
+- **Rank mattered little** once all layers were adapted (r = 8 vs 256 similar); the paper used r = 64, α = 16.
+
+## A worked example
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig, TrainingArguments
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                         bnb_4bit_use_double_quant=True,
+                         bnb_4bit_compute_dtype=torch.bfloat16)   # store 4-bit, compute BF16
+model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-2-70b-hf",
+                                             quantization_config=bnb, device_map="auto")
+model = prepare_model_for_kbit_training(model)   # gradient checkpointing, casts norms to FP32
+
+config = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
+                    target_modules="all-linear")   # paper: all linear layers
+model = get_peft_model(model, config)
+
+args = TrainingArguments(output_dir="out", optim="paged_adamw_8bit", bf16=True,
+                         gradient_checkpointing=True, learning_rate=2e-4)
+```
+
+<Callout variant="corrected" title="Trainable counts in my notes' code comments" source="Arithmetic (GQA-aware), see the LoRA page">
+My FT lesson prints `trainable params: 83,886,080` for LLaMA-2-70B with r = 16 on q,k,v,o. With GQA (k/v project to 1,024) it is **65,536,000**. My quantization lesson prints 167,772,160 for LLaMA-2-7B at r = 64 on all linear layers; the correct count is **159,907,840**. (Its "2.39% of total" also uses `sum(p.numel())`, which undercounts a 4-bit model because two codes are packed per stored element.)
+</Callout>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Keep the reference library on microfiche (tiny, slightly blurry) and take your new notes on fresh paper. You read the microfiche through a magnifier when needed (dequantize), but you only ever write on the paper (adapters).
+</TabItem>
+<TabItem label="🏭 Production">
+For deployment, either serve NF4 base + adapter (cheap memory, slower kernels), or load the base in BF16, merge the adapter, then quantize the merged model with a serving-oriented method (AWQ, GPTQ, FP8). Don't merge into the NF4 weights.
+</TabItem>
+<TabItem label="🎤 Interview">
+"QLoRA = NF4 (quantile 4-bit, blocks of 64, absmax) + double quantisation (0.373 bits/param) + paged optimizers; base frozen because rounding has no gradient, gradients flow through it to BF16 adapters; adapters on all linear layers."
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Compute dtype left at float32">
+If `bnb_4bit_compute_dtype` is not set, dequantized weights are computed in FP32: correct but much slower and more memory-hungry. Use BF16 on Ampere or newer.
+</Callout>
+
+<Callout variant="gotcha" title="Attention-only targets">
+Copying a tutorial's `["q_proj", "v_proj"]` into a QLoRA run leaves the gap the paper warns about. Use `target_modules="all-linear"`.
+</Callout>

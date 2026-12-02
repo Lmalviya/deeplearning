@@ -1,51 +1,144 @@
 ---
 title: Scaled Dot-Product Attention
-description: A differentiable, soft dictionary lookup that lets every token pull information from every other token, weighted by relevance.
-tags: [deep-learning, nlp, transformers]
+description: A differentiable, soft dictionary lookup that lets every token pull information from every other token, weighted by relevance — the formula, why it divides by √dₖ, and what it costs.
+tags: [transformers, attention]
 level: intermediate
 prerequisites: [foundations/building-blocks/softmax]
-related: [transformers/architecture/transformer]
+related: [transformers/attention/attention-masking, transformers/attention/multi-head-attention, transformers/attention/cross-attention, transformers/architecture/transformer, transformers/efficient-attention/flash-attention]
 created: 2026-12-01
-last_reviewed: 2026-12-01
+last_reviewed: 2026-12-02
 review_interval_days: 7
 sidebar:
-  order: 2
+  order: 1
 tldr:
-  - "Attention is a **soft dictionary lookup**. A query is compared with every key, the scores go through a softmax, and the result is a weighted average of the values."
-  - "Scaled dot-product attention: scores $QK^\\top$ have shape $(n_q, n_k)$. Softmax runs **over keys (the last axis)**, so each query's row sums to 1."
-  - "Divide by $\\sqrt{d_k}$ because the dot product of two random unit-variance vectors has variance $d_k$. Without it the softmax saturates and its gradients vanish."
-  - "**Self-attention**: Q, K and V all come from the same sequence. **Cross-attention**: Q comes from the decoder, K and V from the encoder."
-  - "Masks are applied **before** the softmax by setting blocked scores to $-\\infty$. Causal masks hide the future; padding masks hide pad tokens."
-  - "**Multi-head**: $h$ heads of width $d_k = d_{model}/h$ attend in different subspaces, then are concatenated and projected by $W^O$. Parameters: $4d_{model}^2$, whatever $h$ is."
-  - "Cost is $O(n^2 d)$ time and $O(n^2)$ memory per head. Long context is expensive (hence FlashAttention, sparse or linear attention, and the KV cache)."
-  - "It replaced the fixed-size context vector of seq2seq RNNs (Bahdanau et al., 2014) and became the core of the Transformer (Vaswani et al., 2017)."
+  - "Attention is a **soft dictionary lookup**: a query is compared with every key, the scores go through a softmax, and the output is a weighted average of the values."
+  - "$\\mathrm{softmax}(QK^\\top/\\sqrt{d_k})V$. Scores have shape $(n_q, n_k)$; softmax runs **over keys (the last axis)**, so each query's row sums to 1."
+  - "Divide by $\\sqrt{d_k}$ because a dot product of two unit-variance $d_k$-vectors has variance $d_k$. Without it the softmax saturates and its gradients vanish."
+  - "$W_Q$ and $W_K$ must map into the same $d_k$-dim matching space; $W_V$ can use a different width $d_v$."
+  - "Cost: $O(N d^2)$ for projections plus $O(N^2 d)$ for scores and mixing. For a whole layer the $N^2$ part dominates only beyond about $N = 6d$ (≈ 24K tokens at $d = 4096$)."
 key_formulas:
   - label: Scaled dot-product attention
-    tex: \mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}+M\right)V
-  - label: Multi-head attention (each head runs scaled dot-product attention on its own projections)
-    tex: \mathrm{MHA}(Q,K,V)=\mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)\,W^{O}
+    tex: '\mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}+M\right)V'
+  - label: Why scale
+    tex: '\mathrm{Var}(q\cdot k)=d_k\ \Rightarrow\ \mathrm{Var}\!\left(\tfrac{q\cdot k}{\sqrt{d_k}}\right)=1'
+  - label: Cost of one self-attention layer
+    tex: 'O(N\,d^2+N^2\,d)'
+quick_gotchas:
+  - "Divide by √(per-head d_k), not √d_model."
+  - "Softmax over the key axis (last axis); check rows sum to 1."
+  - "Use K.transpose(-2, -1), not K.T, once batch and head axes exist."
+coverage:
+  covered: [definition, motivation, math, visual, code, cost, tradeoffs, failure-modes, interview]
+  added: [production]
+  thin: []
+sources:
+  - existing site page deep-learning/attention-mechanism.mdx (demo, merged)
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_1_1.md (all)
+  - llm_basic/04_attention.ipynb § Self-Attention, § Step-by-Step Self-Attention Time Complexity
+references:
+  - title: Bahdanau, Cho & Bengio (2014). Neural Machine Translation by Jointly Learning to Align and Translate
+    url: https://arxiv.org/abs/1409.0473
+  - title: Luong, Pham & Manning (2015). Effective Approaches to Attention-based Neural Machine Translation
+    url: https://arxiv.org/abs/1508.04025
+  - title: Vaswani et al. (2017). Attention Is All You Need
+    url: https://arxiv.org/abs/1706.03762
+  - title: Jay Alammar. The Illustrated Transformer
+    url: https://jalammar.github.io/illustrated-transformer/
+practice:
+  recall:
+    - q: Why do we divide attention scores by √d_k?
+      a: "If q and k have independent unit-variance entries, Var(q·k) = d_k, so scores have standard deviation √d_k (8 for d_k = 64). Large scores saturate the softmax into near one-hot, where its Jacobian diag(p) − ppᵀ ≈ 0 and gradients vanish. Dividing by √d_k restores unit variance."
+    - q: What is the shape of the attention weights, and which axis sums to 1?
+      a: "For Q ∈ ℝ^(n_q×d_k) and K ∈ ℝ^(n_k×d_k), the weights are (n_q, n_k). Softmax runs over keys, the last axis, so each query row sums to 1."
+    - q: Must d_v equal d_k?
+      a: "No. Q and K must share d_k because they are dot-producted. V only enters the weighted sum, so it can have any width d_v; the output projection W_O maps d_v (× heads) back to d_model."
+    - q: What does W_K learn?
+      a: "A projection of each token into the matching space: the aspects of the token that make it worth finding for other tokens' queries. Two tokens that should attend to each other end up with a high dot product there."
+    - q: Derive the time complexity of one self-attention layer.
+      a: "Projections: N·d·d per matrix → O(N d²). Scores QKᵀ: N² dot products of length d → O(N² d). Softmax: O(N²). Weighted sum AV: O(N² d). Total O(N d² + N² d): projection-bound for short sequences, quadratic for long ones."
+  grill:
+    - q: Why divide by √d_k and not by d_k?
+      a: "√d_k is the standard deviation, so dividing by it gives unit variance. Dividing by d_k would shrink the scores to variance 1/d_k, making the softmax nearly uniform: every token gets roughly equal weight and the gradients degrade in the opposite way."
+    - q: The softmax already subtracts the max. Why isn't that enough?
+      a: "Subtracting a constant shifts all scores but leaves the gaps between them unchanged, and the softmax depends only on those gaps. It prevents overflow; it does not prevent saturation. Dividing by √d_k shrinks the gaps."
+    - q: Is attention's cost really dominated by N²?
+      a: "Only for long sequences. Per layer, projections cost ~4Nd² multiply-adds (Q, K, V, O) and the FFN ~8Nd², versus ~2N²d for scores and mixing. They are equal at N = 6d: about 4,600 tokens for d = 768 and 24,600 for d = 4,096. Below that, the dense matrix multiplies dominate."
+    - q: Can attention weights be negative?
+      a: "No. Raw scores can be any real number, but the softmax maps them into (0, 1) with each row summing to 1. Negative contributions can only come from negative entries in the value vectors."
+    - q: When can the softmax still saturate even with the √d_k scaling?
+      a: "The scaling assumes unit-variance q and k. If the norms of q and k grow during training (large learning rate, no normalisation of q/k), logits grow anyway and heads collapse to one-hot; this is why Pre-LN and QK-norm are used. Scaling also does nothing about a few very large outlier dimensions."
+  breakit:
+    - title: Training stalls after doubling the head size
+      symptoms: "Someone re-implements attention, divides scores by √d_model instead of the per-head √d_k... or forgets the scale entirely. Loss falls slowly, attention maps are nearly one-hot from the first steps, and gradients into W_Q and W_K are tiny."
+      postmortem: "Without the √d_k scale, scores have standard deviation √d_k (8 for 64-dim heads), the softmax saturates and its gradient vanishes. Fix: scores / sqrt(d_k) with the per-head d_k; assert that the score std at initialisation is about 1."
+      root_cause: Missing or wrong attention scaling.
+  runit:
+    - prompt: "For q, k with 64 independent standard-normal entries, estimate the standard deviation of q·k without scaling (1,000,000 samples)."
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d_k = 64
+        q = rng.standard_normal((1_000_000, d_k))
+        k = rng.standard_normal((1_000_000, d_k))
+        s = (q * k).sum(1)
+        print(f"std raw {s.std():.3f}   std scaled {(s / np.sqrt(d_k)).std():.3f}")
+        print(round(s.std(), 1))
+      answer: 8
+      tolerance: 0.1
+      explain: "Var(q·k) = d_k = 64, so the std is √64 = 8; after dividing by √d_k it is 1."
+  explain:
+    prompt: Explain scaled dot-product attention to a new colleague in two minutes.
+    script: |
+      Attention lets each token build its representation from the other tokens, weighted by relevance. Each token is projected three ways: a query, what it is looking for; a key, what it offers for matching; and a value, the information it hands over.
+
+      For one token, we dot its query with every key to get a score per token, divide by the square root of the key width, and apply a softmax so the weights are positive and sum to one. The output is the weighted average of the values. Doing this for all tokens at once is two matrix multiplies: Q times K transpose, then the weights times V.
+
+      The square-root scaling matters because a dot product of random unit-variance vectors has variance equal to their length; without the scaling, scores get large, the softmax becomes nearly one-hot and gradients vanish.
+
+      The cost is quadratic in sequence length, because every pair of tokens gets a score. That is why long context needs tricks such as FlashAttention, sparse attention and the KV cache.
+changelog:
+  - date: 2026-12-02
+    summary: Rewrote the demo page with the attention lesson and notebook; corrected the additive-vs-dot-product claim and the variance derivation; added the projection-vs-quadratic crossover; moved masking, multi-head and cross-attention to their own pages.
+    sections: []
 ---
 
 import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
 import SoftLookup from '../../../../components/SoftLookup.astro';
 import AttentionHeatmap from '../../../../components/AttentionHeatmap';
 import SoftmaxTemperature from '../../../../components/SoftmaxTemperature';
 import StepAnimation from '../../../../components/StepAnimation';
 import CodeRunner from '../../../../components/CodeRunner';
 import Exercise from '../../../../components/Exercise';
-import Flashcards from '../../../../components/Flashcards';
-import RelatedTopics from '../../../../components/RelatedTopics.astro';
-import Backlinks from '../../../../components/Backlinks.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
 import sdpaCode from '../../../../snippets/attention/scaled_dot_product.py?raw';
-import mhaCode from '../../../../snippets/attention/multi_head.py?raw';
 import starterCode from '../../../../snippets/attention/exercise_causal_starter.py?raw';
 import solutionCode from '../../../../snippets/attention/exercise_causal_solution.py?raw';
 
-## Intuition
+## The problem
 
-Imagine asking a librarian for "something about cats sitting on things". A normal dictionary lookup needs an exact key: either a shelf is labelled *cats-sitting* or you get nothing. A good librarian instead compares your request with every shelf label, decides that *cats* is very relevant, *furniture* somewhat relevant and *astronomy* not at all, and hands you a blend of books in proportion to that relevance.
+Static embeddings give "bank" the same vector next to "river" and next to "money"; nothing lets a token's representation depend on its neighbours.
 
-That is attention. Your request is the **query**, the shelf labels are **keys**, and the books are **values**. The lookup is *soft*: nothing is chosen outright, so the whole operation is differentiable and can be learned with gradient descent.
+Recurrent networks (RNNs) tried, by reading tokens one at a time into a hidden state. That has two hard limits:
+
+- **Sequential bottleneck.** Token 100 cannot be processed until tokens 1–99 are done, so training cannot be parallelised across the sequence.
+- **Fading information.** Everything must pass through one fixed-size hidden state, so early context fades over long sequences.
+
+The same bottleneck crippled early translation models. A **seq2seq** encoder compressed the whole source sentence into one vector $c$, and the decoder translated from $c$ alone; quality collapsed on long sentences. [Bahdanau et al. (2014)](https://arxiv.org/abs/1409.0473) fixed it by keeping *all* encoder states and letting each decoding step compute a fresh weighted average of them:
+
+$$
+e_{t,j}=a(s_{t-1},h_j),\qquad\alpha_{t,j}=\frac{\exp(e_{t,j})}{\sum_k\exp(e_{t,k})},\qquad c_t=\sum_j\alpha_{t,j}h_j
+$$
+
+That was the first attention. The Transformer made it the whole model.
+
+## The key idea
+
+Attention is a **soft, differentiable lookup**. A Python dict needs an exact key match and returns one value. Attention compares your request with *every* key, turns the similarities into weights, and returns a blend of *all* values in proportion to relevance. Because nothing is chosen outright, the whole operation has gradients and can be learned.
+
+Imagine asking a librarian for "something about cats sitting on things". A good librarian compares your request with every shelf label, decides that *cats* is very relevant, *furniture* somewhat and *astronomy* not at all, and hands you books in that proportion. Your request is the **query**, shelf labels are **keys**, the books are **values**.
 
 <SoftLookup
 	query="“sat” (what did the sitting?)"
@@ -59,140 +152,152 @@ That is attention. Your request is the **query**, the shelf labels are **keys**,
 	caption="Weights come from query–key similarity and sum to 1. The output is the weighted mix of values, not a single winner."
 />
 
-## Deep dive
-
-### The bottleneck that started it
-
-Early neural machine translation used an **encoder–decoder RNN** (seq2seq). The encoder read the whole source sentence and compressed it into one fixed-length vector $c$; the decoder generated the translation from $c$ alone. However long the sentence, all of it had to squeeze through that single vector, and translation quality dropped sharply on long inputs.
-
-[Bahdanau et al. (2014)](https://arxiv.org/abs/1409.0473) removed the bottleneck. They kept *all* encoder hidden states $h_1,\dots,h_n$ and, at each decoding step $t$, computed a fresh context vector as a weighted average of them:
-
-$$
-e_{t,j} = a(s_{t-1}, h_j), \qquad \alpha_{t,j} = \frac{\exp(e_{t,j})}{\sum_{k}\exp(e_{t,k})}, \qquad c_t = \sum_j \alpha_{t,j}\, h_j
-$$
-
-The scoring function $a$ was a small MLP ("additive attention"). The decoder can now *look back* at whichever source words are relevant for the word it is producing, and the weights $\alpha_{t,j}$ form a readable soft alignment.
+## How it works
 
 ### Queries, keys and values
 
-The Transformer generalises this into three roles, each a learned linear projection of the input $X \in \mathbb{R}^{n \times d_{model}}$:
+Each role is a learned linear projection of the input $X\in\mathbb R^{N\times d}$:
 
 $$
-Q = XW^Q, \qquad K = XW^K, \qquad V = XW^V
+Q=XW_Q,\qquad K=XW_K,\qquad V=XW_V
 $$
 
-- A **query** $q_i$ asks: *what am I looking for?*
-- A **key** $k_j$ advertises: *this is what I contain.*
-- A **value** $v_j$ is *what I hand over if you pick me.*
+| Matrix | Shape | What it learns |
+| --- | --- | --- |
+| $W_Q$ | $d\times d_k$ | How to express "what I need" in a space built for matching |
+| $W_K$ | $d\times d_k$ | How to express "what I offer" in the **same** matching space |
+| $W_V$ | $d\times d_v$ | How to package the information handed over once matched |
 
-Separating keys from values matters. What makes a token *findable* need not be the same as what it *contributes*. A pronoun can be found by its grammatical role and still pass on the meaning of its referent.
+Separating keys from values matters: what makes a token *findable* need not be what it *contributes*. A pronoun can be found by its grammatical role and still pass on the meaning of its referent.
 
-### Scaled dot-product attention
+<Mermaid
+	client:visible
+	caption="One query against all keys; the softmax weights mix the values."
+	chart={`flowchart LR
+    Q["query qᵢ<br/>what am I looking for?"] --> S["scores qᵢ·kⱼ / √dₖ<br/>for every j"]
+    K["keys k₁…k_N<br/>what does each token offer?"] --> S
+    S --> W["softmax<br/>αᵢⱼ, sums to 1"]
+    W --> O["output oᵢ = Σⱼ αᵢⱼ vⱼ"]
+    V["values v₁…v_N<br/>what to hand over"] --> O`}
+/>
 
-Similarity is a dot product, which is cheap and becomes one matrix multiply for all pairs at once:
+### The formula
 
 $$
-\mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V
+\mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V
 $$
-
-Reading the shapes left to right (one sequence, no batch):
 
 | Step | Expression | Shape |
 | --- | --- | --- |
-| Scores | $S = QK^\top$ | $(n_q, d_k)\cdot(d_k, n_k) = (n_q, n_k)$ |
-| Scale | $S / \sqrt{d_k}$ | $(n_q, n_k)$ |
-| Weights | $A = \mathrm{softmax}(S/\sqrt{d_k})$ along keys | $(n_q, n_k)$, rows sum to 1 |
-| Output | $AV$ | $(n_q, n_k)\cdot(n_k, d_v) = (n_q, d_v)$ |
+| Scores | $S=QK^\top$ | $(n_q,d_k)\cdot(d_k,n_k)=(n_q,n_k)$ |
+| Scale | $S/\sqrt{d_k}$ | $(n_q,n_k)$ |
+| Weights | $A=\mathrm{softmax}(\cdot)$ along keys | $(n_q,n_k)$, rows sum to 1 |
+| Output | $AV$ | $(n_q,n_k)\cdot(n_k,d_v)=(n_q,d_v)$ |
 
-Each output row is a convex combination of value vectors. Attention can only *mix* information that the values already contain; the projections and the feed-forward layers around it are what create new features.
+Each output row is a convex combination of value vectors. Attention can only *mix* what the values already contain; the projections and the feed-forward layers around it create new features.
 
-### Why divide by √dₖ?
+In **self-attention**, $Q$, $K$ and $V$ all come from the same sequence, so every token updates itself from its own sentence: in "The bank by the river", the query for "bank" matches "river" and river's value flows into bank's new vector. Other sources for $K, V$ give [cross-attention](/transformers/attention/cross-attention/); hiding some keys gives [masked attention](/transformers/attention/attention-masking/); running several attentions in parallel gives [multi-head attention](/transformers/attention/multi-head-attention/).
 
-Suppose the components of $q$ and $k$ are independent with mean 0 and variance 1, which is roughly what good initialisation and layer normalisation give you. Then
+### $d_v$ can differ from $d_k$
+
+$QK^\top$ needs matching inner dimensions, so $Q$ and $K$ share $d_k$. $V$ only enters the weighted sum, so its width $d_v$ is free; the output projection $W_O$ maps it back to $d$ before the residual connection. The original Transformer used $d_{model}=512$, 8 heads, $d_k=d_v=64$: equal by choice, not by necessity.
+
+### Why divide by $\sqrt{d_k}$?
+
+Assume the entries of $q$ and $k$ are independent with mean 0 and variance 1 (roughly what good initialisation and normalisation give). Each product $q_ik_i$ then has
 
 $$
-q\cdot k = \sum_{i=1}^{d_k} q_i k_i, \qquad \mathbb{E}[q_i k_i] = 0, \qquad \mathrm{Var}(q_i k_i) = \mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2] = 1
+\mathbb E[q_ik_i]=\mathbb E[q_i]\,\mathbb E[k_i]=0,\qquad\mathrm{Var}(q_ik_i)=\mathbb E[q_i^2]\,\mathbb E[k_i^2]-0=1\cdot1=1
 $$
 
-and because the terms are independent their variances add:
+since $\mathbb E[q_i^2]=\mathrm{Var}(q_i)+\mathbb E[q_i]^2=1$. The $d_k$ terms are independent, so their variances add:
 
 $$
-\mathrm{Var}(q\cdot k) = d_k \quad\Longrightarrow\quad \mathrm{std}(q\cdot k) = \sqrt{d_k}
+\mathrm{Var}(q\cdot k)=d_k\quad\Rightarrow\quad\mathrm{std}(q\cdot k)=\sqrt{d_k}
 $$
 
-With $d_k = 64$ the raw scores have a standard deviation of 8, so the gaps between logits are routinely 10 to 20. The softmax then becomes almost one-hot. Its Jacobian is $\partial p / \partial z = \mathrm{diag}(p) - pp^\top$, which is nearly zero when $p$ is one-hot, so gradients stop flowing into $Q$ and $K$ and learning stalls. Dividing by $\sqrt{d_k}$ brings the scores back to unit variance whatever the head size. In effect it fixes the softmax **temperature** at a sensible value; you can see the same effect with the [temperature slider](#interactive-visualizations) below.
+With $d_k=64$ the raw scores have standard deviation 8, so gaps of 10–20 between logits are routine. The softmax becomes almost one-hot: scores $[0.1, 0.2, 3.0]$ give $[0.05, 0.05, 0.90]$, but $[1, 2, 30]$ give essentially $[0, 0, 1]$. The softmax Jacobian $\mathrm{diag}(p)-pp^\top$ is then nearly zero, gradients stop flowing into $W_Q$ and $W_K$, and learning stalls. Dividing by $\sqrt{d_k}$ (using $\mathrm{Var}(aX)=a^2\mathrm{Var}(X)$) gives unit variance for any head size: in effect, it fixes the softmax [temperature](/foundations/building-blocks/softmax/).
 
-<Callout variant="formula" title="The variance argument in one line">
-$\mathrm{Var}(q\cdot k)=d_k$, so $\mathrm{Var}\!\left(\frac{q\cdot k}{\sqrt{d_k}}\right)=1$ and the softmax stays out of its flat, saturated regime.
+<Callout variant="corrected" title="A slip in the variance derivation" source="Standard probability identity">
+My lesson justifies $\mathrm{Var}(q_ik_i)=1$ with "because $\mathbb E[k_i]^2=\mathrm{Var}(q_i)=1$". The step that is needed is $\mathbb E[q_i^2]=\mathrm{Var}(q_i)+\mathbb E[q_i]^2=1$ (and the same for $k_i$); $\mathbb E[k_i]^2$ is 0. The conclusion is unchanged.
 </Callout>
 
-### Self-attention and cross-attention
-
-The formula never says where $Q$, $K$ and $V$ come from.
-
-- **Self-attention**: all three are projections of the *same* sequence $X$. Every token builds its new representation by looking at every other token in the same sentence. This is how "it" in *"the cat sat on the mat because it was tired"* can gather information from "cat".
-- **Cross-attention**: queries come from one sequence (the decoder's tokens so far) and keys and values from another (the encoder output). This is the direct descendant of Bahdanau's alignment, and it is how a translation model, an image captioner or a text-to-image model conditions on its input. Note that $n_q \neq n_k$ is perfectly fine.
-
-### Masking: causal and padding
-
-A mask decides which query–key pairs are allowed. It is applied to the **scores, before the softmax**, by adding $M_{ij} = 0$ (allowed) or $M_{ij} = -\infty$ (blocked). Since $e^{-\infty} = 0$, blocked keys get exactly zero weight and the remaining weights still sum to 1.
-
-- **Causal (look-ahead) mask**: in a decoder trained with teacher forcing, token $i$ must not see tokens $j > i$, or it could copy the answer. The allowed pattern is the lower triangle: `np.tril(np.ones((n, n)))`.
-- **Padding mask**: batched sequences are padded to the same length, and pad tokens must not be attended *to*. The mask has shape $(B, 1, 1, n_k)$ and broadcasts over heads and queries.
-
-In practice, implementations use a large negative number such as $-10^9$ rather than true $-\infty$ when a row could be fully masked, because $\mathrm{softmax}$ of a row of $-\infty$ is $0/0 = \text{NaN}$.
-
-### Multi-head attention
-
-One attention distribution per token is limiting. A single head must average everything a token cares about into one set of weights: syntax, coreference, position and topic. **Multi-head attention** runs $h$ smaller attentions in parallel, each with its own projections, then concatenates them:
-
-$$
-\mathrm{head}_i = \mathrm{Attention}(XW_i^Q, XW_i^K, XW_i^V), \qquad \mathrm{MHA}(X) = \mathrm{Concat}(\mathrm{head}_1, \dots, \mathrm{head}_h)\,W^O
-$$
-
-Each head has width $d_k = d_{model}/h$, so total compute is about the same as one full-width head. The parameter count is $4\,d_{model}^2$ for $W^Q, W^K, W^V, W^O$, independent of $h$. Trained heads specialise in practice: some track the previous token, some track syntactic dependents, and some copy rare tokens.
-
-| Tensor | Shape |
-| --- | --- |
-| Input $X$ | $(B, n, d_{model})$ |
-| $XW^Q$, then split into heads | $(B, n, d_{model}) \to (B, h, n, d_k)$ |
-| Scores / weights per head | $(B, h, n, n)$ |
-| Head outputs | $(B, h, n, d_k)$ |
-| Concatenate (transpose + reshape) | $(B, n, h\cdot d_k) = (B, n, d_{model})$ |
-| Output $\cdot W^O$ | $(B, n, d_{model})$ |
-
-### Cost: O(n²·d)
-
-Forming $QK^\top$ multiplies an $(n, d)$ by a $(d, n)$ matrix, which is $O(n^2 d)$ time, and the weight matrix takes $O(n^2)$ memory per head. Doubling the context length quadruples the attention cost. Compare an RNN at $O(n\,d^2)$: it is cheaper in $n$ but sequential, and information between distant tokens has to pass through $O(n)$ steps, whereas attention connects any two tokens in **one** step and parallelises perfectly on GPUs.
-
-The implications show up all over modern systems:
-
-- **FlashAttention** computes exact attention in tiles without storing the $n \times n$ matrix. It cuts memory to $O(n)$ and is much faster, although the compute is still $O(n^2 d)$.
-- **Sparse, sliding-window and linear attention** trade exactness for sub-quadratic cost.
-- **KV caching** at inference: when generating token $t$, keys and values of earlier tokens are cached, so each new token costs $O(t\,d)$ rather than recomputing everything. The cache's memory then becomes the bottleneck for long contexts.
-
-## Interactive visualizations
-
-The heatmap runs self-attention on your own sentence with **small fixed random projections** (a toy model, not a trained one). Use it to build intuition for the mechanics: rows always sum to 1, the causal mask zeroes the upper triangle, and similar tokens get similar rows.
-
-<AttentionHeatmap
-	client:visible
-	sentence="the cat sat on the mat because it was tired"
-	caption="Self-attention weights. Rows are queries and columns are keys. Toy weights: hash-seeded embeddings plus sinusoidal positions, projected by fixed random W_Q and W_K."
-/>
-
-Attention weights are a [softmax](/foundations/building-blocks/softmax/) of the scores, so their sharpness depends on the scale of those scores. Dividing by $\sqrt{d_k}$ is equivalent to choosing a temperature. Drag the slider to see what too-large scores (low $T$) and too-small scores (high $T$) do to a distribution.
+- **Why not divide by $d_k$?** That over-corrects to variance $1/d_k$: the softmax becomes nearly uniform and every token gets about equal weight.
+- **Why isn't subtracting the max (inside softmax) enough?** Subtracting a constant shifts the scores but keeps the gaps, and softmax depends only on gaps. It prevents overflow, not saturation.
 
 <SoftmaxTemperature
 	client:visible
 	logits={[2.0, 1.0, 0.5, 0.2, -0.5, -1.0]}
 	labels={['mat', 'rug', 'sofa', 'floor', 'moon', 'idea']}
-	caption="Next-word logits for “the cat sat on the ___”. Low temperature behaves like argmax (saturated, vanishing gradients). High temperature is nearly uniform (no information)."
+	caption="Dividing by √dₖ is choosing a temperature. Low temperature (unscaled, large scores) behaves like argmax: saturated, vanishing gradients. High temperature is nearly uniform: no information."
 />
 
-## Step by step
+### Additive vs dot-product scoring
 
-Walk through one scaled dot-product attention on three tokens with $d_k = 4$ and $d_v = 2$. These are the same numbers as the worked example in the code below.
+| Type | Score | Notes |
+| --- | --- | --- |
+| Additive (Bahdanau) | $v^\top\tanh(W_1q+W_2k)$ | A small MLP per pair; extra parameters |
+| Dot-product (Luong) | $q\cdot k$ | One matrix multiply for all pairs |
+| Scaled dot-product | $q\cdot k/\sqrt{d_k}$ | Dot-product plus the variance fix |
+
+Scaled dot-product won: matrix multiplies are what GPUs do best, there are no extra parameters, and the scaling removes the large-$d_k$ problem.
+
+<Callout variant="corrected" title="When additive attention was better" source="Vaswani et al. (2017), §3.2.1">
+My lesson's table says additive attention is better "when $d_k$ is small; good for low-resource". The paper says the opposite regime: for **small** $d_k$ the two perform similarly, and additive attention outperforms **unscaled** dot-product attention for **large** $d_k$, because large dot products saturate the softmax. That observation is exactly why the $1/\sqrt{d_k}$ scale was introduced.
+</Callout>
+
+### Cost
+
+For $X\in\mathbb R^{N\times d}$:
+
+1. Projections $Q, K, V$ (and the output $W_O$): each $N\cdot d\cdot d$ → $O(Nd^2)$.
+2. Scores $QK^\top$: $N^2$ dot products of length $d$ → $O(N^2d)$.
+3. Scale, mask, softmax: a few operations per entry → $O(N^2)$.
+4. Weighted sum $AV$: $(N\times N)(N\times d)$ → $O(N^2d)$.
+
+$$
+\text{Total}=O(Nd^2+N^2d),\qquad\text{memory for the weights: }O(N^2)\text{ per head}
+$$
+
+Short sequences are projection-bound; long sequences hit the quadratic wall. Compared with an RNN at $O(Nd^2)$, attention costs more in $N$ but connects any two tokens in one step and parallelises completely.
+
+<Added>
+<Calculator
+	client:visible
+	title="Where a Transformer layer's compute goes"
+	inputs={[
+		{ id: 'N', label: 'Sequence length N', min: 128, max: 1000000, value: 8192, log: true },
+		{ id: 'd', label: 'Model width d', min: 256, max: 16384, value: 4096, log: true },
+	]}
+	outputs={[
+		{ label: 'Projections Q,K,V,O: 8Nd² FLOPs', expr: '8*N*d*d', format: 'flops' },
+		{ label: 'Scores + mixing: 4N²d FLOPs', expr: '4*N*N*d', format: 'flops' },
+		{ label: 'FFN (4d hidden): 16Nd² FLOPs', expr: '16*N*d*d', format: 'flops' },
+		{ label: 'Share of the quadratic part', expr: '4*N*N*d/(8*N*d*d + 4*N*N*d + 16*N*d*d)', format: 'pct', main: true },
+	]}
+	caption="FLOPs = 2 × multiply-adds. The N² part equals the rest of the layer at N = 6d: 24,576 tokens for d = 4,096. At 8K tokens it is a quarter of the layer; at 128K it is over 80%."
+/>
+</Added>
+
+That cost drives much of modern LLM engineering: [FlashAttention](/transformers/efficient-attention/flash-attention/) computes exact attention without storing the $N\times N$ matrix (memory $O(N)$, compute still $O(N^2d)$); sparse, sliding-window and linear attention trade exactness for sub-quadratic cost; and the [KV cache](/transformers/efficient-attention/kv-cache/) avoids recomputing keys and values during generation, at the price of memory.
+
+## A worked example
+
+Three tokens with $d_k=d_v=2$, from my lesson, with already-projected vectors:
+
+$$
+Q=\begin{bmatrix}1&0\\0.8&0.6\\0.3&0.9\end{bmatrix},\quad K=\begin{bmatrix}1&0\\0.9&0.4\\0.1&1\end{bmatrix},\quad V=\begin{bmatrix}0.5&0\\0&1\\0.3&0.7\end{bmatrix}
+$$
+
+| | scores $/\sqrt2$ → | The | cat | sat | weights → | The | cat | sat | output |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| The | | 0.707 | 0.636 | 0.071 | | 0.406 | 0.379 | 0.215 | (0.268, 0.529) |
+| cat | | 0.566 | 0.679 | 0.481 | | 0.329 | 0.369 | 0.302 | (0.255, 0.580) |
+| sat | | 0.212 | 0.445 | 0.658 | | 0.262 | 0.330 | 0.408 | (0.253, 0.616) |
+
+Every row of weights sums to 1, and with such small scores the weights are fairly flat. Each output is a blend of all three values; "sat" leans on its own value most.
+
+A larger example, with $d_k=4$, step by step:
 
 <StepAnimation
 	client:visible
@@ -209,17 +314,39 @@ Walk through one scaled dot-product attention on three tokens with $d_k = 4$ and
 	]}
 />
 
-## Runnable code
+And on your own sentence, with small fixed random projections (a toy model, not a trained one): rows always sum to 1, and similar tokens get similar rows.
 
-Scaled dot-product attention from scratch, with the shapes printed and a three-token worked example. Edit anything and press **Run**. The first run downloads Python and NumPy, about 10 seconds.
+<AttentionHeatmap
+	client:visible
+	sentence="the cat sat on the mat because it was tired"
+	caption="Self-attention weights. Rows are queries and columns are keys. Toy weights: hash-seeded embeddings plus sinusoidal positions, projected by fixed random W_Q and W_K."
+/>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A soft dictionary: the query asks, every key answers how well it matches, and the values are mixed in proportion. Learning shapes the three projections so that the right tokens find each other.
+</TabItem>
+<TabItem label="📐 Math">
+Each output row $o_i=\sum_j\alpha_{ij}v_j$ lies in the convex hull of the values. The weights are a softmax of bilinear similarities $x_i^\top W_QW_K^\top x_j/\sqrt{d_k}$: the matrix $W_QW_K^\top$ (rank ≤ $d_k$) defines what "similar" means for this head.
+</TabItem>
+<TabItem label="💾 Cost">
+$O(Nd^2+N^2d)$ time and $O(N^2)$ memory per head if the weight matrix is materialised. At inference, generating token $t$ with a KV cache costs $O(td)$ for attention instead of recomputing all $t^2$ scores.
+</TabItem>
+<TabItem label="🏭 Production">
+Never hand-roll attention in production: use `torch.nn.functional.scaled_dot_product_attention`, which dispatches to FlashAttention or memory-efficient kernels and handles causal masks and dropout. Hand-written versions are for learning and testing.
+</TabItem>
+<TabItem label="🎤 Interview">
+Expect: derive the √d_k scaling; give the shapes; explain why Q and K share $d_k$ but V need not; derive $O(Nd^2+N^2d)$ and say when each term dominates; contrast with RNNs (parallel, one-step paths between any two tokens).
+</TabItem>
+</Tabs>
+
+## Code
+
+Scaled dot-product attention from scratch, with shapes printed and a worked example. Edit and press **Run** (the first run downloads Python and NumPy, about 10 seconds).
 
 <CodeRunner client:visible code={sdpaCode} title="scaled_dot_product.py" />
-
-Multi-head attention builds on it: project, split into heads with a reshape and transpose, attend, then concatenate and project with $W^O$. Watch how the shapes change.
-
-<CodeRunner client:visible code={mhaCode} title="multi_head.py" />
-
-## Exercise
 
 <Exercise
 	client:visible
@@ -232,55 +359,28 @@ Multi-head attention builds on it: project, split into heads with a reshape and 
 		'Apply it to the **scores**, before the softmax: `np.where(mask, scores, -np.inf)`. Masking after the softmax leaves rows that no longer sum to 1.',
 	]}
 >
-	Complete `causal_mask(n)` and use it inside `causal_attention` so that token $i$ can only attend to tokens $0, \dots, i$. Press **Run** until the tests pass. If you are stuck, reveal a hint before you look at the solution.
+	Complete `causal_mask(n)` and use it inside `causal_attention` so that token $i$ can only attend to tokens $0, \dots, i$. Press **Run** until the tests pass. More on masks in [attention masking](/transformers/attention/attention-masking/).
 </Exercise>
 
-## Gotchas
+## Trade-offs and comparisons
+
+| | RNN | Self-attention |
+| --- | --- | --- |
+| Cost per layer | $O(Nd^2)$ | $O(Nd^2+N^2d)$ |
+| Parallel over the sequence | No | Yes |
+| Path between distant tokens | $O(N)$ steps | 1 step |
+| Memory of the past | Fixed-size state | Everything (KV cache grows with $N$) |
+
+## Gotchas and failure modes
 
 <Callout variant="gotcha" title="Forgetting the 1/√dₖ scaling">
-The code still runs and the shapes are still correct, which is why this bug survives. With $d_k=64$ the logits have a standard deviation of about 8, the softmax saturates to near one-hot, and training becomes slow or unstable. Always divide by `np.sqrt(d_k)` using the per-head $d_k$, not $d_{model}$.
-</Callout>
-
-<Callout variant="gotcha" title="Masking after the softmax">
-Zeroing weights *after* the softmax leaves rows that no longer sum to 1, and the probability mass already "leaked" from the future still shaped the other weights. Mask the **scores** with $-\infty$ (or $-10^9$), then apply the softmax.
+The code still runs and the shapes are right, which is why this bug survives. With $d_k=64$ the logits have standard deviation about 8, the softmax saturates and training becomes slow or unstable. Divide by `np.sqrt(d_k)` with the **per-head** $d_k$, not $d_{model}$.
 </Callout>
 
 <Callout variant="gotcha" title="Transposing the wrong axes of K">
-You need $QK^\top$ with shape $(\dots, n_q, d_k)\cdot(\dots, d_k, n_k)$. With batch and head dimensions, `K.T` reverses **all** axes, so use `np.swapaxes(K, -1, -2)` or `K.transpose(-2, -1)` in PyTorch. When $n = d_k$ the wrong transpose silently produces a square matrix of the right shape.
+You need $(\dots,n_q,d_k)\cdot(\dots,d_k,n_k)$. With batch and head axes, `K.T` reverses **all** axes; use `np.swapaxes(K, -1, -2)` or `K.transpose(-2, -1)`. When $n=d_k$ the wrong transpose silently produces a square matrix of the right shape.
 </Callout>
 
 <Callout variant="gotcha" title="Softmax over the wrong axis">
-The normaliser runs over **keys**, the last axis of the $(n_q, n_k)$ score matrix, so that each query's weights sum to 1. Softmax over `axis=0` normalises over queries instead. It still produces numbers between 0 and 1, so check it with `weights.sum(-1) ≈ 1`.
+The normaliser runs over **keys**, the last axis, so each query's weights sum to 1. Softmax over `axis=0` still gives numbers in [0, 1]; check `weights.sum(-1) ≈ 1`.
 </Callout>
-
-<Callout variant="gotcha" title="Fully masked rows turn into NaN">
-If a padding mask blocks *every* key for some query (for example a query that is itself padding), a row of $-\infty$ gives $0/0$. Use a large finite negative value, or zero out those rows afterwards.
-</Callout>
-
-## Flashcards
-
-<Flashcards
-	client:visible
-	deck="transformers/attention/scaled-dot-product-attention"
-	cards={[
-		{ q: 'Why do we divide attention scores by $\\sqrt{d_k}$?', a: 'For unit-variance $q, k$, $\\mathrm{Var}(q\\cdot k)=d_k$. Large scores saturate the softmax (near one-hot), so its Jacobian, and therefore the gradients, vanish. Scaling restores unit variance.' },
-		{ q: 'What is the shape of the attention weights for $Q\\in\\mathbb{R}^{n_q\\times d_k}$ and $K\\in\\mathbb{R}^{n_k\\times d_k}$, and which axis sums to 1?', a: '$(n_q, n_k)$. The softmax is over keys (the last axis), so every query row sums to 1.' },
-		{ q: 'Self-attention vs. cross-attention: where do Q, K and V come from?', a: 'Self: all from the same sequence. Cross: **Q** from the decoder, **K** and **V** from the encoder output, and $n_q$ may differ from $n_k$.' },
-		{ q: 'Why use multiple heads instead of one big head?', a: 'Each head gets its own projections and can attend to a different relation (syntax, position, coreference). One head would have to average them into a single distribution. Compute and parameters ($4d_{model}^2$) stay about the same.' },
-		{ q: 'What is the time and memory complexity of self-attention in sequence length $n$?', a: '$O(n^2 d)$ time and $O(n^2)$ memory per head for the weight matrix. FlashAttention removes the $O(n^2)$ memory, but the compute stays quadratic.' },
-	]}
-/>
-
-## Connections
-
-<RelatedTopics />
-
-<Backlinks />
-
-## References
-
-- Bahdanau, Cho and Bengio (2014). [Neural Machine Translation by Jointly Learning to Align and Translate](https://arxiv.org/abs/1409.0473). The original additive attention for seq2seq.
-- Luong, Pham and Manning (2015). [Effective Approaches to Attention-based Neural Machine Translation](https://arxiv.org/abs/1508.04025). Introduces multiplicative (dot-product) scoring.
-- Vaswani et al. (2017). [Attention Is All You Need](https://arxiv.org/abs/1706.03762). Scaled dot-product and multi-head attention; the Transformer.
-- Jay Alammar. [The Illustrated Transformer](https://jalammar.github.io/illustrated-transformer/). The classic visual walkthrough.
-- Dao et al. (2022). [FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness](https://arxiv.org/abs/2205.14135).

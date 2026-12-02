@@ -1,0 +1,195 @@
+---
+title: LLaMA and Mistral (What Changed Since 2017)
+description: The modern decoder-only recipe as used by LLaMA 1/2/3, Mistral 7B and Mixtral — pre-norm RMSNorm, SwiGLU, RoPE, GQA, no biases, sliding windows and MoE — compared piece by piece with the original Transformer.
+tags: [transformers, architecture, llm]
+level: intermediate
+prerequisites: [transformers/architecture/transformer]
+related: [foundations/normalization/rmsnorm, foundations/building-blocks/swiglu, transformers/position/rope, transformers/efficient-attention/mqa-gqa, transformers/long-context-attention/sliding-window-attention, transformers/architecture/mixture-of-experts]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 3
+tldr:
+  - "LLaMA keeps the Transformer skeleton but swaps parts: **decoder-only**, **pre-norm RMSNorm**, **SwiGLU** FFN ($d_{ff}\\approx\\tfrac83d$), **RoPE** on Q/K, **no biases**, untied LM head."
+  - "LLaMA-2 added GQA in the 34B/70B models and 4K context; LLaMA-3 uses GQA everywhere, a 128K-token vocabulary, RoPE base 500K and 15T training tokens; LLaMA-3.1 reaches 128K context."
+  - "Mistral 7B = the LLaMA recipe + GQA (8 KV heads) + **sliding-window attention** ($W$ = 4,096) with a rolling KV cache; it beat LLaMA-2-13B on every reported benchmark."
+  - "Mixtral 8×7B = Mistral with each FFN replaced by a top-2-of-8 **MoE** layer: 46.7B total, 12.9B active, 32K context."
+  - "Every change targets stability, quality per FLOP, or inference memory; none changes the core idea of attention + FFN + residuals."
+key_formulas:
+  - label: LLaMA block
+    tex: 'h=x+\mathrm{Attn}_{\mathrm{RoPE}}(\mathrm{RMSNorm}(x)),\quad y=h+\mathrm{SwiGLU}(\mathrm{RMSNorm}(h))'
+  - label: SwiGLU FFN
+    tex: '\mathrm{SwiGLU}(x)=W_2\big(\mathrm{SiLU}(W_1x)\odot W_3x\big)'
+quick_gotchas:
+  - "LLaMA-1 and LLaMA-2-7B/13B use plain multi-head attention; only LLaMA-2-34B/70B and LLaMA-3 use GQA."
+  - "Mistral-7B-v0.2 and Mixtral dropped the sliding window."
+  - "The FFN hidden size is rounded up (LLaMA-7B - 11,008, not 10,923)."
+coverage:
+  covered: [definition, tradeoffs]
+  added: [motivation, math, visual, code, cost, production, interview, failure-modes]
+  thin: []
+sources:
+  - llm_basic/06_llm_architecture_comparision.ipynb § Llama Architecture (Transformer vs LLaMA figure), § Mistral and Mixture of Experts (Transformer vs Mistral figure)
+references:
+  - title: Touvron et al. (2023). LLaMA — Open and Efficient Foundation Language Models
+    url: https://arxiv.org/abs/2302.13971
+  - title: Touvron et al. (2023). Llama 2 — Open Foundation and Fine-Tuned Chat Models
+    url: https://arxiv.org/abs/2307.09288
+  - title: Meta (2024). The Llama 3 Herd of Models
+    url: https://arxiv.org/abs/2407.21783
+  - title: Jiang et al. (2023). Mistral 7B
+    url: https://arxiv.org/abs/2310.06825
+  - title: Jiang et al. (2024). Mixtral of Experts
+    url: https://arxiv.org/abs/2401.04088
+  - title: Umar Jamil. LLaMA and Mistral explained (video slides the notebook figures come from)
+    url: https://github.com/hkproj/pytorch-llama-notes
+practice:
+  recall:
+    - q: List LLaMA's changes relative to the original Transformer.
+      a: "Decoder-only; pre-norm with RMSNorm (instead of post-norm LayerNorm); SwiGLU feed-forward with hidden size ≈ 8/3·d; RoPE applied to queries and keys in every layer (instead of added sinusoids); no bias terms; final RMSNorm before an untied LM head. LLaMA-2-70B and LLaMA-3 add grouped-query attention."
+    - q: What does Mistral 7B add to the LLaMA recipe?
+      a: "Grouped-query attention with 8 KV heads in a 7B model, sliding-window attention (W = 4,096, theoretical reach ≈ 131K through 32 layers) with a rolling-buffer KV cache and chunked prefill. FFN hidden size 14,336."
+    - q: What is Mixtral 8×7B?
+      a: "Mistral's architecture with every FFN replaced by an MoE layer of 8 SwiGLU experts and top-2 routing: 46.7B total and 12.9B active parameters, 32K context, no sliding window."
+  grill:
+    - q: Why did each replacement happen?
+      a: "Pre-norm: stable training at depth. RMSNorm: cheaper than LayerNorm, equally good. SwiGLU: better quality per parameter at matched FLOPs. RoPE: relative position inside attention, extendable to longer context. No biases: simpler, slightly more stable, negligible quality cost. GQA: smaller KV cache and faster decoding. Sliding window / MoE: cheaper long context / more capacity per FLOP."
+    - q: Why is LLaMA's FFN hidden size 11,008 for d = 4,096?
+      a: "SwiGLU has three weight matrices instead of two, so to keep parameters equal to a 4d two-matrix FFN the hidden size is 2/3 · 4d = 10,922.7, rounded up to a multiple of 256: 11,008."
+  runit:
+    - prompt: "LLaMA computes the SwiGLU hidden size as 2/3 · 4d, rounded up to a multiple of 256. What is it for d = 4,096?"
+      code: |
+        def llama_ffn_dim(d, multiple_of=256):
+            hidden = int(2 * 4 * d / 3)
+            return multiple_of * ((hidden + multiple_of - 1) // multiple_of)
+        for d in (4096, 5120, 8192):
+            print(d, llama_ffn_dim(d))
+        print(llama_ffn_dim(4096))
+      answer: 11008
+      tolerance: 0.5
+      explain: "2/3 × 16,384 = 10,922 → next multiple of 256 = 11,008 (LLaMA-7B). The 13B model (d = 5,120) gets 13,824. LLaMA-2-70B uses a custom multiplier (28,672)."
+changelog:
+  - date: 2026-12-02
+    summary: Built from the notebook's two comparison figures (redrawn as a diagram, not embedded, since they are third-party video slides); corrected the figure's implication that all LLaMA models use GQA; added model-by-model specifications and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+The 2017 [Transformer](/transformers/architecture/transformer/) was an encoder–decoder for translation with post-norm LayerNorm, ReLU feed-forward layers, sinusoidal positions and full multi-head attention. Training 7–400B-parameter models on trillions of tokens, and serving them cheaply, exposed weaknesses in stability, quality per FLOP and inference memory.
+
+## The key idea
+
+Keep the skeleton (attention + FFN + residuals) and replace individual parts with better-behaved ones. My notebook's two figures compare the original Transformer with LLaMA and Mistral; here is the same comparison redrawn.
+
+<Mermaid
+	client:visible
+	caption="Original Transformer decoder block (left) vs a LLaMA / Mistral block (right). Changes in bold."
+	chart={`flowchart TB
+    subgraph T["Transformer (2017)"]
+        direction TB
+        t0["Embedding + sinusoidal positions"] --> t1["Masked multi-head attention"] --> t2["Add & LayerNorm (post-norm)"] --> t3["Cross-attention to encoder"] --> t4["Add & LayerNorm"] --> t5["FFN (ReLU, 4d)"] --> t6["Add & LayerNorm"] --> t7["Linear + softmax"]
+    end
+    subgraph L["LLaMA / Mistral"]
+        direction TB
+        l0["Embedding (no positions added)"] --> l1["**RMSNorm** (pre-norm)"] --> l2["Self-attention with **RoPE** on Q,K,<br/>**GQA** + KV cache<br/>(Mistral: **sliding window**, rolling buffer)"] --> l3["+ residual"] --> l4["**RMSNorm**"] --> l5["**SwiGLU** FFN<br/>(Mixtral: **MoE**, top-2 of 8)"] --> l6["+ residual"] --> l7["final **RMSNorm** → Linear → softmax"]
+    end`}
+/>
+
+## How it works: the replacements
+
+| Component | Original Transformer | LLaMA / Mistral | Why |
+| --- | --- | --- | --- |
+| Overall | Encoder–decoder | Decoder-only | One stack, next-token objective ([families](/transformers/architecture/architecture-families/)) |
+| Norm placement | Post-norm | **Pre-norm** | Stable deep training ([Pre-LN vs Post-LN](/foundations/normalization/pre-ln-vs-post-ln/)) |
+| Norm type | LayerNorm | **RMSNorm** | No mean-centering or bias; cheaper ([RMSNorm](/foundations/normalization/rmsnorm/)) |
+| FFN | ReLU, $4d$ | **SwiGLU**, $\approx\tfrac83d$ | Better quality at equal parameters ([SwiGLU](/foundations/building-blocks/swiglu/)) |
+| Position | Sinusoids added to input | **RoPE** on Q, K every layer | Relative positions; extendable ([RoPE](/transformers/position/rope/)) |
+| Attention heads | MHA | MHA → **GQA** | Smaller KV cache ([GQA](/transformers/efficient-attention/mqa-gqa/)) |
+| Biases | Yes | **None** | Simpler, slightly more stable |
+| Attention span | Full | Full (Mistral v0.1: **sliding window**) | Bounded cache ([SWA](/transformers/long-context-attention/sliding-window-attention/)) |
+| FFN type | Dense | Dense (Mixtral: **MoE**) | Capacity per FLOP ([MoE](/transformers/architecture/mixture-of-experts/)) |
+
+<Callout variant="corrected" title="Not every LLaMA uses grouped-query attention" source="LLaMA 1 & 2 papers; model configs">
+The notebook's "Transformer vs LLaMA" figure labels LLaMA's attention "Grouped Multi-Query Attention with KV cache". That holds for LLaMA-2-34B/70B and all LLaMA-3 models. **LLaMA-1** (all sizes) and **LLaMA-2-7B/13B** use standard multi-head attention (32 KV heads for 7B), which is why their KV cache is 4× larger than LLaMA-3-8B's.
+</Callout>
+
+## A worked example: the model cards side by side
+
+<Added>
+| | LLaMA-1 7B | LLaMA-2 7B | LLaMA-2 70B | LLaMA-3 8B | Mistral 7B | Mixtral 8×7B |
+| --- | --- | --- | --- | --- | --- | --- |
+| Layers × $d$ | 32 × 4,096 | 32 × 4,096 | 80 × 8,192 | 32 × 4,096 | 32 × 4,096 | 32 × 4,096 |
+| Query / KV heads | 32 / 32 | 32 / 32 | 64 / 8 | 32 / 8 | 32 / 8 | 32 / 8 |
+| FFN hidden | 11,008 | 11,008 | 28,672 | 14,336 | 14,336 | 8 × 14,336 (top-2) |
+| Vocabulary | 32K | 32K | 32K | 128K | 32K | 32K |
+| Context | 2K | 4K | 4K | 8K | 8K (SWA 4K) | 32K |
+| RoPE base | 10⁴ | 10⁴ | 10⁴ | 5 × 10⁵ | 10⁴ | 10⁶ |
+| Training tokens | 1T | 2T | 2T | 15T | n/a | n/a |
+
+Reading across: the block barely changed from LLaMA-1 to LLaMA-3; most of the gains came from **data** (1T → 15T tokens), a larger vocabulary, GQA everywhere and longer context. Mistral 7B showed a well-trained 7B with GQA and SWA beating LLaMA-2-13B on every benchmark the paper reported.
+</Added>
+
+A LLaMA block in code (RoPE and GQA helpers as on their own pages):
+
+```python
+import torch, torch.nn as nn, torch.nn.functional as F
+
+class RMSNorm(nn.Module):
+    def __init__(self, d, eps=1e-5):
+        super().__init__(); self.w = nn.Parameter(torch.ones(d)); self.eps = eps
+    def forward(self, x):
+        return self.w * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+class SwiGLU(nn.Module):
+    def __init__(self, d, hidden):
+        super().__init__()
+        self.w1 = nn.Linear(d, hidden, bias=False)   # gate
+        self.w3 = nn.Linear(d, hidden, bias=False)   # up
+        self.w2 = nn.Linear(hidden, d, bias=False)   # down
+    def forward(self, x):
+        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+
+class LlamaBlock(nn.Module):
+    def __init__(self, d, n_heads, n_kv_heads, hidden):
+        super().__init__()
+        self.attn_norm, self.ffn_norm = RMSNorm(d), RMSNorm(d)
+        self.attn = GQAttentionWithRoPE(d, n_heads, n_kv_heads)   # no biases, RoPE on q, k
+        self.ffn = SwiGLU(d, hidden)
+    def forward(self, x, pos, cache=None):
+        x = x + self.attn(self.attn_norm(x), pos, cache)
+        return x + self.ffn(self.ffn_norm(x))
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+The same car with upgraded parts: a better suspension (pre-norm RMSNorm), a more efficient engine (SwiGLU), a smarter GPS (RoPE), a smaller fuel tank for the same range (GQA). Most of the speed gain came from better fuel (data).
+</TabItem>
+<TabItem label="💾 Cost">
+SwiGLU at $\tfrac83d$ keeps FFN parameters and FLOPs equal to a $4d$ ReLU FFN. GQA cuts KV cache 4–8×. SWA caps the cache at $W$. MoE cuts compute per token at the price of memory. RMSNorm and removing biases save a little compute and memory traffic.
+</TabItem>
+<TabItem label="🏭 Production">
+This recipe (often called "LLaMA-style") is the default starting point for open models: Qwen, Gemma (with tweaks such as GeGLU, embedding scaling, QK-norm), DeepSeek (with MLA and MoE), Phi and many others. Hugging Face `LlamaForCausalLM` loads a large family of them.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What changed from the original Transformer to LLaMA?"** Decoder-only, pre-norm RMSNorm, SwiGLU, RoPE, no biases, GQA (LLaMA-2-70B, LLaMA-3). **"And Mistral?"** GQA at 7B, sliding window + rolling cache. **"Mixtral?"** Top-2-of-8 MoE FFNs.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Assuming one config fits the family">
+Head counts, KV heads, FFN multipliers, RoPE base, vocabulary and sliding-window settings differ between versions and sizes. Always read `config.json` (e.g. `num_key_value_heads`, `rope_theta`, `sliding_window`) rather than assuming "LLaMA-style".
+</Callout>
+
+<Callout variant="gotcha" title="Tokenizer mismatches">
+LLaMA-1/2 and Mistral use 32K SentencePiece vocabularies; LLaMA-3 uses a 128K tiktoken vocabulary. Mixing tokenizers between models silently produces garbage.
+</Callout>

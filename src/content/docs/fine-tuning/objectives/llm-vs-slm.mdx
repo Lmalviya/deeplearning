@@ -1,0 +1,186 @@
+---
+title: LLM vs SLM (Choosing Model Size)
+description: An honest comparison of large and small language models — how configurations and training philosophies differ, where large models really win (hard reasoning, long-tail knowledge, in-context learning) and where small ones win (latency, cost, edge, privacy, narrow tasks), the benchmark-vs-reality gap, quantization, and routing.
+tags: [fine-tuning, deployment, small-models, decision-making]
+level: intermediate
+prerequisites: [fine-tuning/objectives/slm-training]
+related: [fine-tuning/objectives/knowledge-distillation, transformers/architecture/mixture-of-experts, transformers/efficient-attention/kv-cache, fine-tuning/foundations/fine-tuning-decision-framework]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 30
+tldr:
+  - "Same transformer recipe, different scale: SLMs (~0.1–8B) have fewer, narrower layers; both families now commonly use GQA, but it is not universal (Phi-3-mini is MHA)."
+  - "LLMs win on long multi-step reasoning, rare (long-tail) knowledge, open-ended and creative work, cross-domain synthesis and in-context learning."
+  - "SLMs win on latency and cost (decode is memory-bound, so speed ≈ bandwidth / model bytes: a 4-bit 3.8B model is ~18× faster per token than a 4-bit 70B), on-device and privacy needs, and well-defined narrow tasks after fine-tuning."
+  - "Benchmark gaps close faster than real-world gaps: small, curated-data models can score close to big ones on MMLU/GSM8K and still fall behind on varied, unpredictable traffic."
+  - "Decide by evaluating both on real queries; consider routing (small by default, large for hard cases) and quantization (70B in 4-bit fits one 80 GB GPU)."
+key_formulas:
+  - label: Memory-bound decode speed (batch 1)
+    tex: '\text{tokens/s}\lesssim\frac{\text{memory bandwidth}}{\text{bytes of weights}}'
+quick_gotchas:
+  - "Compare models at the same quantization and serving setup; a 4-bit large model can beat a 16-bit small one at similar memory."
+  - "\"Cheaper per request\" ignores the cost of failures on hard queries; measure end-to-end task success."
+coverage:
+  covered: [definition, tradeoffs, interview, cost]
+  added: [math, code, failure-modes]
+  thin: [visual, production]
+sources:
+  - Fine_Tuning/5_Training_Objectives/Lesson_5_7.md (all except § Scale Law Basis and § MoE, merged into scaling-laws and mixture-of-experts)
+references:
+  - title: Abdin et al. (2024). Phi-3 Technical Report
+    url: https://arxiv.org/abs/2404.14219
+  - title: Ong et al. (2024). RouteLLM — Learning to Route LLMs with Preference Data
+    url: https://arxiv.org/abs/2406.18665
+  - title: Kandpal et al. (2023). Large Language Models Struggle to Learn Long-Tail Knowledge
+    url: https://arxiv.org/abs/2211.08411
+practice:
+  recall:
+    - q: Where do large models genuinely beat small ones?
+      a: "Long multi-step reasoning and constraint tracking, long-tail factual knowledge (they have seen and stored more rare facts), open-ended and creative tasks, cross-domain synthesis, and learning from examples in the prompt (in-context learning)."
+    - q: Why is a small model so much faster at generation?
+      a: "Batch-1 decoding is memory-bandwidth-bound: each token requires reading all the weights once. Speed is roughly bandwidth divided by model bytes, so 1.9 GB (3.8B in 4-bit) vs 35 GB (70B in 4-bit) is ~18× more tokens per second on the same GPU."
+  grill:
+    - q: 7B or 70B for a customer-support chatbot?
+      a: "It depends on the traffic. For a well-defined knowledge base with predictable queries, a fine-tuned 7B (with retrieval) often matches a 70B on most queries at a fraction of cost and latency. For varied queries, complex reasoning or rare edge cases, the 70B is safer. Benchmark both on a sample of real queries, and consider routing: the small model by default, escalating to the large one for complex or low-confidence cases."
+    - q: "\"Phi-3-mini matches GPT-3.5 (175B), so small models have caught up.\" Critique."
+      a: "Three problems: GPT-3.5's size was never published (175B is GPT-3's); the match holds on selected benchmarks (MMLU, GSM8K), which curated, educational training data can target; and on open-ended, rare-knowledge or novel tasks larger models remain clearly better. The benchmark gap closes faster than the real capability gap."
+  runit:
+    - prompt: "Upper-bound batch-1 decode speed on an H100 (3.35 TB/s): how many times faster is a 4-bit 3.8B model than a 4-bit 70B model?"
+      code: |
+        bw = 3.35e12                                   # bytes/s
+        for name, p, b in [("3.8B fp16", 3.8e9, 2), ("3.8B int4", 3.8e9, 0.5),
+                           ("70B int4", 70e9, 0.5), ("70B fp16", 70e9, 2)]:
+            print(f"{name}: {p*b/1e9:6.1f} GB -> ~{bw/(p*b):5.0f} tokens/s upper bound")
+        print(round((70e9 * 0.5) / (3.8e9 * 0.5), 1))
+      answer: 18.4
+      tolerance: 0.1
+      explain: "18.4× (bytes ratio). Real systems run below these bounds and batching changes the picture (larger batches become compute-bound), but for interactive single-user latency the bytes-read-per-token rule is a good first estimate. 70B in FP16 (140 GB) doesn't even fit on one 80 GB GPU."
+changelog:
+  - date: 2026-12-02
+    summary: Built from FT Lesson 5.7 (excluding scaling and MoE sections); corrected 'GQA universal', Phi-3-mini's token count, the 'GPT-3.5 (175B)' size and the share of synthetic data; added the bandwidth-bound speed rule with a Run-it, long-tail knowledge evidence and routing.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+"Use the biggest model you can afford" wastes money and latency on easy traffic; "small models have caught up" fails on hard traffic. Choosing a model size needs an honest picture of where the gap is real.
+
+## The key idea
+
+Large and small models are the same architecture at different scales and trained with different philosophies. Match the **task's difficulty and variety** and the **deployment constraints** to the model, and verify on your own queries.
+
+## How it works
+
+### Configuration
+
+| | LLM (e.g. 70B) | SLM (e.g. 3.8B) |
+| --- | --- | --- |
+| Parameters | ~30B–700B+ | ~0.1B–8B |
+| Layers | ~60–120 | ~16–40 |
+| Hidden size | ~8K–18K | ~2K–4K |
+| Attention | GQA (e.g. 8 KV heads) | GQA common; MHA in some (Phi-2, Phi-3-mini); sliding windows in some |
+| Context | 8K–1M | 4K–128K |
+
+<Callout variant="corrected" title="GQA is common, not universal, in small models" source="Phi-3 Technical Report; Phi-2 model card">
+My notes say GQA is "universal" and "non-negotiable" in production SLMs. Phi-2 and Phi-3-mini use standard multi-head attention (Phi-3-small uses GQA). GQA is popular because it cuts KV cache memory, which matters on devices, but it is a choice, not a defining feature.
+</Callout>
+
+### Training philosophy
+
+- **LLMs, scale-first:** broad web-scale data (e.g. LLaMA-3: ~15T tokens), diversity first; noise is tolerated because capacity is large.
+- **SLMs, quality-first:** curated, educational data, synthetic data, [distillation](/fine-tuning/objectives/knowledge-distillation/) and capability focus. See [SLM training](/fine-tuning/objectives/slm-training/).
+
+<Callout variant="corrected" title="Phi-3-mini's data" source="Abdin et al. (2024)">
+My notes describe a "3.8B model trained on 5B tokens of curated data" and say that for the Phi series "most data is GPT-4 generated". Phi-3-mini was trained on about **3.3T tokens**: heavily filtered public web data plus LLM-generated synthetic data. Synthetic data is important in the Phi recipe, but the report does not describe it as the majority.
+</Callout>
+
+### Where each wins
+
+<Mermaid
+	client:visible
+	caption="From my notes."
+	chart={`flowchart LR
+    subgraph L["Large models win"]
+        L1["Long multi-step reasoning"]
+        L2["Rare / long-tail knowledge"]
+        L3["Open-ended, creative work"]
+        L4["Cross-domain synthesis"]
+        L5["In-context learning"]
+    end
+    subgraph S["Small models win"]
+        S1["Latency"]
+        S2["Cost per request"]
+        S3["On-device / edge"]
+        S4["Privacy (data stays local)"]
+        S5["Narrow, well-defined tasks"]
+    end`}
+/>
+
+<Added>
+**Long-tail knowledge scales with size.** Kandpal et al. (2023) found a model's accuracy on a fact depends strongly on how many pretraining documents mention it, and larger models need fewer mentions; rare facts are exactly what small models lose. Retrieval (RAG) compensates for much of this in narrow domains.
+</Added>
+
+### Speed and cost
+
+Batch-1 decoding reads every weight once per token, so:
+
+$$
+\text{tokens/s}\lesssim\frac{\text{memory bandwidth}}{\text{bytes of weights}}
+$$
+
+<Calculator
+	client:visible
+	title="Upper-bound decode speed (batch 1, memory-bound)"
+	inputs={[
+		{ id: 'P', label: 'Parameters (billions)', min: 0.5, max: 405, value: 3.8, log: true },
+		{ id: 'b', label: 'Bytes per parameter (2 = FP16, 1 = INT8, 0.5 = INT4)', min: 0.5, max: 2, value: 0.5 },
+		{ id: 'B', label: 'Memory bandwidth (TB/s; H100 ≈ 3.35, A100 ≈ 2.0, laptop ≈ 0.1–0.4)', min: 0.05, max: 8, value: 3.35, log: true },
+	]}
+	outputs={[
+		{ label: 'Weights in memory', expr: 'P*1e9*b', format: 'bytes' },
+		{ label: 'Tokens per second (upper bound)', expr: 'B*1e12/(P*1e9*b)', format: 'fixed', main: true },
+	]}
+	caption="3.8B in 4-bit on an H100: ~1,760 tok/s bound; 70B in 4-bit: ~96. On a laptop at 0.2 TB/s the 3.8B model still manages ~100 tok/s."
+/>
+
+| Model | Precision | Memory | Note |
+| --- | --- | --- | --- |
+| 7B | FP16 | 14 GB | One consumer GPU |
+| 7B | INT4 | 3.5 GB | Laptop RAM |
+| 70B | FP16 | 140 GB | Multi-GPU |
+| 70B | INT4 | 35 GB | One 80 GB GPU (plus KV cache) |
+
+Quality retention at 4-bit is usually high and tends to be better for larger models; my notes' "95–97% / 97–98%" figures are approximate ❓ and method-dependent.
+
+### Benchmarks vs reality
+
+<Callout variant="corrected" title="GPT-3.5's size isn't public">
+My notes discuss the claim "Phi-3-mini (3.8B) matches GPT-3.5 (175B)". 175B is GPT-3's published size; OpenAI never disclosed GPT-3.5's. The underlying point stands: a curated-data small model can match a much larger model on selected benchmarks without matching it on open-ended, rare-knowledge or novel tasks.
+</Callout>
+
+## A worked example
+
+My notes' support-bot decision: with a well-defined knowledge base and predictable queries, a fine-tuned 7B with retrieval matches a 70B on most queries at roughly a tenth of the cost and latency; with varied, reasoning-heavy queries or rare edge cases, the 70B is safer. Benchmark both on real queries; then consider **routing**: a classifier or confidence signal sends easy queries to the small model and hard ones to the large one (RouteLLM-style routers learned from preference data cut cost substantially at similar quality).
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A specialist clinic vs a general hospital: the clinic is fast and cheap for the conditions it handles daily; the hospital is what you need for rare or complicated cases. A good triage desk sends each patient to the right one.
+</TabItem>
+<TabItem label="🎤 Interview">
+List where each wins, give the bandwidth/bytes speed rule, warn about benchmark-vs-reality, and end with "evaluate on real traffic, consider routing and quantization".
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Comparing at different precisions">
+A 4-bit 70B (35 GB) and an FP16 13B (26 GB) need similar memory; the 70B is often better. Compare candidates at equal memory and latency budgets, not just equal "size class".
+</Callout>

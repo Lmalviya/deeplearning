@@ -1,0 +1,189 @@
+---
+title: Masked Language Modelling (MLM, NSP and Successors)
+description: BERT-style pretraining — hide 15% of tokens with the 80/10/10 recipe and predict them from both sides, why NSP was dropped, and the improvements that followed (dynamic, whole-word and span masking, SOP, ELECTRA).
+tags: [pretraining, objectives, encoders]
+level: beginner
+prerequisites: [pretraining/objectives/causal-language-modeling]
+related: [nlp/encoder-models/bert, nlp/encoder-models/deberta, pretraining/objectives/span-corruption]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "Hide some tokens and predict them from **both** left and right context; only possible in a bidirectional encoder."
+  - "Select 15% of tokens; of those, 80% → `[MASK]`, 10% → random token, 10% unchanged. The 10/10 split stops the model from only working on `[MASK]`, which never appears at fine-tuning time."
+  - "Loss only on selected positions (labels −100 elsewhere): about 15% of tokens give signal, which makes MLM less sample-efficient than causal LM."
+  - "NSP was dropped (RoBERTa): its random negatives could be spotted by topic alone; ALBERT's sentence-order prediction is the harder replacement."
+  - "Refinements: dynamic masking, whole-word and span masking, and ELECTRA's replaced-token detection, where every token gives signal."
+key_formulas:
+  - label: MLM loss over the selected set M
+    tex: '\mathcal L_{MLM}=-\frac{1}{|M|}\sum_{t\in M}\log P_\theta(x_t\mid\tilde x)'
+  - label: Share of tokens whose input changes
+    tex: '0.15\times(0.8+0.1)=13.5\%'
+quick_gotchas:
+  - "Never mask special tokens ([CLS], [SEP], [PAD])."
+  - "Mask whole words, or the model fills in '##ing' trivially from 'play'."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, interview]
+  added: [visual, cost, failure-modes, production]
+  thin: []
+sources:
+  - LLM_Training/01_PreTraining/lesson_02.md (all)
+references:
+  - title: Devlin et al. (2019). BERT
+    url: https://arxiv.org/abs/1810.04805
+  - title: Liu et al. (2019). RoBERTa (§4.2 NSP ablation, dynamic masking)
+    url: https://arxiv.org/abs/1907.11692
+  - title: Lan et al. (2020). ALBERT (sentence-order prediction)
+    url: https://arxiv.org/abs/1909.11942
+  - title: Joshi et al. (2020). SpanBERT
+    url: https://arxiv.org/abs/1907.10529
+  - title: Clark et al. (2020). ELECTRA — Pre-training Text Encoders as Discriminators Rather Than Generators
+    url: https://arxiv.org/abs/2003.10555
+practice:
+  recall:
+    - q: Describe BERT's masking recipe.
+      a: "Select 15% of (non-special) token positions. Replace 80% of them with [MASK], 10% with a random token, and leave 10% unchanged. Predict the original token at every selected position; unselected positions get label −100 and no loss."
+    - q: Why the 10% random and 10% unchanged?
+      a: "[MASK] never occurs in fine-tuning data. If only [MASK] positions were ever predicted, the model could keep weak representations for ordinary tokens. Because any visible token might be a corrupted or secret target, the model must build good contextual representations for every token."
+    - q: Why was NSP dropped?
+      a: "RoBERTa's ablations showed removing NSP and training on full contiguous text matched or improved downstream results. ALBERT explained why: random negative sentences usually differ in topic, so NSP mostly taught topic matching, not coherence. ALBERT replaced it with sentence-order prediction (swapped consecutive sentences)."
+  grill:
+    - q: Why is MLM less sample-efficient than causal LM, and what fixes it?
+      a: "Only the ~15% selected positions produce a loss, versus every position in causal LM. ELECTRA fixes this: a small generator fills masked positions with plausible tokens and the main model classifies every token as original or replaced, giving a signal at 100% of positions; ELECTRA matched RoBERTa with about a quarter of the compute."
+    - q: What is dynamic masking?
+      a: "Original BERT masked each sequence once during preprocessing, so the model saw the same masks every epoch. RoBERTa samples a new mask each time a sequence is fed, giving more varied training signal."
+  runit:
+    - prompt: "Apply BERT's 80/10/10 masking at 15% to 1,000,000 tokens (simulate). What fraction of positions end up as [MASK] in the input? (3 decimals)"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        n = 1_000_000
+        selected = rng.random(n) < 0.15
+        r = rng.random(n)
+        to_mask = selected & (r < 0.8)
+        to_random = selected & (r >= 0.8) & (r < 0.9)
+        print(f"selected (have labels): {selected.mean():.3f}")
+        print(f"[MASK]: {to_mask.mean():.3f}  random: {to_random.mean():.3f}  input changed: {(to_mask | to_random).mean():.3f}")
+        print(round(to_mask.mean(), 3))
+      answer: 0.12
+      tolerance: 0.002
+      explain: "15% × 80% = 12% of tokens become [MASK], 1.5% become random tokens (13.5% changed in total), and 15% carry a label. 85% of positions produce no loss."
+changelog:
+  - date: 2026-12-02
+    summary: Converted LT pretraining lesson 2; attributed the NSP shortcut explanation to ALBERT; added dynamic masking, ELECTRA compute figures, a masking simulation and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Causal LM](/pretraining/objectives/causal-language-modeling/) only ever uses left context. For understanding tasks (classification, extraction, embeddings) the right context matters as much: in "The [?] sat on the mat", "sat on the mat" tells you more than "The". How do you pretrain a model that uses both sides without letting it simply see the answer?
+
+## The key idea
+
+**Hide** some tokens and ask the model to reconstruct them from everything else. A bidirectional encoder (no causal mask) can then use both sides, but cannot copy the hidden tokens because they are not in the input.
+
+## How it works
+
+### The 80/10/10 recipe
+
+Select 15% of eligible positions (never `[CLS]`, `[SEP]`, `[PAD]`). For each selected position:
+
+<Stepper
+	title="One selected token, 'cat', in 'The cat sat on the mat'"
+	steps={[
+		{ title: '80%: replace with [MASK]', body: 'Input "The [MASK] sat on the mat" → predict "cat". The main training signal.' },
+		{ title: '10%: replace with a random token', body: 'Input "The dog sat on the mat" → still predict "cat". The model can never fully trust a visible token.' },
+		{ title: '10%: leave unchanged', body: 'Input "The cat sat on the mat" → predict "cat". The model must also represent normal-looking tokens well.' },
+		{ title: 'Why bother', body: '[MASK] never appears in fine-tuning data. The random/unchanged cases force good representations for every token, reducing the pretrain–fine-tune mismatch.' },
+	]}
+/>
+
+Overall: 15% of tokens carry a label, 12% of inputs show `[MASK]`, 1.5% show a random token, 13.5% are changed.
+
+### Loss only on selected positions
+
+$$
+\mathcal L_{MLM}=-\frac{1}{|M|}\sum_{t\in M}\log P_\theta(x_t\mid\tilde x)
+$$
+
+Unselected positions get label −100 (`ignore_index`), the same trick used for padding in causal LM. Consequence: only ~15% of tokens produce a gradient, so MLM learns less per token than causal LM, one reason decoder-only pretraining scaled better.
+
+### Next-sentence prediction, and why it went
+
+BERT also trained **NSP**: given segments A and B, predict from `[CLS]` whether B followed A (50%) or was a random sentence (50%). RoBERTa's ablations found that removing NSP and training on long contiguous text matched or improved downstream results. ALBERT explained why: random negatives usually come from another topic, so NSP could be solved by **topic matching**, a shortcut, rather than coherence. Two responses:
+
+- **ALBERT's sentence-order prediction (SOP):** two consecutive sentences, possibly swapped; predict the order. Same topic, so it requires coherence.
+- **RoBERTa:** drop the pair framing; MLM only, on full documents packed to the maximum length.
+
+## Code
+
+```python
+import torch
+
+def mask_tokens(input_ids, vocab_size, mask_id, special_ids, p=0.15):
+    labels = input_ids.clone()
+    inputs = input_ids.clone()
+    special = torch.isin(input_ids, torch.tensor(list(special_ids)))
+    selected = (torch.rand(input_ids.shape) < p) & ~special
+    labels[~selected] = -100                                        # no loss elsewhere
+
+    r = torch.rand(input_ids.shape)
+    inputs[selected & (r < 0.8)] = mask_id                          # 80%: [MASK]
+    rand_pos = selected & (r >= 0.8) & (r < 0.9)                    # 10%: random token
+    inputs[rand_pos] = torch.randint(vocab_size, (int(rand_pos.sum()),))
+    return inputs, labels                                           # 10%: unchanged
+```
+
+Hugging Face's `DataCollatorForLanguageModeling(mlm=True)` does this per batch, so masks are **dynamic** (re-sampled each epoch) by default.
+
+## Refinements
+
+| Variant | Change | Why it helps |
+| --- | --- | --- |
+| Dynamic masking (RoBERTa) | New mask every time a sequence is seen | More varied signal than BERT's fixed preprocessing masks |
+| Whole-word masking | Mask all sub-tokens of a word together | Masking only `##ing` after `play` is trivial |
+| Span masking (SpanBERT) | Mask contiguous spans (geometric lengths) | Forces real inference, not copying neighbours |
+| SOP (ALBERT) | Replace NSP with order prediction | Learns coherence, not topic |
+| ELECTRA (RTD) | Generator fills masks; discriminator labels every token real/replaced | Signal at every position |
+
+<Added>
+ELECTRA's gain is large: its base model matched or beat RoBERTa/XLNet with about a quarter of their pretraining compute, and a small ELECTRA trained on one GPU for four days beat GPT-1 on GLUE. [DeBERTa-v3](/nlp/encoder-models/deberta/) adopted the same replaced-token-detection objective.
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A cloze test: fill in the blanks using the whole paragraph. Some blanks are disguised as wrong words or left as the original word, so you have to read every word carefully.
+</TabItem>
+<TabItem label="💾 Cost">
+Same forward/backward cost per token as causal LM, but only ~15% of positions produce a loss, so reaching a given quality takes more tokens (or a smarter objective like ELECTRA).
+</TabItem>
+<TabItem label="🎤 Interview">
+Give the 80/10/10 recipe **and its reason**; say loss is only on masked positions and what that costs; on NSP, say *why* it was dropped (topic shortcut) and name both replacements (SOP, MLM-only).
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | MLM | Causal LM | ELECTRA (RTD) |
+| --- | --- | --- | --- |
+| Context | Both sides | Left only | Both sides |
+| Positions with signal | ~15% | 100% | 100% (binary) |
+| Generates text | No | Yes | No |
+| Best for | Understanding, embeddings | Generation | Understanding, efficiently |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Masking special tokens or padding">
+Masking `[PAD]` or `[SEP]` wastes signal and confuses position handling. Exclude special tokens from selection, as the code does.
+</Callout>
+
+<Callout variant="gotcha" title="Using MLM models to generate">
+An MLM encoder can fill single blanks but has no left-to-right distribution; iterative unmasking produces poor long text. Use a decoder for generation.
+</Callout>

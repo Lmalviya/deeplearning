@@ -186,7 +186,7 @@ export default function QuantViz({ schemes = ['int4', 'int4zp', 'nf4', 'int8'], 
 							<th scope="row">{LABEL[s]}</th>
 							<td className="num">{results[s].mse.toExponential(2)}</td>
 							<td className="num">{(results[s].mse / best).toFixed(2)}×</td>
-							<td className="num">{results[s].zeroed.toLocaleString()}</td>
+							<td className="num">{results[s].zeroed.toLocaleString('en-US')}</td>
 							<td className="num">{bitsPerWeight(s).toFixed(3)}</td>
 						</tr>
 					))}

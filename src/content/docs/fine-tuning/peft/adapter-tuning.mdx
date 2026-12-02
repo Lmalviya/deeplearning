@@ -1,0 +1,182 @@
+---
+title: Adapter Tuning
+description: Small bottleneck MLPs inserted into each frozen transformer block with a residual connection — architecture, near-identity initialisation, parameter counts, why the nonlinearity prevents merging, the real latency cost, and where adapters still make sense.
+tags: [fine-tuning, peft]
+level: intermediate
+prerequisites: [fine-tuning/peft/peft-overview, transformers/architecture/transformer]
+related: [fine-tuning/peft/lora, fine-tuning/peft/ia3, inference/serving/multi-lora-serving]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 30
+tldr:
+  - "An **adapter** is a bottleneck MLP, $x+W_{\\text{up}}\\,\\sigma(W_{\\text{down}}x)$, inserted in each block (Houlsby: after attention and after the FFN; Pfeiffer: after the FFN only). Only adapters train."
+  - "Initialised near zero, so the block starts as the identity and the pretrained model's behaviour is intact at step 0."
+  - "Parameters: $2db$ per adapter (+ biases). LLaMA-2-7B, b=64: ~33.8M (Houlsby) or ~16.9M (Pfeiffer)."
+  - "The nonlinearity makes adapters **unmergeable**: they add sequential layers at inference. Hu et al. measured +20–30% latency at batch 1, ~2–3% at batch 32."
+  - "LoRA replaced them as the default (mergeable, parallel). Adapters' modularity idea lives on, but multi-task serving is now done with multi-LoRA."
+key_formulas:
+  - label: Adapter module
+    tex: 'h=x+W_{\text{up}}\,\sigma\!\left(W_{\text{down}}\,x\right),\quad W_{\text{down}}\in\mathbb R^{b\times d},\ W_{\text{up}}\in\mathbb R^{d\times b}'
+  - label: Parameters per adapter
+    tex: '2db+b+d'
+quick_gotchas:
+  - "Large random init of W_up breaks the pretrained model at step 0; initialise near zero."
+  - "Adapter latency is worst exactly where it hurts most, at small-batch, low-latency serving."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, interview]
+  added: [code, failure-modes, visual]
+  thin: [production, cost]
+sources:
+  - Fine_Tuning/3_PEFT_Methods/Lesson_3_2.md (all)
+  - LLM_Training/Chapter_07/lesson_06.md § 3
+references:
+  - title: Houlsby et al. (2019). Parameter-Efficient Transfer Learning for NLP
+    url: https://arxiv.org/abs/1902.00751
+  - title: Pfeiffer et al. (2020). AdapterFusion — Non-Destructive Task Composition for Transfer Learning
+    url: https://arxiv.org/abs/2005.00247
+  - title: Hu et al. (2021). LoRA (Table 1, adapter inference latency)
+    url: https://arxiv.org/abs/2106.09685
+practice:
+  recall:
+    - q: Why can't adapters be merged into the base weights, while LoRA can?
+      a: "LoRA's update is linear and parallel: y = Wx + BAx = (W + BA)x, so W' = W + BA. An adapter applies a nonlinearity inside a new sequential module, x + W_up σ(W_down x); no single matrix reproduces it, so the extra layers must run at inference."
+    - q: Why initialise adapters near zero?
+      a: "With the residual, an adapter whose output is ~0 makes the block an identity map, so the model starts exactly as the pretrained model and training only adds a learned correction, instead of starting from a randomly perturbed (worse) network."
+  grill:
+    - q: "\"Once you merge LoRA you need one full model per task, so adapters are better for multi-tenant serving.\" Agree?"
+      a: "No. You don't have to merge: keep LoRA adapters separate and apply them at runtime. Multi-LoRA servers (S-LoRA, Punica, vLLM, LoRAX) batch requests for many adapters over one base in the same forward pass. Merging is only for single-task deployments that want zero overhead."
+  runit:
+    - prompt: "An adapter whose up-projection is all zeros: what is max |adapter(x) − x|? Then measure how much of a trained adapter's effect the best single linear map can explain."
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d, b = 16, 4
+        x = rng.standard_normal((100, d))
+        gelu = lambda z: 0.5*z*(1+np.tanh(np.sqrt(2/np.pi)*(z+0.044715*z**3)))
+        Wd = rng.standard_normal((d, b))*0.1
+        Wu = np.zeros((b, d))
+        adapter = lambda x, Wd, Wu: x + gelu(x @ Wd) @ Wu
+        print("zero-init max |out - x|:", np.abs(adapter(x, Wd, Wu) - x).max())
+        Wu = rng.standard_normal((b, d)); Wd = rng.standard_normal((d, b))
+        y = adapter(x, Wd, Wu)
+        M = np.linalg.lstsq(x, y, rcond=None)[0]
+        rel = np.linalg.norm(x @ M - y) / np.linalg.norm(y - x)
+        print(f"best linear fit leaves {rel:.0%} of the adapter's contribution unexplained")
+        print(round(rel*100))
+      answer: 68
+      tolerance: 1
+      explain: "At zero init the adapter is exactly the identity (difference 0.0). After training, even the best possible single matrix misses 68% of what the adapter does, because GELU is nonlinear. A LoRA update would be explained 100% by W + BA."
+changelog:
+  - date: 2026-12-02
+    summary: Merged FT Lesson 3.2 and LT chapter 7 lesson 6 §3; corrected the adapter placement, the latency figure (batch-dependent, from Hu et al.) and the multi-tenant claim; added identity/non-mergeability numpy demo.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+You want to adapt a frozen pretrained model to a task without touching its weights, and without the memory of [full fine-tuning](/fine-tuning/foundations/full-fine-tuning/). Where can new, trainable capacity go?
+
+## The key idea
+
+Insert small **adapter** modules inside each transformer block (Houlsby et al., 2019). Each is a bottleneck MLP with a residual connection. Initialised to output ~0, the network starts as the pretrained model; training teaches the adapters a small correction.
+
+## How it works
+
+$$
+h=x+W_{\text{up}}\,\sigma\!\left(W_{\text{down}}\,x\right)
+$$
+
+$W_{\text{down}}$ squeezes the $d$-dimensional hidden state to a small **bottleneck** $b$ (e.g. 64), $\sigma$ is a nonlinearity (GELU/ReLU), $W_{\text{up}}$ expands back to $d$, and $x$ is added back (residual).
+
+<Mermaid
+	client:visible
+	caption="Houlsby placement: the adapter acts on each sub-layer's output before it is added to the residual stream. Green = trainable."
+	chart={`flowchart TD
+    X["x"] --> MHA["Multi-head attention (frozen)"] --> A1["Adapter"] --> ADD1(("+")) --> LN1["LayerNorm"]
+    X --> ADD1
+    LN1 --> FFN["FFN (frozen)"] --> A2["Adapter"] --> ADD2(("+")) --> LN2["LayerNorm"] --> OUT["to next block"]
+    LN1 --> ADD2
+    style A1 fill:#27ae60,color:#fff
+    style A2 fill:#27ae60,color:#fff`}
+/>
+
+<Callout variant="corrected" title="Adapters sit inside the residual branch" source="Houlsby et al. (2019), Fig. 2">
+My FT lesson's diagram places adapters after "Add & LayerNorm". In Houlsby et al. the adapter is applied to the sub-layer's output **before** it is added back to the residual stream and normalised. Pfeiffer et al. (AdapterFusion) found one adapter after the FFN performs nearly as well with half the parameters.
+</Callout>
+
+### Parameter count
+
+<Calculator
+	client:visible
+	title="Adapter parameters"
+	inputs={[
+		{ id: 'L', label: 'Layers', min: 6, max: 96, value: 32 },
+		{ id: 'd', label: 'Hidden size d', min: 512, max: 12288, value: 4096, log: true },
+		{ id: 'b', label: 'Bottleneck b', min: 8, max: 512, value: 64, log: true },
+		{ id: 'k', label: 'Adapters per layer (2 = Houlsby, 1 = Pfeiffer)', min: 1, max: 2, value: 2 },
+	]}
+	outputs={[
+		{ label: 'Trainable parameters', expr: 'L*k*(2*d*b + b + d)', format: 'params', main: true },
+		{ label: 'Share of a 6.7B model', expr: 'L*k*(2*d*b + b + d)/6.7e9*100', format: 'pct' },
+	]}
+	caption="LLaMA-2-7B, b=64: 33.8M (Houlsby, 0.5%) or 16.9M (Pfeiffer) — my notes' 33.5M/16.8M omit biases."
+/>
+
+### Why they cannot be merged
+
+LoRA adds a linear term in parallel: $Wx+BAx=(W+BA)x$, so it folds into one matrix. An adapter is an extra **sequential** step with a nonlinearity inside; no single matrix reproduces it (in the Practice demo, the best linear fit misses 68% of a trained adapter's effect). The adapter layers therefore run on every forward pass.
+
+<Callout variant="corrected" title="The latency cost depends on batch size" source="Hu et al. (2021), LoRA, Table 1">
+My notes say adapters make inference "5–10% slower". Hu et al. measured GPT-2 medium: at batch 1 and 128 tokens, adapters added **+20.7% to +30.3%** latency; at batch 32 and 512 tokens, only +2.2% to +3.0%. Extra sequential layers can't be parallelised away, which hurts most in small-batch, low-latency serving.
+</Callout>
+
+## A worked example
+
+```python
+import torch.nn as nn
+
+class Adapter(nn.Module):
+    def __init__(self, d_model, bottleneck=64):
+        super().__init__()
+        self.down = nn.Linear(d_model, bottleneck)
+        self.up = nn.Linear(bottleneck, d_model)
+        self.act = nn.GELU()
+        nn.init.zeros_(self.up.weight); nn.init.zeros_(self.up.bias)   # start as the identity
+
+    def forward(self, h):
+        return h + self.up(self.act(self.down(h)))
+```
+
+Two-tenant example from my notes: a legal adapter and a medical adapter (each ~34M parameters, ~68 MB in BF16) over one 14 GB LLaMA-2-7B. The base loads once; each request selects its adapter.
+
+<Callout variant="updated" title="Multi-tenant serving now uses multi-LoRA">
+My notes say this is "impossible to do as cleanly with LoRA" because merging creates one model per task. Merging is optional. Unmerged LoRA adapters swap the same way, and multi-LoRA servers (S-LoRA, Punica, vLLM, LoRAX) batch requests for different adapters in one forward pass with no extra sequential layers. See [multi-LoRA serving](/inference/serving/multi-lora-serving/).
+</Callout>
+
+## When to use it
+
+- **Use** when you rely on an existing adapter ecosystem (AdapterHub, `adapters` library), want composable modules (AdapterFusion, stacking for continual learning), or latency is not critical.
+- **Prefer LoRA** for almost everything else: mergeable, better tooling, multi-LoRA serving.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Plug-in filters between the stages of an existing pipeline. Each filter starts fully open (passes everything through), and training adjusts it slightly. The filters always stay in the pipe, so every item passes through them.
+</TabItem>
+<TabItem label="🎤 Interview">
+"Main limitation vs LoRA?" Inference latency: the nonlinearity in a sequential module prevents merging; LoRA is linear and parallel, so $W'=W+BA$.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Random init of the up-projection">
+If $W_{\text{up}}$ starts with large random values, every block's output is perturbed at step 0 and training starts from a damaged model. Initialise near zero (or zero), as LoRA does with $B$.
+</Callout>

@@ -1,0 +1,153 @@
+---
+title: Capability-Gap Diagnosis (Knowledge, Vocabulary, Instruction Following, Formatting)
+description: Concrete tests that separate the problems hiding behind "the model doesn't know our domain" and "the model doesn't follow instructions" — vocabulary vs content mismatch, the fertility ratio and in-context-facts test, and the comprehension / instruction-following / knowledge / reasoning / formatting split.
+tags: [fine-tuning, diagnosis, evaluation]
+level: intermediate
+prerequisites: [fine-tuning/foundations/fine-tuning-decision-framework, nlp/tokenization/subword-tokenization]
+related: [fine-tuning/objectives/domain-adaptation, fine-tuning/objectives/instruction-tuning, fine-tuning/objectives/structured-output, fine-tuning/foundations/rag-vs-fine-tuning]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "\"Distribution mismatch\" is two problems: **vocabulary** mismatch (tokenizer shatters domain terms; measurable as a fertility ratio) and **content** mismatch (the model never learned the facts)."
+  - "Content-gap signature: confident, specific, consistent errors that **disappear when the facts are provided in context**. Errors that change with every rephrasing point elsewhere."
+  - "\"Didn't follow the instruction\" has at least four causes: comprehension failure, a true instruction-following gap, a knowledge gap, a reasoning gap — plus formatting/eval problems that are not model problems at all."
+  - "Order of tests: understood the ask? → substance right but constraint ignored (instruction following) → wrong substance fixed by in-context facts (knowledge) → still wrong with facts (reasoning)."
+  - "Read failing outputs raw, bypassing the parser: if a human would accept them, fix the prompt or parser, not the model."
+key_formulas:
+  - label: Fertility ratio
+    tex: 'r=\frac{\text{tokens/word on domain text}}{\text{tokens/word on general text}}'
+quick_gotchas:
+  - "Fertility by whitespace words is meaningless for Chinese, Japanese or Thai; use characters."
+  - "Both mismatches often co-occur; finding one does not rule out the other."
+coverage:
+  covered: [definition, motivation, tradeoffs, interview, failure-modes]
+  added: [visual, math, code]
+  thin: [cost, production]
+sources:
+  - LLM_Training/Chapter_05/lesson_02.md § 1, § 3–5 (§2 fertility already on the tokenization page)
+  - LLM_Training/Chapter_05/lesson_03.md (all)
+references:
+  - title: Gururangan et al. (2020). Don't Stop Pretraining — Adapt Language Models to Domains and Tasks
+    url: https://arxiv.org/abs/2004.10964
+  - title: Zhou et al. (2023). Instruction-Following Evaluation for Large Language Models (IFEval)
+    url: https://arxiv.org/abs/2311.07911
+practice:
+  recall:
+    - q: How do vocabulary mismatch and content mismatch differ?
+      a: "Vocabulary: the tokenizer fragments domain terms into many pieces (high fertility), degrading fluency around those terms even when the model knows the concept; fix with tokenizer extension (+ continued pretraining) or a better-matched model. Content: the model never saw the domain's facts; it gives plausible but wrong answers; fix with RAG or continued pretraining."
+    - q: What is the content-gap test?
+      a: "Ask domain questions without retrieval over several phrasings, then ask again with the correct facts in the prompt. Confident, consistent errors that become correct with the facts provided indicate a knowledge gap; if they stay wrong, suspect reasoning or instruction following."
+    - q: Walk the instruction-following flowchart.
+      a: "1) Did the response show it understood what was asked? If not: comprehension (check instruction clarity, then data coverage). 2) Is the substance right but a stated constraint ignored? Then an instruction-following gap (more constraint-following SFT data). 3) Is the substance wrong but fixed by facts in context? Knowledge gap. 4) Still wrong with facts? Reasoning gap."
+  grill:
+    - q: Answers about a legal topic are confidently wrong, but the errors change every time you rephrase. Content gap?
+      a: "Less likely to be a clean content gap: a missing fact tends to produce consistent errors. Changing errors suggest the model is unsure and guessing (low knowledge plus sampling), a reasoning or calibration problem, or sensitivity to the prompt. Test with the facts provided and with lower temperature; consider teaching it to abstain."
+    - q: The model was asked for exactly 3 bullets about payment terms and gave 6 bullets covering payment, termination and liability. Diagnosis?
+      a: "It understood the task and the payment content is right, but it ignored the count and scope constraints: an instruction-following gap. Before training, try a clearer prompt (state the limit and the exclusion explicitly); if it persists, SFT data rich in constraint-following examples."
+  runit:
+    - prompt: "General text: 4 words → 4 tokens. Medical text: 6 words → 10 tokens. What is the fertility ratio? (2 decimals)"
+      code: |
+        def fertility(tokens, words):
+            return tokens / words
+        general = fertility(4, 4)      # "the patient was administered"
+        medical = fertility(10, 6)     # "... administered acetylsalicylic acid"
+        ratio = medical / general
+        verdict = "likely vocabulary mismatch" if ratio > 1.3 else "probably fine"
+        print(f"general {general:.2f}, medical {medical:.2f}, ratio {ratio:.2f} -> {verdict}")
+        print(round(ratio, 2))
+      answer: 1.67
+      tolerance: 0.01
+      explain: "10/6 = 1.67 tokens per word versus 1.0: a ratio of 1.67, above the ~1.3–1.5 range my notes use as a real signal. In practice compute it on hundreds of documents, not one sentence."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 5 lessons 2 (§1, §3–5) and 3; added the IFEval reference, the raw-output check, a fertility-ratio Run-it and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Two complaints dominate fine-tuning requests: "the model doesn't know our domain" and "the model doesn't follow instructions". Each phrase covers several different problems with different fixes, and treating them as one leads to the wrong (often expensive) intervention.
+
+## The key idea
+
+Split each complaint into its distinct causes and run a **cheap test** that tells them apart, before any training. This is the foundation and behaviour layers of the [decision framework](/fine-tuning/foundations/fine-tuning-decision-framework/) made concrete.
+
+## How it works
+
+### "It doesn't know our domain": two problems
+
+| | Content (data distribution) mismatch | Vocabulary (tokenizer) mismatch |
+| --- | --- | --- |
+| What is wrong | The model never saw this domain's facts, style or usage | The tokenizer fragments domain terms into many sub-pieces |
+| Symptom | Plausible, specific, wrong answers | Weaker fluency around domain terms, even when the concept is known; higher cost per word |
+| Measurement | Content-gap test | Fertility ratio |
+| Typical fix | RAG; [continued pretraining](/fine-tuning/objectives/domain-adaptation/) | Tokenizer extension + continued pretraining, or a better-matched base model |
+
+**Fertility ratio.** Tokens per word on domain text divided by tokens per word on general text. A ratio well above 1 (my notes use > 1.3–1.5) signals vocabulary mismatch. Details and measured examples are on the [tokenization page](/nlp/tokenization/subword-tokenization/).
+
+**Content-gap test.** Ask domain questions without retrieval, in several phrasings, and check for:
+
+- **confident fabrication**: specific-sounding, wrong facts (the model learned the style without the content);
+- **consistency across rephrasings**: the same wrong answer suggests a missing fact; different wrong answers suggest guessing or reasoning problems;
+- **fix with facts in context**: if giving the correct facts in the prompt fixes the answer, it is a knowledge gap (fixable by RAG or continued pretraining), not instruction following or reasoning.
+
+| Fertility | In-context facts fix it? | Reading |
+| --- | --- | --- |
+| Normal | Yes, answers become right | Content gap only |
+| High | Yes, answers already right with facts | Mainly a tokenisation efficiency issue (cost/latency), not correctness |
+| High | Yes | Both mismatches: weigh tokenizer extension + continued pretraining vs RAG alone |
+| Normal | No | Not Layer 1; look at behaviour (reasoning, instruction following) or the system |
+
+### "It doesn't follow instructions": four causes plus a trap
+
+<Mermaid
+	client:visible
+	caption="My chapter-5 flowchart: conclude 'instruction-following gap' only after ruling out the others."
+	chart={`flowchart TD
+    A["Model did not do what was asked"] --> Q1{"Did the response show it<br/>understood WHAT was asked?"}
+    Q1 -->|No| F1["Comprehension failure:<br/>clarify the instruction, then check data coverage"]
+    Q1 -->|Yes| Q2{"Substance right but a<br/>stated constraint ignored?"}
+    Q2 -->|Yes| F2["Instruction-following gap:<br/>constraint-rich SFT data"]
+    Q2 -->|"No, substance wrong"| Q3{"Fixed by giving the<br/>facts in context?"}
+    Q3 -->|Yes| F3["Knowledge gap → RAG / continued pretraining"]
+    Q3 -->|No| F4["Reasoning gap"]`}
+/>
+
+**The formatting trap.** If the substance is excellent but an automated check fails (for example JSON wrapped in ```` ```json ```` fences that the parser rejects), the fix is usually a prompt instruction or a more tolerant parser, not training. Cheap check: read several failing outputs as **raw text**, ignoring the parser. If a human would accept them, the problem is downstream of the model.
+
+<Added>
+Measuring instruction following systematically: IFEval-style checks use verifiable constraints ("exactly 3 bullets", "no commas", "include the word X") that a script can score, which separates constraint adherence from content quality.
+</Added>
+
+## A worked example
+
+**Medical domain, general web-trained model:**
+
+1. Fertility on real medical terminology: 1.6× general text → vocabulary mismatch present.
+2. Content-gap test: confident, specific, often wrong answers without retrieval; much better with RAG → content mismatch present too.
+3. Both together is common. The decision is a cost/benefit call: tokenizer extension + continued pretraining if medical traffic is large and permanent; RAG alone if it covers the production need (it fixes content, not tokenisation efficiency).
+
+**Contract summary:** asked for "exactly 3 bullets, payment terms only", the model gave 6 bullets on payment, termination and liability. It understood and summarised correctly, but ignored count and scope: an **instruction-following gap**, cheaper to fix (clearer prompt, constraint-following SFT examples) than "the model can't summarise contracts".
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A new colleague who gets your request wrong might not have understood it, might lack the background facts, might have the facts but reason badly, or might have done it right in a format your system can't read. You would coach each case differently.
+</TabItem>
+<TabItem label="🎤 Interview">
+Replace "does it follow instructions? if not, instruction-tune" with the four-way split and the raw-output check, and name the different cost of each fix.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Concluding from one example">
+A single failing prompt can be noise. Collect 20–50 failures, label each with the flowchart, and act on the dominant cause.
+</Callout>

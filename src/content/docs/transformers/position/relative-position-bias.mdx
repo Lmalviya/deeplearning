@@ -1,0 +1,209 @@
+---
+title: Relative Position Bias (Shaw, T5)
+description: Put the distance between query and key directly into each attention score — Shaw et al.'s clipped relative embeddings and T5's log-bucketed scalar biases — and why clipping limits long-range use.
+tags: [transformers, positional-encoding]
+level: intermediate
+prerequisites: [transformers/position/learned-pe]
+related: [transformers/position/alibi, transformers/position/rope, nlp/encoder-models/deberta]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 4
+tldr:
+  - "Language cares about distance ('the verb is 3 tokens right'), not absolute index. Relative methods feed $i-j$ into **every** layer's scores."
+  - "**Shaw et al. (2018):** add a learned vector for the clipped offset to the key (and value): $e_{ij}=q_i\\cdot(k_j+a^K_{\\mathrm{clip}(j-i)})/\\sqrt{d}$; $2k+1$ offsets, shared across heads."
+  - "**T5:** add a learned **scalar** per head and bucket, $b_h(\\mathrm{bucket}(j-i))$, to the logits. 32 buckets: exact for small offsets, logarithmic up to 128, one table shared by all layers."
+  - "Same bias at any location, so patterns transfer across positions; but every distance beyond the clip/max shares one bucket."
+  - "Arbitrary per-pair biases are awkward for fused kernels (an $N\\times N$ bias per head), one reason ALiBi and RoPE took over."
+key_formulas:
+  - label: Shaw relative attention
+    tex: 'e_{ij}=\frac{q_i\cdot\big(k_j+a^K_{\mathrm{clip}(j-i,\,k)}\big)}{\sqrt{d_z}},\qquad o_i=\sum_j\alpha_{ij}\big(v_j+a^V_{\mathrm{clip}(j-i,\,k)}\big)'
+  - label: T5 bias
+    tex: 'e_{ij}=q_i\cdot k_j+b_h\big(\mathrm{bucket}(j-i)\big)'
+quick_gotchas:
+  - "T5's encoder uses 16 buckets per direction (8 exact); the decoder uses 32 one-directional buckets (16 exact)."
+  - "T5 does not divide scores by √d_k (the scale is folded into initialisation)."
+  - "Beyond max_distance (128 in T5) all offsets share the last bucket."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual, cost]
+  thin: [production]
+sources:
+  - re/Attention_and_Position/positional_encodings/Lesson_4.md (all)
+references:
+  - title: Shaw, Uszkoreit & Vaswani (2018). Self-Attention with Relative Position Representations
+    url: https://arxiv.org/abs/1803.02155
+  - title: Raffel et al. (2020). Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer (T5)
+    url: https://arxiv.org/abs/1910.10683
+  - title: Huang et al. (2018). Music Transformer (memory-efficient relative attention)
+    url: https://arxiv.org/abs/1809.04281
+  - title: Hugging Face transformers — T5Attention._relative_position_bucket
+    url: https://github.com/huggingface/transformers/blob/main/src/transformers/models/t5/modeling_t5.py
+practice:
+  recall:
+    - q: How does Shaw et al.'s relative attention change the score?
+      a: "It adds a learned vector for the clipped offset to each key (and value): e_ij = q_i·(k_j + a^K_clip(j−i)) / √d. Offsets beyond ±k share one embedding, so there are 2k + 1 vectors, shared across heads."
+    - q: How does T5 encode position?
+      a: "A learned scalar bias per head for each relative-position bucket, added to the attention logits. Buckets are exact for small offsets and logarithmic for larger ones up to max_distance = 128; the bias table is computed in the first layer and reused in every layer."
+    - q: How many exact buckets does T5's encoder have?
+      a: "8 per direction. The 32 buckets are split 16 for keys to the left and 16 to the right; within each, offsets 0–7 are exact and 8–127 share 8 log-spaced buckets; ≥ 128 all fall into the last bucket. The causal decoder uses all 32 for one direction: 16 exact, 16 log."
+  grill:
+    - q: Why do relative biases generalise better than absolute positions?
+      a: "The bias depends only on j − i, so a pattern learned for tokens 3 apart at positions (5, 8) applies unchanged at (5,005, 5,008). Absolute methods must re-derive the distance from two position vectors and have no vectors (learned) or unfamiliar ones (sinusoidal) for unseen positions."
+    - q: What are the costs of relative position bias?
+      a: "It acts in every layer; Shaw's version needs an (N, N, d) tensor of relative embeddings per batch unless implemented with the skewing trick; T5's needs an (h, N, N) bias tensor, which standard fused attention kernels do not take efficiently. Clipping means distant pairs are indistinguishable."
+  runit:
+    - prompt: "Using T5's bidirectional bucketing (32 buckets, max_distance 128), which bucket does a key 32 positions to the left of the query fall into?"
+      code: |
+        import math
+        def t5_bucket(rel, bidirectional=True, num_buckets=32, max_distance=128):
+            # rel = key_position - query_position
+            ret = 0
+            if bidirectional:
+                num_buckets //= 2
+                if rel > 0:
+                    ret += num_buckets
+                n = abs(rel)
+            else:
+                n = max(-rel, 0)
+            max_exact = num_buckets // 2
+            if n < max_exact:
+                return ret + n
+            big = max_exact + int(math.log(n / max_exact) / math.log(max_distance / max_exact)
+                                  * (num_buckets - max_exact))
+            return ret + min(big, num_buckets - 1)
+        for r in (-1, -7, -8, -16, -32, -64, -128, -500, 1, 32):
+            print(r, t5_bucket(r))
+        print(t5_bucket(-32))
+      answer: 12
+      tolerance: 0.001
+      explain: "|−32| ≥ 8, so it is log-bucketed: 8 + int(log(32/8)/log(128/8) × 8) = 8 + int(0.5 × 8) = 12. A key 32 to the right gets 16 + 12 = 28. Matches Hugging Face's implementation."
+changelog:
+  - date: 2026-12-02
+    summary: Merged lesson 4; corrected T5's bucket split, cross-layer sharing, Shaw's head sharing and the broken einsum; verified buckets against Hugging Face; added a bucket heatmap.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Sinusoidal](/transformers/position/sinusoidal-pe/) and [learned](/transformers/position/learned-pe/) encodings give each token its **own** position. When attention compares token $i$ with token $j$, it sees two separate position signals mixed into the vectors, and must work out their distance.
+
+But language mostly cares about **distance**. In "The dog that chased the cat *was* tired", "was" agrees with "dog" wherever the sentence appears; a dependency parser cares that the verb is a few tokens to the right, not that it sits at position 5 or 5,005. With absolute encodings, a pattern learned at positions (5, 8) has to be generalised to (5,005, 5,008) indirectly.
+
+## The key idea
+
+Give each attention score a term that depends only on the offset $j-i$, inside **every** layer. Nothing is added to the token embeddings.
+
+## How it works
+
+### Shaw et al. (2018): relative embeddings on keys and values
+
+$$
+e_{ij}=\frac{q_i\cdot\big(k_j+a^K_{r}\big)}{\sqrt{d_z}},\qquad o_i=\sum_j\alpha_{ij}\big(v_j+a^V_{r}\big),\qquad r=\mathrm{clip}(j-i,\,-k,\,k)
+$$
+
+- $a^K_r$ and $a^V_r$ are learned vectors, one per clipped offset: $2k+1$ of each.
+- Offsets beyond $\pm k$ share the edge vectors: "17 apart" and "17,000 apart" look the same when $k=16$. Shaw et al. found that $k=16$ (and even much smaller $k$) worked as well as larger values for translation.
+- They are **shared across heads** (per layer), so the cost is $(2k+1)\cdot d_z$ per layer for keys plus the same for values.
+
+```python
+import torch
+
+def shaw_scores(Q, K, rel_k, max_rel):
+    """Q, K: (B, h, N, d); rel_k: nn.Embedding(2*max_rel + 1, d), shared across heads."""
+    N, d = Q.size(-2), Q.size(-1)
+    pos = torch.arange(N, device=Q.device)
+    r = (pos[None, :] - pos[:, None]).clamp(-max_rel, max_rel) + max_rel   # (N, N): offset j - i
+    A = rel_k(r)                                                           # (N, N, d)
+    content = Q @ K.transpose(-2, -1)                                      # (B, h, N, N)
+    position = torch.einsum("bhid,ijd->bhij", Q, A)                        # q_i · a_{ij}
+    return (content + position) / d ** 0.5
+```
+
+<Callout variant="corrected" title="The relative-score einsum" source="Shaw et al. (2018), Eq. 4; checked by shape">
+My lesson computes the position term as `torch.einsum('bhi,ijk->bhijk', Q, rel_emb).squeeze(-1)  # simplified`, which drops the head dimension of $Q$ and produces a 5-D tensor rather than $q_i\cdot a_{ij}$. The term is a dot product over the head dimension for each $(i,j)$: `einsum("bhid,ijd->bhij", Q, A)`, and Shaw divides the sum of both terms by $\sqrt{d}$. The $(N,N,d)$ tensor `A` is memory-hungry; Music Transformer's "skewing" trick avoids materialising it.
+</Callout>
+
+### T5: one learned scalar per bucket and head
+
+T5 drops the vectors and adds a **scalar** to each logit:
+
+$$
+e_{ij}=q_i\cdot k_j+b_h\big(\mathrm{bucket}(j-i)\big)
+$$
+
+Offsets are grouped into **buckets**: one bucket per offset for small distances, logarithmically wider buckets for larger distances, and one final bucket for everything $\ge$ `max_distance` (128).
+
+<MaskGrid
+	client:visible
+	title="T5 encoder buckets for each (query i, key j)"
+	n={24}
+	maxN={24}
+	w={20}
+	wLabel="max_distance (real T5: 128)"
+	presets={[
+		{ label: 'Bidirectional (encoder)', expr: '(() => { const rp = j - i; const ret = rp > 0 ? 16 : 0; const a = abs(rp); if (a < 8) return ret + a; const md = max(w, 9); return ret + min(8 + floor(log(a / 8) / log(md / 8) * 8), 15); })()', note: 'Left of the diagonal: buckets 0–15 (keys before the query). Right: 16–31. Each side has 8 exact buckets, then log-spaced ones that end at max_distance.' },
+		{ label: 'Causal (decoder)', expr: '(() => { const a = max(i - j, 0); if (a < 16) return a; const md = max(w, 17); return min(16 + floor(log(a / 16) / log(md / 16) * 16), 31); })()', note: 'Only keys to the left matter. 16 exact buckets, then 16 log-spaced. (Future keys map to bucket 0 but are masked anyway.)' },
+	]}
+	caption="Colour = bucket index. Lower max_distance to see distant offsets merge into the last bucket. Every cell on a diagonal gets the same bias: that is what makes the scheme relative."
+/>
+
+<Callout variant="corrected" title="How T5's 32 buckets are split" source="T5 code; verified with Hugging Face T5Attention._relative_position_bucket">
+My lesson says "the first 16 buckets cover positions 0 to 15 exactly; the remaining 16 logarithmically cover 16 to the max distance". That is the **decoder** (one-directional) layout. In the bidirectional **encoder**, the 32 buckets are split 16 per direction, and within each direction only offsets **0–7** are exact; 8–127 share 8 log-spaced buckets, and ≥ 128 falls into the last one. Measured: offset −8 → bucket 8, −32 → 12, −64 → 14, −127 → 15, +1 → 17, +32 → 28.
+</Callout>
+
+<Callout variant="corrected" title="What T5 shares" source="Raffel et al. (2020), §2.1">
+My lesson says T5 has "one bias per bucket shared across heads (in some T5 variants)" and lists per-layer recomputation as a cost. T5's biases are **separate per head** but **shared across layers**: the first layer computes the bias tensor and every layer reuses it, so the whole model has just 32 × (number of heads) position parameters (per stack). T5 also does not divide $q\cdot k$ by $\sqrt{d_k}$; that scale is folded into the weight initialisation.
+</Callout>
+
+### What clipping costs
+
+Every pair farther apart than the clip (Shaw) or `max_distance` (T5) gets the same bias, so long-range structure is encoded coarsely. At inference on longer inputs, the biases themselves are all familiar (that is why T5 handles somewhat longer inputs than it was trained on), but distances beyond the last bucket cannot be told apart.
+
+## A worked example
+
+T5 encoder, key 32 positions to the left of the query ($j-i=-32$):
+
+1. The key is to the left, so the "right" offset of 16 is not added.
+2. $|{-32}|=32\ge8$, so it is log-bucketed: $8+\left\lfloor\frac{\log(32/8)}{\log(128/8)}\cdot8\right\rfloor=8+\lfloor0.5\cdot8\rfloor=12$.
+3. Head $h$ adds its learned scalar $b_h(12)$ to the logit. Any pair 32 apart, anywhere in the input, gets the same scalar.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Instead of telling every guest their seat number, you give each conversation a hint: "they are 3 seats to your left". Close neighbours get precise hints; anyone across the room just gets "far away".
+</TabItem>
+<TabItem label="💾 Cost">
+Parameters are tiny (T5: 32 × heads). The runtime cost is the bias itself: an $(h,N,N)$ tensor added to the logits (T5) or $q_i\cdot a_{ij}$ for all pairs (Shaw). Fused attention kernels support a few structured biases (ALiBi, causal) efficiently but an arbitrary learned bias poorly, which made T5-style bias expensive at long context.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How does T5 handle position?"** A learned scalar bias per head and relative-position bucket, added to logits; exact buckets for small offsets, log buckets up to 128; shared across layers. **"Absolute vs relative?"** Relative puts $j-i$ into each score in each layer, so patterns transfer across positions.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Absolute (learned) | Shaw | T5 bias | [ALiBi](/transformers/position/alibi/) |
+| --- | --- | --- | --- | --- |
+| Encodes | Position of each token | Offset, as vectors | Offset bucket, as scalar | Offset, fixed linear penalty |
+| Applied | Input, once | Every layer | Every layer (shared table) | Every layer |
+| Parameters | $L_{max}\times d$ | $2(2k+1)d$ per layer | 32 × heads | 0 |
+| Beyond the range | No vectors | Clipped | Last bucket | Keeps penalising linearly |
+| Kernel friendliness | Trivial | Poor | Poor | Good |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Sign conventions">
+Is the offset $j-i$ or $i-j$? Shaw, T5 and libraries differ. A sign flip swaps "left" and "right" buckets and quietly ruins a pretrained model. Test with a known pair before loading weights.
+</Callout>
+
+<Callout variant="gotcha" title="Expecting long-range resolution">
+With `max_distance` = 128, a T5 encoder cannot distinguish a key 200 tokens away from one 2,000 tokens away. Long-input T5 variants (LongT5) change the attention pattern rather than relying on these buckets.
+</Callout>

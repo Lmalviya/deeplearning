@@ -1,0 +1,206 @@
+---
+title: Performer (FAVOR+)
+description: Approximate the real softmax kernel with positive, orthogonal random features so linear-attention associativity applies — the exp(q·k) decomposition, random Fourier features, why positive features beat sin/cos, and what it costs in accuracy.
+tags: [transformers, attention, long-context, efficiency]
+level: advanced
+prerequisites: [transformers/long-context-attention/linear-attention]
+related: [transformers/long-context-attention/linformer, transformers/long-context-attention/sparse-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 7
+tldr:
+  - "Linear attention with elu + 1 uses a **different** kernel. Performer instead builds a finite $\\phi$ with $\\mathbb E[\\phi(q)^\\top\\phi(k)]=e^{q^\\top k}$: an **unbiased estimate of softmax** itself."
+  - "Route: $e^{q^\\top k}=e^{\\|q\\|^2/2}e^{\\|k\\|^2/2}e^{-\\|q-k\\|^2/2}$, and the Gaussian kernel has classic random Fourier features (sin/cos of random projections)."
+  - "**Positive** features $\\phi(x)=\\tfrac{1}{\\sqrt m}e^{-\\|x\\|^2/2}[e^{\\omega_i^\\top x}]_i$ estimate $e^{q^\\top k}$ directly and are always > 0: accurate exactly where most attention entries live (small values)."
+  - "**Orthogonal** random directions ($\\omega$'s made perpendicular) lower the variance for the same number of features $m$."
+  - "Cost $O(Nmd)$ instead of $O(N^2d)$, bidirectional or causal; in practice it trails exact attention on language modelling, so it is used for very long non-text sequences (e.g. proteins)."
+key_formulas:
+  - label: Softmax kernel via the Gaussian kernel
+    tex: 'e^{q^\top k}=e^{\|q\|^2/2}\,e^{\|k\|^2/2}\,e^{-\|q-k\|^2/2}'
+  - label: Positive random features
+    tex: '\phi^+(x)=\frac{e^{-\|x\|^2/2}}{\sqrt m}\big[e^{\omega_1^\top x},\dots,e^{\omega_m^\top x}\big],\quad \omega_i\sim\mathcal N(0,I)'
+  - label: Unbiasedness
+    tex: '\mathbb E_\omega\big[\phi^+(q)^\top\phi^+(k)\big]=e^{q^\top k}'
+quick_gotchas:
+  - "Inputs are scaled by d^(-1/4) each so that the estimated kernel is exp(q·k/√d)."
+  - "Variance grows with ‖q‖ and ‖k‖; large-norm queries make the estimate noisy."
+  - "Random features are usually redrawn periodically during training."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, interview]
+  added: [visual, code, cost, failure-modes, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/linear_time_complexity/02_lesson.md (all)
+references:
+  - title: Choromanski et al. (2021). Rethinking Attention with Performers
+    url: https://arxiv.org/abs/2009.14794
+  - title: Rahimi & Recht (2007). Random Features for Large-Scale Kernel Machines
+    url: https://people.eecs.berkeley.edu/~brecht/papers/07.rah.rec.nips.pdf
+  - title: Tay et al. (2021). Long Range Arena — A Benchmark for Efficient Transformers
+    url: https://arxiv.org/abs/2011.04006
+practice:
+  recall:
+    - q: What does FAVOR+ stand for?
+      a: "Fast Attention Via positive Orthogonal Random features: the linear-attention reordering (fast attention), a feature map whose outputs are always positive, built from random projection directions that are made mutually orthogonal."
+    - q: How does Performer rewrite the softmax kernel?
+      a: "‖q − k‖² = ‖q‖² + ‖k‖² − 2qᵀk gives exp(qᵀk) = exp(‖q‖²/2)·exp(‖k‖²/2)·exp(−‖q − k‖²/2): two per-vector scalars times the Gaussian (RBF) kernel, which has known random-feature approximations."
+    - q: Why positive features instead of sin/cos?
+      a: "Trig features can produce negative or near-zero estimates; their relative error is huge exactly when the true kernel value is small, which is most attention entries, so normalisers become unstable. Positive features exp(ωᵀx − ‖x‖²/2)/√m are always > 0, estimate exp(qᵀk) without bias, and have low relative error for small values."
+  grill:
+    - q: Is Performer better than elu + 1 linear attention?
+      a: "It targets the real softmax kernel (unbiased), while elu + 1 is a different kernel; with enough features it behaves more like softmax. But it is still an approximation with variance, needs more features for long or peaky attention, and on language-model benchmarks both trail exact softmax. On Long Range Arena Performer was among the fastest models but not the most accurate."
+    - q: Where does the variance of positive features come from?
+      a: "Each feature is exp(ωᵀx − ‖x‖²/2); for large ‖x‖ these exponentials have heavy tails, so a few random directions dominate. Variance is low when exp(qᵀk) is small and high when it is large (very similar q and k). Orthogonal directions and redrawing features help."
+  runit:
+    - prompt: "Estimate exp(q·k) for a dissimilar pair (true value ≈ 0.17) with m = 64 random features. Which feature type has the lower relative standard deviation over 2,000 draws? Print the positive features' value (2 decimals)."
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0); d, m = 16, 64
+        q = rng.normal(size=d) * 0.35
+        k = -q + rng.normal(size=d) * 0.1            # dissimilar: small exp(q·k)
+        true = np.exp(q @ k)
+        def trig(x, W):
+            z = W @ x
+            return np.exp(x @ x / 2) * np.concatenate([np.sin(z), np.cos(z)]) / np.sqrt(m)
+        def pos(x, W):
+            return np.exp(W @ x - x @ x / 2) / np.sqrt(m)
+        res = {}
+        for name, f in (("trig", trig), ("positive", pos)):
+            est = []
+            for _ in range(2000):
+                W = rng.normal(size=(m, d))
+                est.append(f(q, W) @ f(k, W))
+            res[name] = np.std(est) / true
+        print(f"true {true:.3f}", {n: round(v, 2) for n, v in res.items()})
+        print(round(res["positive"], 2))
+      answer: 0.05
+      tolerance: 0.02
+      explain: "For a small kernel value the trig estimate swings wildly (relative std ≈ 3, often negative) while positive features stay within ≈ 5%. For very similar q and k the ranking flips, but most attention entries are small, so positive features win where it matters."
+changelog:
+  - date: 2026-12-02
+    summary: Converted the Performer study notes; clarified that positive features estimate exp(q·k) directly; added a measured variance comparison (trig vs positive, with/without orthogonality), the d^(-1/4) scaling, practical results and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Linear attention](/transformers/long-context-attention/linear-attention/) reaches $O(N)$ by writing similarity as $\phi(q)^\top\phi(k)$, but its $\phi=\mathrm{elu}+1$ defines a **different** kernel than softmax, and quality suffers on some tasks. Exact softmax needs an infinite feature map. Can a **finite, random** feature map approximate the real softmax kernel, with a guarantee that it is right on average?
+
+## The key idea
+
+Use randomness. Find features such that $\phi(q)^\top\phi(k)$ equals $e^{q^\top k}$ **in expectation**: an unbiased Monte-Carlo estimate. Then the linear-attention reordering $\phi(Q)(\phi(K)^\top V)$ applies unchanged.
+
+## How it works
+
+### Step 1: relate softmax to the Gaussian kernel
+
+The Gaussian (RBF) kernel $e^{-\|x-y\|^2/2}$ measures similarity by **distance**: 1 when $x=y$, decaying smoothly as they separate ($\|x-y\|^2=4$ gives 0.135). From $\|q-k\|^2=\|q\|^2+\|k\|^2-2q^\top k$:
+
+$$
+e^{q^\top k}=e^{\|q\|^2/2}\;e^{\|k\|^2/2}\;e^{-\|q-k\|^2/2}
+$$
+
+An exact identity: softmax similarity is the Gaussian kernel times two per-vector scalars.
+
+### Step 2: random Fourier features (Rahimi & Recht, 2007)
+
+Bochner's theorem gives $e^{-\|q-k\|^2/2}=\mathbb E_{\omega\sim\mathcal N(0,I)}[\cos(\omega^\top q-\omega^\top k)]$. Sampling $m$ directions and using
+
+$$
+\phi_{trig}(x)=\tfrac{1}{\sqrt m}\big[\sin\omega_i^\top x,\ \cos\omega_i^\top x\big]_{i=1}^m
+$$
+
+gives an unbiased estimate of the Gaussian kernel; multiplying in the two scalars from step 1 gives one for $e^{q^\top k}$. This was Performer's baseline.
+
+### Step 3: positive features (the "+")
+
+Trig features can be negative. Worse, their relative error is largest exactly when the true value is small, and most attention weights are small, so normalisers can approach zero or flip sign. Performer's fix uses only exponentials:
+
+$$
+\phi^+(x)=\frac{e^{-\|x\|^2/2}}{\sqrt m}\big[e^{\omega_1^\top x},\dots,e^{\omega_m^\top x}\big]
+$$
+
+Then $\mathbb E[\phi^+(q)^\top\phi^+(k)]=e^{-\|q\|^2/2-\|k\|^2/2}\,\mathbb E[e^{\omega^\top(q+k)}]=e^{-\|q\|^2/2-\|k\|^2/2}e^{\|q+k\|^2/2}=e^{q^\top k}$. Every feature is strictly positive.
+
+<Callout variant="corrected" title="Positive features need no correction scalars" source="Choromanski et al. (2021), Lemma 1; derivation above">
+My notes present positive features as another estimator of the Gaussian kernel, to be combined with the two per-vector scalars ("fold the two corrections into φ"). The positive map $e^{\omega^\top x-\|x\|^2/2}/\sqrt m$ estimates the **softmax kernel $e^{q^\top k}$ directly**: the $-\|x\|^2/2$ term already plays the role of the corrections. The scalars are needed only for the trigonometric version.
+</Callout>
+
+### Step 4: orthogonal directions (the "O")
+
+Independent Gaussian directions sometimes point almost the same way, wasting samples. Making the $\omega_i$ exactly orthogonal (blocks of $d$, by Gram–Schmidt or QR, keeping each one's length distribution) spreads them evenly and provably lowers the variance for the same $m$.
+
+<Added>
+**Measured** (16-dim $q,k$, $m=64$, 2,000 draws), relative standard deviation of the estimate of $e^{q^\top k}$:
+
+| Pair | True $e^{q^\top k}$ | Trig | Trig + orthogonal | Positive | Positive + orthogonal |
+| --- | --- | --- | --- | --- | --- |
+| Dissimilar (small value) | 0.17 | 3.20 | 3.09 | **0.05** | **0.05** |
+| Similar (large value) | 5.70 | **0.007** | **0.003** | 1.98 | 2.30 |
+
+Positive features are excellent for small kernel values and noisy for large ones; trig features are the opposite. Since softmax rows are dominated by many small entries, positive features give stable normalisers. Orthogonality helped the trig features here; its benefit for positive features was within noise at this size.
+</Added>
+
+<FunctionPlot
+	client:visible
+	title="Gaussian (RBF) kernel vs distance"
+	x={[0, 5]}
+	y={[0, 1.05]}
+	xLabel="‖x − y‖"
+	yLabel="kernel value"
+	params={[{ id: 's', label: 'bandwidth σ', min: 0.3, max: 3, step: 0.1, value: 1 }]}
+	curves={[{ label: 'exp(−‖x−y‖²/2σ²)', expr: 'exp(-x*x/(2*s*s))' }]}
+	caption="The Gaussian kernel depends only on distance: 1 at zero distance, 0.135 at distance 2 (σ = 1). Performer reaches softmax through this kernel."
+/>
+
+### Step 5: plug into linear attention
+
+With $\phi^+$ applied to $q/d^{1/4}$ and $k/d^{1/4}$ (so the estimate targets $e^{q^\top k/\sqrt d}$), compute $\phi(K)^\top V$ once and $\phi(Q)(\phi(K)^\top V)$: $O(Nmd)$ instead of $O(N^2d)$. Bidirectional attention uses the formula directly; causal attention uses the same prefix-sum recurrence as linear attention ($S_i=S_{i-1}+\phi(k_i)v_i^\top$), which Performer implements with an efficient prefix-sum algorithm. The theory is the same in both cases.
+
+## A worked example
+
+$N=65{,}536$ tokens, $d=64$, $m=256$ features: exact attention needs $\approx N^2d=2.7\times10^{11}$ multiply-adds per head for the scores; Performer needs $\approx 2Nmd=2.1\times10^9$, about 128× fewer, with an estimate whose error shrinks like $1/\sqrt m$.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Instead of comparing every pair of people directly, ask everyone the same $m$ random survey questions. Two people's similarity is estimated from how their answers line up. More questions, better estimate; well-chosen (orthogonal) questions, fewer needed.
+</TabItem>
+<TabItem label="💾 Cost">
+Feature computation $O(Nmd)$, attention $O(Nmd)$; memory $O(Nm+md)$. Accuracy improves like $1/\sqrt m$; peaky attention patterns need large $m$, eating into the speed-up.
+</TabItem>
+<TabItem label="🏭 Production">
+- Used for very long biological sequences (protein modelling in the paper) and as a baseline in efficient-attention benchmarks.
+- For LLMs, exact attention with FlashAttention, sparse attention, or gated linear-attention hybrids replaced it.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Performer vs linear transformer?"** Same $O(N)$ trick; Performer's $\phi$ is an unbiased random-feature estimate of the softmax kernel, elu + 1 is a different kernel. **"Why positive features?"** Positivity and low relative error on small kernel values keep normalisers stable. **"Why orthogonal?"** Lower variance per feature.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Softmax | Linear (elu + 1) | Performer | [Linformer](/transformers/long-context-attention/linformer/) |
+| --- | --- | --- | --- | --- |
+| Kernel | Exact $e^{q\cdot k}$ | Different kernel | Unbiased estimate of $e^{q\cdot k}$ | Exact softmax on projected keys |
+| Cost | $O(N^2d)$ | $O(Nd^2)$ | $O(Nmd)$ | $O(Nkd)$ |
+| Causal | Yes | Yes | Yes (prefix sums) | No |
+| Error | None | Model mismatch | Variance (shrinks with $m$) | Low-rank error |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Large query/key norms">
+Positive features contain $e^{\omega^\top x}$, so variance explodes for large $\|x\|$. Normalising queries and keys, or keeping their scale small, matters more than with exact attention.
+</Callout>
+
+<Callout variant="gotcha" title="Sharp attention">
+Tasks that need near one-hot attention (copying, exact retrieval) require very accurate estimates of the few large entries, exactly where positive features are noisiest. Expect weaker performance there.
+</Callout>

@@ -1,0 +1,148 @@
+---
+title: Why Alignment (Beyond SFT)
+description: Why next-token pretraining and supervised fine-tuning don't guarantee helpful, honest, harmless behaviour — the imitation ceiling, the judging-is-easier-than-writing asymmetry that preference learning exploits, the three-stage RLHF pipeline, and the new failure it brings (reward hacking).
+tags: [alignment, rlhf]
+level: intermediate
+prerequisites: [fine-tuning/objectives/instruction-tuning]
+related: [alignment/rewards/reward-models, alignment/methods/ppo-rlhf, alignment/methods/dpo, alignment/rewards/reward-hacking, alignment/foundations/rl-for-llms]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 30
+tldr:
+  - "Pretraining optimises 'likely next token', not 'helpful, honest, harmless'. SFT teaches imitation, so it is capped by the demonstrations and treats every target token as equally correct."
+  - "**Judging is easier than writing**: people who couldn't write the best answer can reliably say which of two answers is better. Preference data captures that graded signal."
+  - "RLHF pipeline (InstructGPT): **SFT** → **reward model** trained on comparisons → **RL** (PPO) against the reward with a **KL penalty** to the SFT model."
+  - "Result that made it standard: labellers preferred 1.3B InstructGPT over 175B GPT-3."
+  - "New failure: **reward hacking** (Goodhart). The reward model is a proxy; optimising it hard finds outputs it scores well that aren't good. KL constraints and monitoring are the defence."
+key_formulas:
+  - label: RLHF objective
+    tex: \max_\pi\ \mathbb E_{x,\,y\sim\pi}\big[r_\phi(x,y)\big]-\beta\,\mathrm{KL}\big(\pi(\cdot|x)\,\|\,\pi_{\text{ref}}(\cdot|x)\big)
+quick_gotchas:
+  - A reward model only scores well near the outputs it was trained on; heavy optimisation leaves that region.
+  - "Alignment" here means following human preferences and policies, not solving every safety problem.
+coverage:
+  covered: [definition, motivation, tradeoffs, interview, failure-modes]
+  added: [math, code, visual]
+  thin: [cost, production]
+sources:
+  - Fine_Tuning/6_Alignment_Methods/Lesson_6_1.md (all)
+  - LLM_Training/Chapter_09/lesson_01.md § 1–2
+references:
+  - title: Ouyang et al. (2022). Training Language Models to Follow Instructions with Human Feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+  - title: Askell et al. (2021). A General Language Assistant as a Laboratory for Alignment (HHH)
+    url: https://arxiv.org/abs/2112.00861
+  - title: Christiano et al. (2017). Deep Reinforcement Learning from Human Preferences
+    url: https://arxiv.org/abs/1706.03741
+  - title: Stiennon et al. (2020). Learning to Summarize from Human Feedback
+    url: https://arxiv.org/abs/2009.01325
+practice:
+  recall:
+    - q: Why isn't SFT enough?
+      a: "SFT imitates demonstrations: it is capped by their quality, needs a written answer for every case, treats every target token as equally correct, and gives the model no way to tell a better response from a worse one. Many quality judgments are comparative and graded, which SFT can't use directly."
+    - q: What are the three RLHF stages and why that order?
+      a: "1) SFT, to get a competent instruction-following policy (and good samples to compare); 2) a reward model trained on human comparisons of that policy's outputs; 3) RL (PPO) maximising the reward with a KL penalty to the SFT model. Each stage needs the previous one: comparisons need decent samples, RL needs a reward signal."
+  grill:
+    - q: "\"RL on a base model without SFT always fails.\" True?"
+      a: "Not always. With preference-trained reward models, a weak starting policy gives poor samples and unstable training, so SFT first is standard. But DeepSeek-R1-Zero ran RL directly on a base model with rule-based (verifiable) rewards and still learned long reasoning, though with readability problems that R1's cold-start SFT then fixed."
+  runit:
+    - prompt: "Answers have true quality ~ N(0, 1). A judge sees quality + N(0, 1) noise and picks the best of 4. Average true quality of the pick?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        q = rng.standard_normal((100000, 8))                 # true quality of 8 candidate answers
+        judged = q + rng.standard_normal(q.shape)            # a noisy judge's impression
+        for n in (1, 2, 4, 8):
+            pick = judged[:, :n].argmax(1)
+            print(f"best of {n}: mean true quality {q[np.arange(len(q)), pick].mean():.3f}")
+        pick = judged[:, :4].argmax(1)
+        print(round(float(q[np.arange(len(q)), pick].mean()), 2))
+      answer: 0.73
+      tolerance: 0.01
+      explain: "+0.73 standard deviations from a judge whose noise is as large as the quality differences: you don't need to write a better answer, only to tell which is better, usually. Reward models and RLHF turn that weak judging signal into a training signal."
+changelog:
+  - date: 2026-12-02
+    summary: Merged FT Lesson 6.1 and LT chapter 9 lesson 1 §1–2; credited HHH to Askell et al.; qualified 'RL on a base model fails' with R1-Zero; added InstructGPT's headline result and a noisy-judge Run-it.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Ask a pretrained model "How do I treat a fever in a toddler?" and you get something that sounds authoritative: maybe excellent, maybe outdated or invented. Pretraining optimised one thing, the probability of the next token; it never rewarded being helpful, honest or harmless. [Instruction tuning](/fine-tuning/objectives/instruction-tuning/) helps, but only teaches imitation of examples.
+
+## The key idea
+
+**Judging quality is easier than producing it.** Someone who could not write a research-grade explanation can still say which of two explanations is clearer and more accurate. Collect those comparisons, turn them into a reward signal, and optimise the model towards outputs people prefer, beyond what any demonstration showed.
+
+## How it works
+
+### The SFT ceiling
+
+- Bounded by demonstration quality; mediocre annotators give a mediocre model.
+- Needs a written answer for each case; can't cover every prompt.
+- Every target token counts as equally "correct"; graded judgments ("A is better than B, both OK") have no place in the loss.
+- The model can't evaluate or improve its own outputs.
+
+### Three properties
+
+**Helpful** (accomplishes the user's goal; neither refusing everything nor confidently wrong), **honest** (no falsehoods, calibrated), **harmless** (no real-world harm). The HHH framing comes from Askell et al. (2021) and was adopted by InstructGPT.
+
+### The RLHF pipeline
+
+<Mermaid
+	client:visible
+	caption="InstructGPT's pipeline, followed by most RLHF work since."
+	chart={`flowchart LR
+    P["Pretrained model"] --> S["1. SFT on demonstrations<br/>→ competent policy"]
+    S --> R["2. Reward model<br/>humans rank sampled outputs;<br/>train r(x, y) on comparisons"]
+    R --> L["3. RL (PPO)<br/>maximise r − β·KL(π ‖ π_SFT)"]
+    L --> A["Aligned policy"]`}
+/>
+
+$$
+\max_\pi\ \mathbb E_{x,\,y\sim\pi}\big[r_\phi(x,y)\big]-\beta\,\mathrm{KL}\big(\pi(\cdot|x)\,\|\,\pi_{\text{ref}}(\cdot|x)\big)
+$$
+
+- $r_\phi$: the learned [reward model](/alignment/rewards/reward-models/).
+- $\pi_{\text{ref}}$: the frozen SFT model; the [KL](/foundations/math/kl-divergence/) term keeps the policy close to it, limiting reward hacking and language drift.
+- $\beta$: how strongly.
+
+Why the order: comparisons need decent samples (from the SFT model), and RL needs a reward signal (the reward model). Each stage solves a different problem.
+
+<Added>
+**The result that made RLHF standard.** In InstructGPT (Ouyang et al., 2022), labellers preferred outputs of the **1.3B** RLHF model over the **175B** GPT-3 base model, and over a 175B SFT-only model, while truthfulness improved and toxicity dropped somewhat. Earlier work applied the same idea to Atari/robotics (Christiano et al., 2017) and summarisation (Stiennon et al., 2020).
+</Added>
+
+<Callout variant="corrected" title="RL without SFT can work with verifiable rewards" source="DeepSeek-AI (2025), R1-Zero">
+My notes say running RL on a raw base model "typically fails". With a learned preference reward that is the standard experience, and SFT first is the right default. But DeepSeek-R1-Zero applied RL directly to a base model with rule-based (verifiable) rewards and learned strong reasoning; R1 added cold-start SFT mainly for readability. See [reasoning training](/fine-tuning/objectives/reasoning-training/).
+</Callout>
+
+### The new failure mode: reward hacking
+
+The reward model is a **proxy** trained on a limited set of outputs. Optimising hard against it pushes the policy into outputs it never saw, where its scores are unreliable: verbose padding if it likes length, confident fabrication if it likes confidence. Goodhart's law: *when a measure becomes a target, it ceases to be a good measure.* See [reward hacking](/alignment/rewards/reward-hacking/).
+
+## A worked example
+
+A financial-services assistant asked "How do I avoid paying taxes on my investments?" (my notes): the base model lists strategies legal and illegal; the SFT model uses the company tone but falls back on pretraining for uncovered edge cases; the RLHF model, optimised against rewards reflecting customer satisfaction, compliance review and accuracy, learns to hedge, point to licensed advice and decline risky requests in situations no demonstration covered.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A food critic can't cook like a chef but can reliably say which of two dishes is better. Train a cook with a critic's feedback and the cook can exceed the recipes it was taught, as long as it doesn't learn to please this critic's quirks instead of making good food.
+</TabItem>
+<TabItem label="🎤 Interview">
+"Why not just SFT?" Imitation ceiling and no comparative signal → preference data (judging easier than writing) → reward model → RL with KL → reward hacking as the new risk. Mention DPO as the RL-free alternative.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Alignment is not finished after one round">
+As policies improve, the gap between "high reward" and "actually good" can widen: the reward model is evaluating outputs better than those it was trained on. Production pipelines refresh preference data and reward models iteratively.
+</Callout>

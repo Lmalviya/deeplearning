@@ -1,0 +1,320 @@
+---
+title: Subword Tokenization (BPE, WordPiece, Unigram)
+description: How text becomes token IDs — why subwords beat words and characters, how BPE, WordPiece and Unigram build vocabularies, and how tokenizer fertility quietly taxes other languages and domains.
+tags: [nlp, tokenization, llm]
+level: intermediate
+prerequisites: [nlp/text-representation/fasttext]
+related: [fine-tuning/objectives/domain-adaptation, fine-tuning/objectives/multilingual, pretraining/objectives/causal-language-modeling, fine-tuning/objectives/chat-templates]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "Words: huge vocabulary, out-of-vocabulary (OOV) failures. Characters: tiny vocabulary, very long sequences. **Subwords** (32K–200K tokens) keep common words whole and split rare ones."
+  - "**BPE**: start from characters (or bytes), repeatedly merge the most frequent adjacent pair; apply merges in learned order at inference. GPT-2/3/4, LLaMA-3, and LLaMA-1/2 via SentencePiece."
+  - "**WordPiece** (BERT): merge the pair with the highest freq(AB) / (freq(A)·freq(B)); '##' marks word-internal pieces. **Unigram** (T5, ALBERT): start big, prune the tokens whose removal costs the least likelihood."
+  - "**SentencePiece** is a library (BPE or Unigram) that works on raw text with '▁' for spaces — no pre-tokenisation needed."
+  - "**Fertility** (tokens per word) is a measurable tax: the same Hindi sentence costs 6.6 tokens/word with GPT-2's tokenizer but 1.2 with o200k; English stays ≈ 1.06."
+key_formulas:
+  - label: WordPiece merge score
+    tex: '\mathrm{score}(A,B)=\frac{\mathrm{freq}(AB)}{\mathrm{freq}(A)\cdot\mathrm{freq}(B)}'
+  - label: Unigram tokenization (best segmentation by Viterbi)
+    tex: 'T^*=\arg\max_{T}\sum_i\log P(t_i)'
+  - label: Fertility
+    tex: '\text{fertility}=\frac{\#\text{tokens}}{\#\text{words}}'
+quick_gotchas:
+  - "LLaMA-1/2 use SentencePiece in BPE mode, not Unigram; LLaMA-3 switched to a 128K tiktoken BPE."
+  - "Leading spaces are part of tokens (' 12345' ≠ '12345'); prompts that differ by a space tokenize differently."
+  - "Numbers are chunked inconsistently by many tokenizers, which hurts arithmetic."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual, production, cost]
+  thin: []
+sources:
+  - llm_basic/03_tokenisation.ipynb
+  - LLM_Training/Chapter_05/lesson_02.md § 2 Tokenizer fertility as a measurable signal
+  - LLM_Training/Chapter_05/lesson_08.md § 2 Fertility across languages
+  - Issues_and_Debugging/02_data.md § B6 Tokenization issues
+references:
+  - title: Sennrich, Haddow & Birch (2016). Neural Machine Translation of Rare Words with Subword Units (BPE)
+    url: https://arxiv.org/abs/1508.07909
+  - title: Schuster & Nakajima (2012). Japanese and Korean Voice Search (WordPiece)
+  - title: Kudo (2018). Subword Regularization (Unigram LM)
+    url: https://arxiv.org/abs/1804.10959
+  - title: Kudo & Richardson (2018). SentencePiece
+    url: https://arxiv.org/abs/1808.06226
+  - title: Radford et al. (2019). GPT-2 (byte-level BPE, 50,257 tokens)
+    url: https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf
+  - title: Petrov et al. (2023). Language Model Tokenizers Introduce Unfairness Between Languages
+    url: https://arxiv.org/abs/2305.15425
+  - title: Hugging Face LLM course — tokenizer algorithms (BPE, WordPiece, Unigram)
+    url: https://huggingface.co/learn/llm-course/chapter6/5
+practice:
+  recall:
+    - q: Why subwords instead of words or characters?
+      a: "Word vocabularies are huge and anything unseen becomes [UNK]; character sequences are short on vocabulary but very long, and attention cost grows quadratically with length. Subwords keep frequent words as single tokens and split rare words into known pieces, with a 32K–200K vocabulary and no OOV (with byte fallback)."
+    - q: How does BPE training work, and how is a new word tokenised?
+      a: "Start from characters (or bytes); count adjacent pairs weighted by word frequency; merge the most frequent pair into a new token; repeat until the target vocabulary size. To tokenise, start from characters and apply the learned merges in the order they were learned."
+    - q: How does WordPiece choose merges, and what does '##' mean?
+      a: "It merges the pair maximising freq(AB) / (freq(A)·freq(B)), i.e. pairs that occur together more than their parts' frequencies predict. '##' marks a piece that continues a word, so 'playing' → 'play', '##ing'."
+    - q: How does Unigram build its vocabulary?
+      a: "Start from a large candidate vocabulary, fit a unigram language model, and repeatedly remove the tokens (a fraction at a time) whose removal increases the corpus loss the least, until the target size. Segment text with the Viterbi algorithm to find the most probable split."
+    - q: What is fertility and how do you measure it?
+      a: "Average tokens per word (or per character for languages without spaces): tokenizer.encode(text) length divided by word count. Compare a domain or language against general English; a ratio well above 1 (e.g. > 1.3–1.5) signals vocabulary mismatch."
+  grill:
+    - q: Why do LLMs struggle with multi-digit arithmetic, tokenization-wise?
+      a: "Many tokenizers split numbers into chunks that do not align with place value: cl100k turns '1234567' into '123','456','7', GPT-2 into '123','45','67'. The model cannot line up columns. Some models split every digit separately (LLaMA-1/2) or right-align chunks to help."
+    - q: A medical fine-tune underperforms on drug names. How do you check whether the tokenizer is to blame?
+      a: "Run the domain vocabulary through the tokenizer and measure fertility vs general text. If key terms shatter into many meaningless pieces (GPT-2 splits 'acetylsalicylic' into acet/yl/sal/icy/lic), tokenization is degrading the signal before learning starts. Options: add domain tokens and resize embeddings with continued pretraining, a domain-trained tokenizer, or continued pretraining so the model learns to compose the fragments."
+    - q: What does a bigger vocabulary cost?
+      a: "The embedding and output matrices grow as V × d: at d = 4,096, a 128K vocabulary is about 0.5B parameters each, and a 1M vocabulary would be 4.1B. Rare tokens get few updates. In exchange, sequences get shorter (cheaper attention, more text per context window), especially for non-English text."
+  breakit:
+    - title: Hindi users hit the context limit after a few paragraphs
+      symptoms: "A support bot built on a model with an English-centric BPE tokenizer works in English but truncates Hindi conversations early, costs about 5× more per Hindi message, and its Hindi answers are less fluent."
+      postmortem: "Tokenizer fertility. The tokenizer fragments Devanagari into many byte-level pieces (GPT-2-style BPE: ≈ 6.6 tokens per Hindi word vs ≈ 1.06 for English), so each message eats far more of the context window and budget, and the model must reconstruct words from rarely-seen fragments. Fix: choose a model whose tokenizer covers the language (e.g. o200k-class or multilingual SentencePiece: ≈ 1.2 tokens per Hindi word), or extend the vocabulary with continued pretraining."
+      root_cause: High tokenizer fertility for the target language.
+  runit:
+    - prompt: "Train BPE on hug×10, pug×5, pun×12, bun×4, hugs×5 (no end-of-word marker). How often does the third merged pair occur when it is merged?"
+      code: |
+        from collections import Counter
+        corpus = {"hug": 10, "pug": 5, "pun": 12, "bun": 4, "hugs": 5}
+        words = {tuple(w): c for w, c in corpus.items()}
+        for step in range(3):
+            pairs = Counter()
+            for sym, c in words.items():
+                for a, b in zip(sym, sym[1:]):
+                    pairs[(a, b)] += c
+            (a, b), freq = pairs.most_common(1)[0]
+            print(f"merge {step + 1}: {a}+{b} ({freq})")
+            new = {}
+            for sym, c in words.items():
+                out, i = [], 0
+                while i < len(sym):
+                    if i < len(sym) - 1 and (sym[i], sym[i + 1]) == (a, b):
+                        out.append(a + b); i += 2
+                    else:
+                        out.append(sym[i]); i += 1
+                new[tuple(out)] = c
+            words = new
+        print(freq)
+      answer: 15
+      tolerance: 0.001
+      explain: "Merges: u+g (20), u+n (16), then h+ug (15, from hug×10 and hugs×5). 'hugs' then tokenises as hug + s."
+  explain:
+    prompt: Explain subword tokenization and why it matters for LLMs, in two minutes.
+    script: |
+      Models need text as integer IDs. Splitting into words gives a vocabulary of millions and fails on anything unseen; splitting into characters gives very long sequences. Subword tokenizers sit in between: common words stay whole, rare words split into known pieces.
+
+      BPE builds the vocabulary bottom-up: start from characters or bytes and keep merging the most frequent neighbouring pair, then tokenise new text by replaying those merges in order. Byte-level BPE, as in GPT, can encode any text. WordPiece, used by BERT, merges the pair that occurs together more than its parts would predict, and marks word-internal pieces with hash-hash. Unigram works top-down: start big and prune the least useful tokens. SentencePiece is a library that runs BPE or Unigram directly on raw text with a special symbol for spaces.
+
+      The tokenizer quietly shapes cost and quality. Fertility, tokens per word, is the number to watch: with GPT-2's tokenizer a Hindi sentence costs over six tokens per word versus about one for English, so less fits in the context and the model sees fragments. Domain jargon has the same problem. Tokenization also explains arithmetic and spelling weaknesses, because numbers and words are chunked in ways that hide digits and letters.
+changelog:
+  - date: 2026-12-02
+    summary: Merged the tokenization notebook with the fertility lessons and debugging B6; corrected LLaMA's tokenizer, the Unigram pruning direction, inference merge order and the library-vs-algorithm conflation; resolved the fertility conflict with measured numbers; added an interactive BPE trainer.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import BpeViz from '../../../../components/viz/BpeViz';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Before any model can read text, the text must be cut into units and mapped to integer IDs. That choice decides the vocabulary size, what happens to words the model has never seen, how many tokens a sentence costs (and so how much fits in the context window), and how well the model handles other languages.
+
+The two obvious choices both fail:
+
+- **Words.** English alone has over a million word forms; a vocabulary that size means huge embedding tables, and any unseen word, name or typo collapses into a single `[UNK]` token. "run", "runs", "running", "runner" are unrelated entries.
+- **Characters.** A tiny vocabulary (about 256 bytes) and no unknowns, but sequences are several times longer, attention cost grows quadratically with length, and the model must learn from scratch that c-a-t-s spells a word.
+
+## The key idea
+
+Use **subwords**. Frequent words ("the", "is") stay as single tokens; rare words are split into frequent pieces ("token" + "ization"); anything else falls back to characters or bytes. A vocabulary of 32K–200K tokens balances sequence length against coverage. The three main algorithms differ only in how they choose the pieces.
+
+## How it works
+
+### BPE (byte-pair encoding)
+
+Originally a compression algorithm (Gage, 1994), adapted to NLP by Sennrich et al. (2016). **Bottom-up**: start with characters and repeatedly merge the most frequent adjacent pair.
+
+Corpus: hug×10, pug×5, pun×12, bun×4, hugs×5.
+
+1. Count pairs: (u,g) = 10 + 5 + 5 = **20**, (p,u) = 17, (u,n) = 16, (h,u) = 15. Merge **u+g → ug**.
+2. Recount: (u,n) = **16**, (h,ug) = 15, (p,ug) = 5. Merge **u+n → un**.
+3. Recount: (h,ug) = **15**, (p,un) = 12, (ug,s) = 5. Merge **h+ug → hug**.
+4. Continue until the vocabulary reaches the target size (GPT-2: 50,000 merges).
+
+**At inference**, a new word is split into characters and the learned merges are replayed **in the order they were learned**: "hugs" → h-u-g-s → h-ug-s → hug-s.
+
+<Callout variant="corrected" title="Merges are applied in learned order" source="Sennrich et al. (2016); Hugging Face tokenizer docs">
+My notebook says inference applies merge rules "from highest to lowest frequency". What is replayed is the merge **order (rank)** from training. Usually that matches descending frequency at the time of each merge, but frequencies change as merges happen, so rank, not a recomputed frequency, is what tokenizers use.
+</Callout>
+
+<BpeViz client:visible />
+
+**Byte-level BPE** (GPT-2 onwards) starts from the 256 possible bytes instead of Unicode characters, so every string in every language, emoji included, can be encoded with no unknowns. GPT-2's vocabulary is 50,257 = 256 bytes + 50,000 merges + 1 end-of-text token. GPT-4's `cl100k_base` has about 100K tokens, `o200k_base` about 200K, and LLaMA-3 uses a 128K tiktoken-style BPE.
+
+### WordPiece (BERT)
+
+Also bottom-up, but instead of raw pair frequency it merges the pair with the highest
+
+$$
+\mathrm{score}(A,B)=\frac{\mathrm{freq}(AB)}{\mathrm{freq}(A)\cdot\mathrm{freq}(B)}
+$$
+
+Pairs whose parts rarely appear apart score high; pairs of individually common pieces score low. With freq(un) = 50, freq(ique) = 20, freq(unique) = 45: score = 45/1,000 = 0.045. With freq(is) = 200, freq(land) = 80, freq(island) = 5: score = 5/16,000 = 0.0003. So "unique" is merged and "island" is not, even though both are real words.
+
+BERT marks pieces that continue a word with `##`: "playing" → `play`, `##ing`; "unbelievable" → `un`, `##believable`. Joining pieces and removing `##` reconstructs the text. Used by BERT, DistilBERT, ELECTRA.
+
+### Unigram (and SentencePiece)
+
+**Top-down**: start from a large candidate vocabulary (for example all frequent substrings) and prune. Each token gets a probability, and a segmentation's probability is the product of its tokens' probabilities (a unigram language model):
+
+$$
+P(T)=\prod_iP(t_i),\qquad T^*=\arg\max_T\sum_i\log P(t_i)
+$$
+
+found with the Viterbi algorithm. Training repeatedly re-estimates the probabilities and removes the tokens (typically 10–20% at a time) whose removal **increases the corpus loss the least**, i.e. the most redundant ones, until the target size. Because several segmentations have probabilities, Unigram can also *sample* segmentations during training (subword regularisation).
+
+<Callout variant="corrected" title="Unigram prunes what costs least, not what 'decreases the loss least'" source="Kudo (2018), Subword Regularization">
+My notebook says Unigram "removes the token whose removal decreases L the least". Removing a token can only make the corpus loss worse or equal, so the rule is: remove the tokens whose removal **increases** the loss the least, the ones the vocabulary can most easily do without.
+</Callout>
+
+**SentencePiece** is a *library*, not a third algorithm. It treats input as a raw character stream, encoding spaces as `▁`, so it needs no language-specific pre-tokenisation (important for Chinese, Japanese and Thai, which have no spaces). It implements **both** BPE and Unigram: "Hello world" → `▁Hello`, `▁world`.
+
+<Callout variant="corrected" title="LLaMA uses SentencePiece BPE, not Unigram" source="LLaMA (Touvron et al., 2023); LLaMA-3 model card">
+My notebook lists LLaMA under both "BPE" and "SentencePiece / Unigram", and the summary table puts LLaMA in the Unigram column. LLaMA-1 and LLaMA-2 use **SentencePiece in BPE mode** (32,000 tokens, digits split individually, byte fallback); LLaMA-3 switched to a 128K **tiktoken BPE**. T5, mT5 and ALBERT are the well-known **Unigram** users. The table's "Unigram: pre-tokenisation not required" is really a property of the SentencePiece library, which applies to its BPE mode too.
+</Callout>
+
+| | BPE | WordPiece | Unigram |
+| --- | --- | --- | --- |
+| Direction | Bottom-up merges | Bottom-up merges | Top-down pruning |
+| Merge / keep criterion | Most frequent pair | freq(AB) / (freq(A)·freq(B)) | Smallest likelihood loss when removed |
+| Segmentation | Replay merges | Greedy longest match | Viterbi (or sampled) |
+| Marker convention | Byte-level: space folded into token (Ġ) | `##` for word-internal pieces | `▁` for word start (SentencePiece) |
+| Used by | GPT-2/3/4, RoBERTa, LLaMA-1/2 (SentencePiece), LLaMA-3 | BERT, DistilBERT, ELECTRA | T5, mT5, ALBERT, XLNet |
+
+### Vocabulary size
+
+| Size | Pros | Cons |
+| --- | --- | --- |
+| Small (~1K) | Tiny embedding table | Very long sequences |
+| ~32K–50K | Classic balance | Non-English text fragments more |
+| 100K–200K | Shorter sequences, better multilingual coverage | Embedding and output layers of $V\times d$ each; rare tokens rarely updated |
+
+<Calculator
+	client:visible
+	title="Cost of a vocabulary"
+	inputs={[
+		{ id: 'V', label: 'Vocabulary size', min: 1000, max: 1000000, value: 128000, log: true },
+		{ id: 'd', label: 'Model width d', min: 512, max: 16384, value: 4096, log: true },
+	]}
+	outputs={[
+		{ label: 'Embedding parameters V·d', expr: 'V*d', format: 'params', main: true },
+		{ label: '…plus untied output head', expr: '2*V*d', format: 'params' },
+		{ label: 'BF16 memory for both', expr: '2*V*d*2', format: 'bytes' },
+	]}
+	caption="LLaMA-3-8B: 128,256 × 4,096 ≈ 525M parameters per matrix, about 13% of the model across embedding and output head. A 1M vocabulary at d = 4,096 would be 4.1B parameters each."
+/>
+
+### Fertility: the hidden tax
+
+**Fertility** is the average number of tokens per word for a given text and tokenizer. My training notes make the key point: it is a measurable number, not a vague impression, and high fertility is a **capability** tax, not just a cost one. Every fragment uses context-window space and attention compute, and the model must reconstruct a familiar concept from fragment sequences it rarely saw in pretraining.
+
+<Added>
+Measured on the same sentence ("The weather is very nice today…") translated into four languages:
+
+| Tokenizer (vocab) | English | German | Turkish | Hindi |
+| --- | --- | --- | --- | --- |
+| GPT-2 `gpt2` (50K) | 1.06 | 1.93 | 3.89 | **6.60** |
+| GPT-4 `cl100k_base` (100K) | 1.06 | 1.20 | 2.78 | 4.53 |
+| `o200k_base` (200K) | 1.06 | 1.07 | 1.67 | **1.20** |
+
+English barely changes; other languages got dramatically cheaper as tokenizers added multilingual coverage.
+</Added>
+
+<Callout variant="conflict" title="How many tokens per word for Turkish?">
+My notebook gives Turkish fertility as ~2.5 in one section and ~4–5 in an interview answer (for GPT-2's tokenizer). Both are plausible because fertility depends entirely on the tokenizer and the text: my measurement above gives 3.89 with GPT-2's tokenizer, 2.78 with cl100k and 1.67 with o200k. Always measure on your own text with your own tokenizer.
+</Callout>
+
+**Diagnosing a vocabulary mismatch** (domain or language):
+
+```python
+def fertility(tokenizer, text):
+    return len(tokenizer.encode(text)) / len(text.split())
+
+ratio = fertility(tok, domain_or_language_sample) / fertility(tok, general_english_sample)
+# ratio well above 1 (e.g. > 1.3–1.5) signals a real vocabulary mismatch
+```
+
+For languages without spaces (Chinese, Japanese, Thai), `split()` is meaningless; compare tokens per character or use a proper word segmenter.
+
+<Mermaid
+	client:visible
+	caption="Tokenization diagnosis from my debugging notes: a five-minute check that can save weeks of fine-tuning."
+	chart={`flowchart TD
+    A["Domain terms or a language<br/>underperform consistently"] --> B["Run key terms / sample text<br/>through the tokenizer"]
+    B --> C{"Shattered into many pieces,<br/>or mapped to UNK?<br/>High fertility ratio?"}
+    C -- Yes --> D["Tokenization is degrading the signal"]
+    D --> E["Add tokens + resize embeddings<br/>+ continued pretraining"]
+    D --> F["Pick a model / tokenizer<br/>trained with this data"]
+    D --> G["Mild case: continued pretraining<br/>to learn the fragments"]
+    C -- No --> H["Look at data / knowledge gaps"]`}
+/>
+
+### Tokenization bugs you will meet
+
+- **Arithmetic:** numbers are chunked without regard to place value. `cl100k` tokenizes "1234567" as `123`,`456`,`7`; GPT-2 as `123`,`45`,`67`. LLaMA-1/2 split every digit, which helps.
+- **Spelling and character tasks:** the model sees "strawberry" as a few chunks, not letters, so counting letters is hard.
+- **Whitespace sensitivity:** " 12345" and "12345" are different token sequences; a stray space changes the prompt.
+- **Language imbalance:** high-fertility languages get less effective context and worse fluency, independent of how much training data they had.
+
+## A worked example
+
+GPT-2's tokenizer on "acetylsalicylic acid" produces `acet`,`yl`,`sal`,`icy`,`lic`,` acid`: one drug name becomes five fragments (fertility 3 for this phrase vs about 1 for everyday English). A model fine-tuned on medical text must learn to compose those fragments before it can learn anything about aspirin. Adding the term as a token (and training its embedding), or using a tokenizer that has seen medical text, removes that tax.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+BPE is building a phrasebook from the bottom: first letters, then the commonest letter pairs, then common syllables and words, until the book has the size you can afford. Unigram is the reverse: start with a huge phrasebook and keep tearing out the pages you miss least.
+</TabItem>
+<TabItem label="💾 Cost">
+Tokens are the unit of cost everywhere: attention is quadratic in token count, KV-cache memory is linear in it, and APIs charge per token. Lower fertility = more text per context window and per dollar. A larger vocabulary pays for that with a bigger embedding table and output softmax (the LM head over 128K tokens is a noticeable share of compute for small models).
+</TabItem>
+<TabItem label="🏭 Production">
+- Never mix tokenizers: a fine-tuned model must use exactly the tokenizer (and special tokens and chat template) it was trained with.
+- When adding tokens: `tokenizer.add_tokens(...)`, `model.resize_token_embeddings(len(tokenizer))`, initialise new rows sensibly (e.g. mean of the pieces' embeddings), then train on domain text.
+- Count tokens with the real tokenizer (tiktoken, `AutoTokenizer`) for cost and context planning; do not estimate from characters.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"BPE vs WordPiece?"** Both merge bottom-up; BPE takes the most frequent pair, WordPiece the pair with the highest freq(AB)/(freq(A)freq(B)), favouring pieces that belong together. **"Why doesn't SentencePiece need pre-tokenisation?"** It treats the raw stream (with spaces as ▁) as the input, so it works for languages without spaces; it can run BPE or Unigram.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import tiktoken
+
+for name in ("gpt2", "cl100k_base", "o200k_base"):
+    enc = tiktoken.get_encoding(name)
+    ids = enc.encode("Tokenization of 1234567 acetylsalicylic acid")
+    print(name, enc.n_vocab, [enc.decode([i]) for i in ids])
+```
+
+Expected output: the vocabulary sizes 50,257 / 100,277 / 200,019 and the token pieces, showing the number chunked into 3-digit groups and the drug name split into several fragments.
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Blaming 'missing knowledge' for a tokenizer problem">
+Poor handling of domain terms is often attributed to a knowledge gap when part of it happens at tokenization, before learning starts. Inspect the tokens first.
+</Callout>
+
+<Callout variant="gotcha" title="Adding tokens without training them">
+New tokens start with random (or poorly initialised) embeddings. Without continued training on text that uses them, they can make things worse.
+</Callout>

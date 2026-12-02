@@ -1,0 +1,188 @@
+---
+title: Sparse Attention Patterns and BigBird
+description: Compute only a chosen subset of the N×N attention scores — local, strided, global, random and content-based patterns — with BigBird's local + global + random design and its theoretical guarantees, and why static patterns gave way to learned selection.
+tags: [transformers, attention, long-context]
+level: intermediate
+prerequisites: [transformers/long-context-attention/sliding-window-attention]
+related: [transformers/long-context-attention/longformer, transformers/long-context-attention/deepseek-sparse-attention, transformers/efficient-attention/flash-attention, transformers/long-context-attention/linear-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 2
+tldr:
+  - "FlashAttention removes the $N\\times N$ memory but still computes every score. **Sparse attention** computes only a subset, so compute drops below $O(N^2)$."
+  - "Building blocks: **local window** ($O(NW)$), **strided/dilated** (Sparse Transformer, $O(N\\sqrt N)$), **global tokens** (a few tokens see and are seen by all), **random** links, and **content-based** selection."
+  - "**BigBird** = local + global + random: $O(N)$, a universal approximator of sequence functions and Turing complete (thanks to global tokens), with 8× longer inputs than BERT on the same hardware."
+  - "Static patterns cannot know which distant token matters for this input; content-aware methods (Reformer's hashing, NSA, DSA) select pairs from the data."
+  - "Computed pairs are exact; the risk is **coverage**: a dependency outside the pattern is simply missed."
+key_formulas:
+  - label: Sparse attention for query i over allowed set S(i)
+    tex: 'o_i=\sum_{j\in S(i)}\mathrm{softmax}_{j\in S(i)}\!\left(\frac{q_i\cdot k_j}{\sqrt d}\right)v_j'
+  - label: BigBird cost
+    tex: 'O\big(N\,(w+g+r)\big)'
+quick_gotchas:
+  - "Sparse patterns only pay off with block-sparse kernels; a dense matmul with a mask is still O(N²)."
+  - "Random attention is fixed per layer/head at build time, not resampled per input in most implementations."
+coverage:
+  covered: [definition, motivation, tradeoffs, interview]
+  added: [math, visual, code, cost, failure-modes, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_3_3.md § The Problem, § Sparse attention patterns, § BigBird, § The Gap, § Comparison
+references:
+  - title: Child et al. (2019). Generating Long Sequences with Sparse Transformers
+    url: https://arxiv.org/abs/1904.10509
+  - title: Zaheer et al. (2020). Big Bird — Transformers for Longer Sequences
+    url: https://arxiv.org/abs/2007.14062
+  - title: Kitaev, Kaiser & Levskaya (2020). Reformer — The Efficient Transformer
+    url: https://arxiv.org/abs/2001.04451
+  - title: Tay et al. (2022). Efficient Transformers — A Survey
+    url: https://arxiv.org/abs/2009.06732
+practice:
+  recall:
+    - q: Name the main sparse attention patterns.
+      a: "Local window (attend to W neighbours), strided or dilated (every k-th position), global tokens (a few tokens attend to and are attended by all), random links (a few random keys per query), and content-based selection (choose keys by score, hashing or a learned indexer)."
+    - q: What does BigBird combine, and what is its cost?
+      a: "A local window of w tokens, g global tokens and r random keys per query: O(N(w + g + r)) = O(N) for fixed w, g, r. Implemented with blocks of 64 tokens so that GPUs/TPUs can use dense block matmuls."
+    - q: What theoretical results does BigBird have?
+      a: "With its global tokens, BigBird's sparse attention is a universal approximator of sequence-to-sequence functions and Turing complete, like full attention. Random links make the attention graph an expander-like small-world graph, so information can travel between any two tokens in few layers."
+  grill:
+    - q: When is FlashAttention not enough, and sparse attention needed?
+      a: "FlashAttention is exact and memory-linear but still O(N²) in compute. At hundreds of thousands of tokens the quadratic FLOPs dominate prefill and training time, so you need to skip most pairs: sparse (or linear) attention. Below tens of thousands of tokens, dense FlashAttention is usually faster in practice."
+    - q: What is the weakness of static sparse patterns?
+      a: "They are the same for every input. A clause 50K tokens away that matters for this question is reached only if it happens to fall in the window, a global token's summary or a random link. Content-aware methods pick pairs from the actual queries and keys."
+  runit:
+    - prompt: "At N = 4,096, how many scores per query does BigBird-ITC compute with 3 window blocks, 2 global blocks and 3 random blocks of 64 tokens each, compared with full attention?"
+      code: |
+        N, block = 4096, 64
+        window, glob, rand = 3, 2, 3
+        per_query = (window + glob + rand) * block
+        print("BigBird scores per query:", per_query, "| full:", N, f"| {N/per_query:.0f}x fewer")
+        print(per_query)
+      answer: 512
+      tolerance: 0.001
+      explain: "(3 + 2 + 3) × 64 = 512 keys per query, 8× fewer than 4,096. The count stays 512 as N grows, which is why BigBird is linear."
+changelog:
+  - date: 2026-12-02
+    summary: Built from the sparse-attention parts of lesson 3.3; added the Sparse Transformer (strided) pattern, BigBird's block structure and Turing-completeness, Reformer as early content-based selection, a pattern explorer and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Dense attention computes $N^2$ scores per head per layer. At 128K tokens that is 16 billion scores, 32 GB per head in FP16 if stored. [FlashAttention](/transformers/efficient-attention/flash-attention/) avoids storing them but still **computes** all of them. Yet most pairs matter little: a token about cats rarely needs a token about astronomy 50,000 positions away.
+
+## The key idea
+
+Choose, for each query $i$, a small set $S(i)$ of keys, and run ordinary attention over that set only:
+
+$$
+o_i=\sum_{j\in S(i)}\mathrm{softmax}_{j\in S(i)}\!\left(\frac{q_i\cdot k_j}{\sqrt d}\right)v_j
+$$
+
+The scores that are computed are exact; the design question is which pairs to keep.
+
+## How it works
+
+### The pattern menu
+
+<MaskGrid
+	client:visible
+	title="Sparse attention patterns (bidirectional, as in encoders)"
+	n={16}
+	w={2}
+	g={2}
+	showG={true}
+	wLabel="Half-window / stride"
+	gLabel="Global tokens"
+	presets={[
+		{ label: 'Local window', expr: 'abs(i - j) <= w', note: 'Neighbours only: O(N·W). Captures syntax and local meaning.' },
+		{ label: 'Strided (dilated)', expr: '(i - j) % (w + 1) == 0', note: 'Every k-th position: reach grows without more keys. The Sparse Transformer combines a local and a strided head for O(N√N).' },
+		{ label: 'Global tokens', expr: 'i < g || j < g', note: 'The first g tokens attend to everything and everything attends to them: a hub for long-range information.' },
+		{ label: 'Random', expr: '((i * 7 + j * 13) % 11) < 2', note: 'A few fixed pseudo-random links per query: shortcuts between distant tokens.' },
+		{ label: 'BigBird (local + global + random)', expr: 'abs(i - j) <= w || i < g || j < g || ((i * 7 + j * 13) % 11) < 1', note: 'All three combined: O(N) and theoretically as expressive as full attention.' },
+	]}
+	caption="Filled cells are computed. Every pattern keeps the number of keys per query bounded as N grows (except strided, which grows like √N in the Sparse Transformer design)."
+/>
+
+| Pattern | Keys per query | Strength | Weakness |
+| --- | --- | --- | --- |
+| Local window | $W$ | Syntax, local meaning | No direct long range |
+| Strided / dilated | $N/k$ or $\sqrt N$ | Long reach cheaply | Gaps between strides |
+| Global tokens | $g$ (+ all, for the globals) | Hub for document-level information | Bottleneck through few tokens |
+| Random | $r$ | Short paths between any two tokens | Links are not chosen by relevance |
+| Content-based | $k$ | Picks what matters for this input | Needs a cheap, trainable selector |
+
+<Added>
+**Sparse Transformer** (Child et al. 2019) was the first large-scale use: one head attends locally, another attends to every $\sqrt N$-th position, so any token reaches any other in two steps with $O(N\sqrt N)$ cost. It was used for images, audio and text, and GPT-3's paper reports alternating dense and locally banded sparse layers.
+</Added>
+
+### BigBird (Zaheer et al. 2020)
+
+BigBird asks whether a sparse pattern can be as **expressive** as full attention, and answers yes, with three ingredients:
+
+1. **Local window** of $w$ tokens (3 blocks of 64 in the paper);
+2. **Global tokens** $g$: either existing tokens made global (BigBird-ITC) or extra ones added (BigBird-ETC);
+3. **Random** links: $r$ random keys per query (3 blocks).
+
+Cost $O(N(w+g+r))=O(N)$. Everything is laid out in blocks of 64 tokens so accelerators can use dense block matmuls, the key engineering point: unstructured sparsity is slow on GPUs.
+
+**Theory.** With global tokens, BigBird's attention is a **universal approximator** of sequence-to-sequence functions and **Turing complete**, matching full attention. The random links make the attention graph behave like a random expander, so information mixes across the whole sequence in a logarithmic number of layers. The paper also shows that *some* tasks need many more layers with any sparse pattern than with full attention: sparsity is not free.
+
+**Practice.** Inputs of 4,096 tokens on hardware that fit 512 for BERT (8× longer), with gains on long-document QA and summarisation and on genomics.
+
+### The gap: static patterns cannot see content
+
+Local, strided, global and random patterns are fixed before the input arrives. In a legal document, a conclusion may depend on a definition 50K tokens earlier; whether they are connected depends on luck. Content-aware selection fixes this:
+
+- **Reformer** (2020) hashes queries and keys with LSH so similar vectors land in the same bucket and attend only within it.
+- **NSA and DSA** (DeepSeek, 2025) select blocks or tokens with a trained, cheap scorer; see [DeepSeek sparse attention](/transformers/long-context-attention/deepseek-sparse-attention/).
+
+## A worked example
+
+BigBird-ITC at $N=4{,}096$ with blocks of 64: each query attends to 3 window blocks + 2 global blocks + 3 random blocks = $8\times64=$ **512 keys**, 8× fewer than full attention. At $N=32{,}768$ it is still 512 keys per query, 64× fewer.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A city's road network. Local streets connect neighbours (window), a few motorways reach everywhere (global tokens), and some random shortcuts mean you can get from any house to any other in a few hops (random links), without building a road between every pair of houses.
+</TabItem>
+<TabItem label="💾 Cost">
+$O(N\cdot k)$ compute and memory for $k$ keys per query, but only with block-sparse kernels. Masking a dense $N\times N$ computation saves nothing; the kernel must skip the blocks.
+</TabItem>
+<TabItem label="🏭 Production">
+- Encoders for long documents and genomics: BigBird and [Longformer](/transformers/long-context-attention/longformer/).
+- LLMs: static patterns appear as interleaved local/global layers ([sliding window](/transformers/long-context-attention/sliding-window-attention/)); content-based sparsity (DSA in DeepSeek-V3.2) is the newer direction.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Sparse patterns?"** Local, strided, global, random, content-based. **"BigBird?"** Local + global + random, $O(N)$, universal approximator and Turing complete. **"Sparse vs FlashAttention?"** Flash is exact and dense ($O(N^2)$ compute, $O(N)$ memory); sparse skips pairs to cut compute.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| Method | Pattern | Long range | Cost |
+| --- | --- | --- | --- |
+| Full attention | Dense | All pairs | $O(N^2)$ |
+| Sliding window | Static local | Through depth only | $O(NW)$ |
+| Longformer | Static local (+dilated) + global | Via global tokens | $O(N)$ |
+| BigBird | Static local + global + random | Global + random links | $O(N)$ |
+| Reformer | Content (LSH buckets) | Similar tokens | $O(N\log N)$ |
+| NSA / DSA | Content (learned selection) | Selected blocks/tokens | $O(Nk)$ |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Coverage, not precision">
+Sparse attention never approximates a computed score; it misses dependencies outside the pattern entirely. Compare with low-rank methods like [Linformer](/transformers/long-context-attention/linformer/), which approximate every score but can blur rare, sharp ones.
+</Callout>
+
+<Callout variant="gotcha" title="Short sequences">
+Below a few thousand tokens, block-sparse overhead usually makes sparse attention slower than dense FlashAttention. Use it where $N$ is large.
+</Callout>

@@ -1,0 +1,145 @@
+---
+title: Full Fine-Tuning (When It Is Worth It)
+description: Updating every weight of a pretrained model — what it is, when it is justified over prompting, RAG or PEFT, what it costs in memory and compute, and how it compares with LoRA in what it learns and forgets.
+tags: [fine-tuning, training]
+level: intermediate
+prerequisites: [pretraining/systems/training-memory-budget, pretraining/objectives/causal-language-modeling]
+related: [fine-tuning/foundations/catastrophic-forgetting, fine-tuning/peft/peft-overview, fine-tuning/peft/lora, fine-tuning/foundations/fine-tuning-decision-framework]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "Full fine-tuning trains **all** parameters on task or instruction data: the same mechanics as pretraining, with far less data and a 10–100× lower learning rate."
+  - "Justified when a confirmed capability gap needs a **large** behaviour change, cheaper options (prompting, RAG, PEFT) have been ruled out, and there is enough high-quality data and compute."
+  - "Memory is the same as pretraining the model: ≈ 16 bytes/param (112 GB for 7B) plus activations, so multi-GPU with FSDP/ZeRO, versus ~14 GB + adapters for LoRA."
+  - "Compared with LoRA, full fine-tuning **learns more and forgets more** (Biderman et al. 2024): it wins on large domain shifts (code, maths continued pretraining), LoRA wins on narrow adjustments and on preserving general skills."
+  - "Main risk: catastrophic forgetting; mitigate with low LR, few epochs, early stopping on general benchmarks, and replaying general data."
+key_formulas:
+  - label: Training state memory
+    tex: 'M\approx16\,\text{bytes}\times N_{\text{params}}\ (+\text{activations})'
+quick_gotchas:
+  - "Full fine-tuning on a small dataset overfits within a few epochs; watch validation loss."
+  - "Every full fine-tune produces a full-size checkpoint per task; serving many variants is expensive."
+coverage:
+  covered: [definition, motivation, cost, tradeoffs, failure-modes, interview]
+  added: [math, visual, production]
+  thin: [code]
+sources:
+  - LLM_Training/Chapter_07/lesson_02.md § 1–2, § 5
+  - Fine_Tuning/3_PEFT_Methods/Lesson_3_1.md § The Problem You Hit on Day One
+references:
+  - title: Biderman et al. (2024). LoRA Learns Less and Forgets Less
+    url: https://arxiv.org/abs/2405.09673
+  - title: Howard & Ruder (2018). Universal Language Model Fine-tuning for Text Classification (ULMFiT)
+    url: https://arxiv.org/abs/1801.06146
+practice:
+  recall:
+    - q: When is full fine-tuning justified?
+      a: "When diagnosis confirms a real capability gap that prompting, schema fixes, RAG and PEFT cannot close; when the required behaviour change is large (style overhaul, new domain, new skill); and when you have enough high-quality data and the compute to train all weights."
+    - q: Why does full fine-tuning a 7B model need about as much memory as pretraining it?
+      a: "Memory scales with the number of trained parameters, not the dataset size: every parameter needs BF16 weights, gradients, FP32 master weights and two Adam moments (~16 bytes) → ~112 GB plus activations, regardless of how few tokens you train on."
+  grill:
+    - q: Full fine-tuning or LoRA for teaching a model a new programming language's ecosystem from 20B tokens?
+      a: "Full fine-tuning (or continued pretraining). Biderman et al. found LoRA substantially underperforms full fine-tuning on large-scale continued pretraining for code and maths, because the needed weight changes are high-rank. For a narrow instruction-following adjustment with a few thousand examples, LoRA would match it at a fraction of the cost and forget less."
+  runit:
+    - prompt: "Model-state memory (GB) for full fine-tuning a 13B model with mixed-precision Adam (16 bytes/param)."
+      code: |
+        for n in (1.3e9, 7e9, 13e9, 70e9):
+            print(f"{n/1e9:5.1f}B params: full FT state {16*n/1e9:7.0f} GB  vs  frozen bf16 weights {2*n/1e9:5.0f} GB")
+        print(round(16 * 13e9 / 1e9))
+      answer: 208
+      tolerance: 1
+      explain: "16 × 13 × 10⁹ = 208 GB before activations: more than two 80 GB GPUs even with perfect sharding. That is why a single A100 cannot full-fine-tune a 13B model, while LoRA needs the 26 GB of frozen weights plus small adapter states."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 7 lesson 2 (§1–2, §5) and the PEFT lesson's opening; corrected 18 bytes/param → 16 (126 → 112 GB); added the 'learns more, forgets more' evidence and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A pretrained model almost does what you need: right knowledge, wrong behaviour, or right behaviour in the wrong domain. The most direct fix is to keep training it on your data, updating every weight. You set up the loop, press run, and get an out-of-memory error: training needs around 112 GB for a model that runs in 14 GB.
+
+## The key idea
+
+**Full fine-tuning** continues training all parameters on task or instruction data. Nothing is frozen and nothing is added. It is the most powerful adaptation (the whole network can change) and the most expensive and risky one, so it should be chosen deliberately, not by default.
+
+## How it works
+
+Mechanically it is [causal-LM training](/pretraining/objectives/causal-language-modeling/) again (or a task loss), with differences:
+
+| | Pretraining | Full fine-tuning |
+| --- | --- | --- |
+| Data | Trillions of raw tokens | Thousands to billions of task/instruction tokens |
+| Learning rate | ~1e-4 – 1e-3 | 10–100× lower (~1e-6 – 2e-5) |
+| Epochs | < 1 | 1–3 (overfitting is the main risk) |
+| Memory | ≈ 16 bytes/param | **Same** ≈ 16 bytes/param |
+
+### When it is justified
+
+1. Diagnosis confirms a real **capability gap** ([decision framework](/fine-tuning/foundations/fine-tuning-decision-framework/)), and prompting, schema fixes and RAG have been ruled out.
+2. The change needed is **large**: a substantial style or behaviour overhaul, a new domain or language, not a narrow skill.
+3. You have **enough high-quality data and compute**. With little data, full fine-tuning overfits and forgets.
+
+For a narrow, well-defined adjustment, [PEFT](/fine-tuning/peft/peft-overview/) ([LoRA](/fine-tuning/peft/lora/)) usually matches it at a fraction of the cost and with less [forgetting](/fine-tuning/foundations/catastrophic-forgetting/).
+
+### Cost
+
+<Calculator
+	client:visible
+	title="Full fine-tuning vs LoRA memory (model state only)"
+	inputs={[
+		{ id: 'P', label: 'Parameters (billions)', min: 0.5, max: 405, value: 7, log: true },
+		{ id: 'f', label: 'LoRA trainable fraction (%)', min: 0.01, max: 5, value: 0.5, log: true },
+	]}
+	outputs={[
+		{ label: 'Full fine-tuning (16 B/param)', expr: 'P*1e9*16', format: 'bytes', main: true },
+		{ label: 'LoRA: frozen bf16 weights + 16 B per trainable param', expr: 'P*1e9*2 + P*1e9*f/100*16', format: 'bytes' },
+		{ label: 'QLoRA: 4-bit weights (~0.5 B/param) + adapters', expr: 'P*1e9*0.55 + P*1e9*f/100*16', format: 'bytes' },
+	]}
+	caption="Activations come on top for all three. 7B: full FT ≈ 112 GB (multi-GPU with FSDP), LoRA ≈ 15 GB, QLoRA ≈ 4.4 GB — the difference between a cluster and one GPU."
+/>
+
+<Callout variant="corrected" title="16 bytes per parameter, not 18" source="Training memory budget page; Rajbhandari et al. (2020)">
+My lesson uses 18 bytes/param (≈ 126 GB for 7B), while my PEFT lesson's opening quotes 112 GB. 18 bytes assumes FP32 gradients; the standard mixed-precision accounting with BF16 gradients is 16 bytes (112 GB). Either way it is the same order as pretraining, which is the lesson's point.
+</Callout>
+
+## A worked example: learns more, forgets more
+
+<Added>
+Biderman et al. (2024) compared LoRA and full fine-tuning of LLaMA-2-7B on code and maths, both as instruction fine-tuning (~100K examples) and continued pretraining (~10–20B tokens):
+
+- **Learning:** full fine-tuning was clearly better at the target task, especially in continued pretraining; the weight changes it made had a rank 10–100× higher than typical LoRA ranks.
+- **Forgetting:** LoRA preserved the source-domain abilities (general language, commonsense) better, behaving like a stronger regulariser than dropout or weight decay.
+
+Rule of thumb: large domain shifts with lots of data → full fine-tuning; narrow behaviour changes with limited data → LoRA.
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Renovating a whole house versus adding a room. Renovation can transform everything, but you might knock down a wall that held up something you needed.
+</TabItem>
+<TabItem label="🏭 Production">
+Use FSDP/ZeRO-3 + activation checkpointing + BF16 for 7–70B. Keep one full checkpoint per variant (costly to store and serve; many LoRA adapters can share one base model). Always run a general-capability regression suite after training.
+</TabItem>
+<TabItem label="🎤 Interview">
+"Full FT or LoRA?" Name the deciding factors: size of the behaviour change, data volume, compute, forgetting tolerance, and how many variants you must serve.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Defaulting to full fine-tuning">
+Choosing full fine-tuning without comparing against PEFT (and prompting/RAG) is a common, costly overreach: more compute, more forgetting, larger artefacts, often no better results on narrow tasks.
+</Callout>
+
+<Callout variant="gotcha" title="Small data, many epochs">
+A few thousand examples over 5+ epochs at a pretraining-like LR memorises the data and erodes general skills. Low LR, 1–3 epochs, early stopping.
+</Callout>

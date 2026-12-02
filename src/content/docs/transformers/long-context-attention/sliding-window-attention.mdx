@@ -1,0 +1,217 @@
+---
+title: Sliding-Window Attention and the Rolling KV Cache
+description: Let each token attend only to the last W tokens — linear cost, a fixed-size rolling KV cache, chunked prefill — and how stacking layers or mixing in global layers recovers long-range information (Mistral, Gemma 2/3, gpt-oss).
+tags: [transformers, attention, long-context, inference]
+level: intermediate
+prerequisites: [transformers/attention/attention-masking, transformers/efficient-attention/kv-cache]
+related: [transformers/long-context-attention/longformer, transformers/long-context-attention/sparse-attention, transformers/long-context-attention/attention-sinks, transformers/position/alibi]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "Each token attends only to the most recent $W$ tokens (a banded causal mask): attention cost $O(N\\cdot W)$ instead of $O(N^2)$."
+  - "Information still travels further through depth: layer $k$ can draw on up to $k\\cdot W$ tokens back (Mistral 7B: 32 × 4,096 ≈ 131K), but only indirectly and lossily."
+  - "**Rolling buffer:** the cache needs only $W$ slots; token $i$ goes to slot $i \\bmod W$, overwriting the token that just left the window. 8× less cache at 32K tokens with $W$ = 4,096."
+  - "Long prompts are prefilled in **chunks** of $W$, attending to the chunk plus the cache."
+  - "Modern use: interleave local and global layers (Gemma 2 1:1, Gemma 3 5:1 with $W$ = 1,024; gpt-oss alternates 128-token windows with full attention)."
+key_formulas:
+  - label: Sliding-window causal mask
+    tex: '\text{allowed}(i,j)\iff i-W<j\le i'
+  - label: Attention cost per layer
+    tex: 'O(N\cdot W\cdot d)'
+  - label: Rolling buffer slot
+    tex: '\mathrm{slot}(i)=i\bmod W'
+quick_gotchas:
+  - "Window conventions differ by one (W tokens including self vs W previous plus self)."
+  - "RoPE must be applied before writing to the rolling buffer; slot order is not position order."
+  - "The k·W receptive field is a theoretical upper bound; precise recall of far tokens is poor."
+coverage:
+  covered: [definition, motivation, math, cost, tradeoffs, failure-modes, interview]
+  added: [visual, code, production]
+  thin: []
+sources:
+  - llm_basic/06_llm_architecture_comparision.ipynb § Sliding Window Attention and Rolling Buffer KV Cache (Parts 1–3, how they work together, limitations)
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_2_2.md § Sliding Window Attention (Mistral)
+  - re/Attention_and_Position/linear_time_complexity/04_lesson.md § 2 Sliding window attention
+references:
+  - title: Jiang et al. (2023). Mistral 7B
+    url: https://arxiv.org/abs/2310.06825
+  - title: Gemma Team (2024). Gemma 2 — Improving Open Language Models at a Practical Size
+    url: https://arxiv.org/abs/2408.00118
+  - title: Gemma Team (2025). Gemma 3 Technical Report
+    url: https://arxiv.org/abs/2503.19786
+  - title: Child et al. (2019). Generating Long Sequences with Sparse Transformers
+    url: https://arxiv.org/abs/1904.10509
+practice:
+  recall:
+    - q: What does sliding-window attention change, and what does it cost?
+      a: "Each query attends only to keys within the last W positions (a banded causal mask). Attention compute drops from O(N²d) to O(N·W·d) per layer and the KV cache needs only W entries per layer."
+    - q: How does information from beyond the window reach a token?
+      a: "Through depth: at layer 1 a token mixes W neighbours; at layer 2 those neighbours already contain their own W neighbours, so after k layers information can come from up to k·W tokens back. Mistral 7B: 32 × 4,096 ≈ 131K tokens. The information is compressed along the way, so this is an upper bound."
+    - q: How does the rolling buffer cache work?
+      a: "Allocate W slots per layer. Store token i's key and value in slot i mod W. Once i ≥ W, each new token overwrites the oldest one, which has just left the window and will never be attended again. Memory stays fixed at W."
+  grill:
+    - q: Why don't most frontier models use pure sliding-window attention?
+      a: "Every layer has a hard cut-off, so precise retrieval of a token far outside the window depends on lossy relaying through layers. Models that need long-context recall either interleave full-attention layers (Gemma 2/3, gpt-oss) or drop SWA entirely (Mistral-7B-v0.2 removed it when moving to 32K context)."
+    - q: How do RoPE and the rolling buffer interact?
+      a: "Keys are rotated by their true position before being written, so their slot order does not matter: the dot product with a new query still depends on the true offset. The mask/ordering logic must use true positions, not slot indices."
+  runit:
+    - prompt: "Mistral 7B: W = 4,096, 32 layers, 8 KV heads × 128, BF16. How many times smaller is the rolling-buffer cache than a full cache at 32,768 tokens?"
+      code: |
+        W, L, kv, d, b = 4096, 32, 8, 128, 2
+        per_token = 2 * L * kv * d * b
+        for N in (4096, 8192, 32768, 131072):
+            full = per_token * N
+            rolling = per_token * min(N, W)
+            print(f"N={N:6d}: full {full/2**30:5.2f} GiB, rolling {rolling/2**30:4.2f} GiB, {full/rolling:.0f}x")
+        print(32768 // W)
+      answer: 8
+      tolerance: 0.001
+      explain: "The rolling cache stops growing at 4,096 tokens (0.5 GiB); a full cache at 32,768 tokens is 4 GiB: 8× smaller, the figure in the Mistral paper. At 8K it is 2×."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the notebook's three-part SWA section with the KV-cache lesson and the Longformer lesson's window section; resolved the window off-by-one; added interleaved local/global designs, a mask explorer and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import Stepper from '../../../../components/Stepper.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Full causal attention lets every token attend to every earlier token. At $N=32{,}000$ that is over a billion scores per layer, and the [KV cache](/transformers/efficient-attention/kv-cache/) grows forever. Yet most of what a token needs comes from nearby text, the last few sentences, not from tokens thousands of positions back.
+
+## The key idea
+
+Restrict each token to a **window** of the most recent $W$ tokens. Attention per layer becomes linear in $N$, and the cache only needs to hold $W$ tokens. Long-range information is not thrown away entirely: it can still travel **through the layers**.
+
+## How it works
+
+### The banded mask
+
+$$
+\text{allowed}(i,j)\iff i-W<j\le i
+$$
+
+<MaskGrid
+	client:visible
+	title="Causal vs sliding-window masks"
+	n={12}
+	w={4}
+	wLabel="Window W"
+	presets={[
+		{ label: 'Full causal', expr: 'j <= i', note: 'Every earlier token is visible: O(N²).' },
+		{ label: 'Sliding window', expr: 'j <= i && i - j < w', note: 'A band of width W along the diagonal: O(N·W).' },
+		{ label: 'Interleaved: a global layer', expr: 'j <= i', note: 'Gemma 2/3 and gpt-oss alternate window layers with full layers like this one.' },
+	]}
+	caption="Rows are queries, columns keys. The band is the same causal mask with an extra left boundary, applied with −∞ before the softmax."
+/>
+
+<Callout variant="conflict" title="W tokens or W + 1?">
+My notebook writes the window as positions $[i-W,\,i]$ ($W+1$ tokens) but its $W=2$ mask example shows only 2 tokens per row (self plus one). Both conventions exist: Mistral's reference code allows $j\ge i-W$, while Hugging Face's implementation allows $j>i-W$. The difference is one token; it matters only when reproducing a model exactly, so check the implementation you load.
+</Callout>
+
+### Receptive field through depth
+
+Layer 1 mixes $W$ neighbours. At layer 2 those neighbours already contain information from their own windows, so a token can be influenced by tokens up to $2W$ back; after $k$ layers, up to $kW$:
+
+$$
+h^{(k)}_i\ \text{depends on tokens }[\,i-kW,\ i\,]
+$$
+
+For Mistral 7B ($W=4{,}096$, 32 layers) the theoretical span is about **131K tokens**. The paper notes that "tokens outside the sliding window still influence next word prediction". But the information is compressed and re-mixed at every hop, so exact token-level details from far back are not preserved; the **effective** range is much shorter.
+
+### Rolling buffer KV cache
+
+With a window of $W$, keys and values older than $W$ positions are never needed again. Store token $i$ in slot $i\bmod W$:
+
+<Stepper
+	title="Rolling buffer with W = 4"
+	steps={[
+		{ title: 'Filling', body: 'Tokens 0–3 go to slots 0–3. The cache is now full: [t0, t1, t2, t3].' },
+		{ title: 'Token 4', body: 'Slot 4 mod 4 = 0: t4 overwrites t0, which has just left the window. Cache [t4, t1, t2, t3].' },
+		{ title: 'Token 5', body: 'Slot 1: t5 overwrites t1. Cache [t4, t5, t2, t3]. The cache never grows past 4 entries.' },
+		{ title: 'Order does not matter', body: 'Keys were rotated with RoPE at their true positions before being written, so scores still depend on the true offsets even though slot order ≠ position order.' },
+	]}
+/>
+
+SWA and the rolling buffer are a pair: SWA alone would keep a growing cache of useless entries; a rolling buffer without SWA would discard keys that attention still needs. The Mistral paper reports **8× less cache memory** at 32K tokens with $W=4{,}096$ (and 2× at 8K) with no change in output.
+
+<Calculator
+	client:visible
+	title="Full vs rolling KV cache"
+	inputs={[
+		{ id: 'N', label: 'Sequence length N', min: 1024, max: 1048576, value: 32768, log: true },
+		{ id: 'W', label: 'Window W', min: 128, max: 32768, value: 4096, log: true },
+		{ id: 'L', label: 'Layers', min: 1, max: 128, value: 32 },
+		{ id: 'kv', label: 'KV heads × head dim', min: 64, max: 16384, value: 1024, log: true },
+	]}
+	outputs={[
+		{ label: 'Full cache (BF16)', expr: '2*L*kv*N*2', format: 'bytes' },
+		{ label: 'Rolling cache (BF16)', expr: '2*L*kv*min(N, W)*2', format: 'bytes', main: true },
+		{ label: 'Saving', expr: 'N / min(N, W)', format: 'x' },
+	]}
+	caption="Mistral 7B defaults (8 KV heads × 128 = 1,024). Saving = N / W once N exceeds the window."
+/>
+
+### Prefill and chunking
+
+The prompt is known in advance, so it is processed in one pass to fill the cache (prefill). If the prompt is longer than $W$, it is split into **chunks** of size $W$: each chunk attends to itself (causally) and to the cache left by the previous chunk, then updates the cache. Memory stays $O(W)$ however long the prompt is.
+
+## A worked example
+
+Mistral 7B, a 32,768-token document:
+
+- Full attention would compute ~537M causal scores per head per layer; SWA computes about $32{,}768\times4{,}096\approx134$M.
+- The KV cache stops at 4,096 tokens: 0.5 GiB instead of 4 GiB.
+- A fact in the first paragraph can influence the last token only by being relayed through about eight windows across the layers, so verbatim recall of it is unreliable.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Reading a long book while only being allowed to look at the last page, but taking notes as you go. Each layer's "notes" summarise its window, and later layers read notes that summarise earlier notes. You keep the gist of chapter 1, not its exact sentences.
+</TabItem>
+<TabItem label="💾 Cost">
+Compute $O(NWd)$ per layer, cache $O(W)$ per layer. FlashAttention skips the masked tiles, so the speed-up is real: the Mistral paper reports 2× at 16K tokens with $W=4{,}096$.
+</TabItem>
+<TabItem label="🏭 Production">
+<Added>
+- **Mistral-7B-v0.1** used pure SWA; **v0.2** removed it (32K context, RoPE base $10^6$).
+- **Gemma 2** alternates local (4,096-token window) and global layers 1:1; **Gemma 3** uses 5 local layers (window 1,024) per global layer, cutting KV memory at 128K context.
+- **gpt-oss** alternates 128-token banded windows with full-attention layers.
+- vLLM and FlashAttention support sliding windows natively; mixed local/global models get per-layer cache sizes.
+</Added>
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How can SWA see beyond its window?"** Through depth: $k$ layers reach $kW$ tokens, lossily. **"Rolling buffer?"** Cache slot $i\bmod W$; old entries are overwritten exactly when they leave the window. **"Why interleave global layers?"** To restore direct long-range access while keeping most layers cheap.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Full causal | Sliding window | Local + global interleave | [Longformer](/transformers/long-context-attention/longformer/) |
+| --- | --- | --- | --- | --- |
+| Compute per layer | $O(N^2)$ | $O(NW)$ | Mix | $O(N(W+g))$ |
+| Cache | $O(N)$ | $O(W)$ | $O(N)$ on global layers only | — (encoder) |
+| Direct long-range access | Yes | No | On global layers | Via global tokens |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Hard cut-off per layer">
+A token more than $W$ back cannot be attended directly at that layer. Tasks that need exact retrieval ("what was the order number on page 1?") degrade, even though perplexity looks fine.
+</Callout>
+
+<Callout variant="gotcha" title="One window for every head">
+All heads and layers share the same $W$. Some heads would benefit from a wider view; Longformer's dilation and global tokens, or interleaved global layers, address this.
+</Callout>
+
+<Callout variant="gotcha" title="Circular cache and other optimisations">
+Because slot order is not sequence order, features that assume a contiguous cache (speculative decoding, prefix sharing) need extra index logic.
+</Callout>

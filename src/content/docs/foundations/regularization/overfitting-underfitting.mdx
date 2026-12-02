@@ -1,0 +1,186 @@
+---
+title: Overfitting and Underfitting
+description: How to tell memorisation, under-training and a genuine capacity ceiling apart from the shape of the loss curves — and which fix each one needs.
+tags: [regularization, debugging, fine-tuning]
+level: beginner
+prerequisites: [foundations/regularization/bias-variance]
+related: [foundations/regularization/early-stopping, foundations/regularization/dropout, fine-tuning/diagnostics/fine-tuning-triage, debugging/data/data-leakage, debugging/data/label-noise]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 5
+tldr:
+  - "**Overfitting:** train and validation improve together, then validation flattens or rises while training keeps improving. Judge the **shape over time**, not one gap."
+  - "A gap present **from the start** is usually leakage or a mismatched validation set, not overfitting."
+  - "**Underfitting:** both losses high and close. First check if loss was still falling when training stopped (under-training) before blaming capacity."
+  - "**Capacity limit:** a bigger model lowers *training* loss on the same recipe. Label noise does not move with capacity — use that to tell them apart."
+  - "Fine-tuning fixes: fewer epochs, lower LoRA rank, dropout, mix in general data, early stopping on the best checkpoint."
+key_formulas:
+  - label: Generalisation gap
+    tex: '\text{gap}(t)=\mathcal L_{val}(t)-\mathcal L_{train}(t)'
+quick_gotchas:
+  - "Do not call every train/validation gap overfitting; look at when it appears."
+  - "Do not conclude 'model too small' before training longer and checking the learning rate."
+  - "A training loss floor that does not drop with a bigger model points to label noise, not capacity."
+coverage:
+  covered: [definition, intuition, failure-modes, tradeoffs, interview, production]
+  added: [visual, motivation]
+  thin: [code, math]
+sources:
+  - Issues_and_Debugging/04_regularization.md § D1 Overfitting, § D2 Underfitting
+  - Issues_and_Debugging/03_architecture.md § C5 Insufficient model capacity, § C6 Over-parameterization without regularization
+  - Fine_Tuning/8_Model_Evaluation/Lesson_8_5.md § Failure mode 1 — Overfitting
+  - re/Regularization/Chapter_1.md § 1 Diagnosing bias vs variance, § 8 Which regularization when
+references:
+  - title: Goodfellow, Bengio & Courville (2016). Deep Learning, ch. 5.2 Capacity, overfitting and underfitting
+    url: https://www.deeplearningbook.org/contents/ml.html
+practice:
+  recall:
+    - q: What curve shape confirms classic overfitting?
+      a: "Training and validation loss both fall early; later validation flattens or rises while training keeps falling, so the gap grows over time."
+    - q: Both training and validation loss are high and close. What is the cheapest first check?
+      a: "Whether loss was still decreasing when training stopped. Train longer (and check the learning rate) with everything else fixed. If loss keeps dropping, it was under-training, not a capacity limit."
+    - q: How do you distinguish a capacity limit from label noise when training loss has a high floor?
+      a: "Train a clearly larger model with the same data and recipe. If training loss drops meaningfully, capacity was the limit. If it does not move, contradictory labels are setting the floor."
+    - q: Name four fixes for overfitting in a LoRA fine-tune.
+      a: "Fewer epochs (often 1–3), lower LoRA rank or fewer target modules, add lora_dropout, mix in general-purpose data, and early-stop on the best validation checkpoint."
+  grill:
+    - q: "The validation loss is worse than training loss from the very first evaluation. Overfitting?"
+      a: "Probably not. Overfitting develops over training. A gap from the start points to a validation set that differs from training (harder, different distribution) or to leakage making training look easy. Check data before adding regularisation."
+  breakit:
+    - title: Chat fine-tune parrots its training data
+      symptoms: "A LoRA fine-tune (r = 64, all linear layers) on 800 examples for 8 epochs reaches very low training loss. Validation loss bottomed at epoch 2. The model now reproduces training responses almost verbatim and handles new prompts poorly."
+      postmortem: "Overfitting from too many epochs and too much adapter capacity for 800 examples. Fixes: 1–3 epochs with early stopping on the best checkpoint, lower rank (8–16) or fewer target modules, lora_dropout 0.05–0.1, and mix in general instruction data. Track validation loss and a generation-based eval, not a fixed epoch count."
+      root_cause: Too many epochs and too high LoRA capacity for a small dataset.
+changelog:
+  - date: 2026-12-02
+    summary: Merged debugging sections D1, D2, C5, C6, the fine-tuning overfitting lesson and the regularization diagnosis table; added an interactive triage tree.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+"The model isn't generalising" can mean four different things, and each needs a different fix: the model is **memorising** (overfitting), it **hasn't been trained enough** (under-training), it is **too small** for the task (capacity), or the **data** is the problem (leakage, a mismatched validation set, noisy labels). They can look alike from a distance. Getting the diagnosis wrong means adding regularisation to a model that needed to train longer, or buying a bigger model when the labels were contradictory.
+
+## The key idea
+
+Read the **two curves together, over time**. The *shape* of the training and validation losses, and how they respond to one controlled change, separates the four causes. Each failure has a cheap confirming experiment; run it before changing the architecture.
+
+## How it works
+
+### Overfitting
+
+The model has enough capacity and training time to fit the idiosyncrasies and noise of the training set rather than only the transferable pattern.
+
+- **Symptoms:** training loss keeps improving while validation loss flattens or rises, with the gap **widening as training continues**. Outputs suspiciously close to training examples, sometimes verbatim. Good on look-alike inputs, poor on genuinely new ones.
+- **Confirming experiment:** plot both curves. True overfitting shows them improving *together* first, then diverging. A gap at a single point in time can have other causes.
+- **Fixes:** [early stopping](/foundations/regularization/early-stopping/); regularisation ([dropout](/foundations/regularization/dropout/), [weight decay](/foundations/optimization/adamw/), augmentation); more or more diverse data; less capacity.
+
+<FunctionPlot
+	client:visible
+	integerX
+	title="Three curve shapes"
+	x={[0, 40]}
+	y={[0, 3]}
+	xLabel="training steps (×100)"
+	yLabel="loss"
+	curves={[
+		{ label: 'Overfit: train', expr: '0.2 + 2.5*exp(-x/7)' },
+		{ label: 'Overfit: val', expr: '0.7 + 2.0*exp(-x/7) + (x > 12 ? 0.03*(x-12) : 0)' },
+		{ label: 'Under-trained: train', expr: '1.0 + 1.8*exp(-x/25)', dash: true, hidden: true },
+		{ label: 'Under-trained: val', expr: '1.1 + 1.8*exp(-x/25)', dash: true, hidden: true },
+		{ label: 'Leak / mismatch: val', expr: '1.5 + 1.2*exp(-x/7)', dash: true, hidden: true },
+	]}
+	caption="Overfitting: the curves agree early, then split. Under-training (turn on the dashed pair): both high and close and still falling at the end. A validation set that differs from training: a gap from the very first point that never closes."
+/>
+
+<Callout variant="gotcha" title="Calling every gap overfitting">
+If the gap is present from the first evaluation, check for [data leakage](/debugging/data/data-leakage/) or a validation set that does not match training ([distribution shift](/debugging/data/distribution-shift/)) before regularising.
+</Callout>
+
+### Underfitting and under-training
+
+Both training and validation performance are poor, with no meaningful gap. This can come from the **training process** (too short, too weak a learning rate) or from a genuine **capacity** ceiling.
+
+- **Symptoms:** both losses high and similar; often the loss was still visibly falling when training stopped.
+- **Confirming experiment:** the cheapest check of all: train meaningfully longer (and check the learning rate) with everything else fixed. If loss keeps falling, it was under-training.
+- **Fixes:** train longer, tune the learning rate and schedule ([LR schedules](/foundations/optimization/learning-rate-schedules/)); only then consider capacity.
+
+### A genuine capacity limit
+
+The architecture is too small to represent the function even under ideal training.
+
+- **Symptoms:** *training* loss itself plateaus high (the model cannot even fit its own data), validation tracks it closely.
+- **Confirming experiment:** train a clearly larger model from the same family on identical data and recipe. If **training** loss drops meaningfully, capacity was the bottleneck.
+- **Distinguish from label noise:** contradictory labels create a floor that **does not move** with more capacity; a capacity limit does move. Run both checks ([label noise](/debugging/data/label-noise/)).
+
+### Too much capacity for the data
+
+The flip side: far more capacity than the data supports, with no regularisation, so the model memorises. The curves look like overfitting. The question is which lever is best: **add regularisation or data** to keep the capacity, or **use a smaller model**. Training a smaller version on identical data and seeing validation improve confirms the larger model was spending its capacity on memorisation.
+
+### Interactive triage
+
+<DecisionTree
+	title="What is wrong with my model?"
+	start="q1"
+	nodes={[
+		{ id: 'q1', q: 'Is training loss itself low?', options: [{ label: 'Yes, low', next: 'q2' }, { label: 'No, high', next: 'q4' }] },
+		{ id: 'q2', q: 'Is validation loss much worse than training?', options: [{ label: 'Yes', next: 'q3' }, { label: 'No, both good', result: 'fine' }] },
+		{ id: 'q3', q: 'When did the gap appear?', options: [{ label: 'It grew later in training', result: 'overfit' }, { label: 'It was there from the start', result: 'leak' }] },
+		{ id: 'q4', q: 'Was training loss still falling when training stopped?', options: [{ label: 'Yes', result: 'undertrained' }, { label: 'No, it plateaued', next: 'q5' }] },
+		{ id: 'q5', q: 'Does a clearly larger model (same data and recipe) reach lower training loss?', options: [{ label: 'Yes', result: 'capacity' }, { label: 'No', result: 'noise' }, { label: 'Not tried yet', result: 'checklr' }] },
+	]}
+	results={[
+		{ id: 'fine', title: 'Healthy', body: 'Train and validation agree and are low. Check the test set and production-like evaluations before celebrating.' },
+		{ id: 'overfit', title: 'Overfitting', body: 'Early-stop on the best checkpoint; add dropout or weight decay; get more or more diverse data; reduce capacity (for LoRA: fewer epochs, lower rank, mix in general data).', href: '/foundations/regularization/early-stopping/' },
+		{ id: 'leak', title: 'Data problem, not overfitting', body: 'A gap from the start suggests leakage or a validation set unlike the training data. Check for duplicates across splits and compare the distributions.', href: '/debugging/data/data-leakage/' },
+		{ id: 'undertrained', title: 'Under-trained', body: 'Train longer with everything else fixed, and check the learning rate is not too low. Do not conclude a capacity problem yet.', href: '/foundations/optimization/learning-rate-schedules/' },
+		{ id: 'capacity', title: 'Capacity-limited', body: 'Increase width or depth (or use a larger pretrained model), watching that data volume still supports it.' },
+		{ id: 'noise', title: 'Probably label noise', body: 'A floor that does not move with capacity is typical of contradictory labels. Audit samples with high loss and inspect label agreement.', href: '/debugging/data/label-noise/' },
+		{ id: 'checklr', title: 'Check the optimiser first', body: 'Before scaling the model, run a cheap 3-learning-rate trial; a too-low LR mimics a capacity limit. Then try the larger model.', href: '/foundations/optimization/learning-rate-schedules/' },
+	]}
+/>
+
+## A worked example
+
+A LoRA fine-tune of a chat model: rank 64 on all linear layers, 800 examples, 8 epochs. Training loss falls to 0.3; validation loss is best at epoch 2 (1.05) and climbs to 1.4 by epoch 8. Outputs repeat training answers verbatim. This is the overfitting shape (curves agreed early, then diverged), with root causes my fine-tuning notes list: too many epochs and too much adapter capacity for the data. Fix: 1–3 epochs with early stopping, rank 8–16, `lora_dropout` 0.05–0.1, and mix in general instruction data at 1:1 or 1:2.
+
+| Fix | When |
+| --- | --- |
+| Fewer epochs | Validation rises after epoch 1–2 |
+| Lower LoRA rank / fewer targets | High rank on a small dataset |
+| More dropout | Gap grows despite few epochs |
+| Mix in general data | Template overfitting, forgetting |
+| Early stopping | Always: keep the best checkpoint |
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Overfitting is a student who memorised the practice exam; under-training is a student who stopped studying halfway through the book; a capacity limit is a student asked to do calculus with only arithmetic; label noise is an answer key full of mistakes, which no amount of studying fixes.
+</TabItem>
+<TabItem label="🏭 Production">
+- Always keep a validation split drawn like the production data, and log train and validation loss on the same plot.
+- For LLM fine-tuning, add generation-based evaluations; loss alone misses format and behaviour problems.
+- Regularisation by recipe: Transformers use AdamW weight decay plus early stopping (dropout often 0 in pretraining); CNNs use weight decay plus BatchNorm plus early stopping; small datasets need stronger dropout and weight decay.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How do you handle overfitting in a fine-tuning run?"** Detect it from the train/validation divergence over time; the usual causes are too many epochs or too much adapter capacity for the data; fix by reducing epochs, lowering rank, adding dropout, mixing in general data, and early-stopping on the best checkpoint rather than a fixed epoch count.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Blaming the architecture for under-training">
+"The model isn't strong enough" is often really "training stopped too early" or "the learning rate was too low". Train longer and run a short LR check first.
+</Callout>
+
+<Callout variant="gotcha" title="Blaming label noise for a capacity limit, or the reverse">
+Only the larger-model experiment separates them: capacity limits move with a bigger model, noisy labels do not.
+</Callout>

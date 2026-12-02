@@ -19,15 +19,15 @@ tldr:
   - "Always feed raw logits to `CrossEntropyLoss` / `BCEWithLogitsLoss`; they use the stable log-sum-exp internally. `NLLLoss` expects log-probabilities."
 key_formulas:
   - label: Cross-entropy and its decomposition
-    tex: H(P,Q)=-\sum_x P(x)\log Q(x)=H(P)+D_{KL}(P\Vert Q)
+    tex: 'H(P,Q)=-\sum_x P(x)\log Q(x)=H(P)+D_{KL}(P\Vert Q)'
   - label: Binary cross-entropy (stable form on logit z)
-    tex: \mathrm{BCE}(z,y)=\max(z,0)-zy+\log\!\big(1+e^{-|z|}\big)
+    tex: '\mathrm{BCE}(z,y)=\max(z,0)-zy+\log\!\big(1+e^{-|z|}\big)'
   - label: Gradient with respect to logits
-    tex: \frac{\partial\mathcal L}{\partial z}=\hat y-y
+    tex: '\frac{\partial\mathcal L}{\partial z}=\hat y-y'
 quick_gotchas:
-  - Never apply softmax (or sigmoid) before CrossEntropyLoss (or BCEWithLogitsLoss).
-  - NLLLoss expects log-probabilities, not probabilities; feeding probabilities trains silently and badly.
-  - Softmax CE assumes exactly one correct class. For multi-label use per-class sigmoid + BCE.
+  - "Never apply softmax (or sigmoid) before CrossEntropyLoss (or BCEWithLogitsLoss)."
+  - "NLLLoss expects log-probabilities, not probabilities; feeding probabilities trains silently and badly."
+  - "Softmax CE assumes exactly one correct class. For multi-label use per-class sigmoid + BCE."
 coverage:
   covered: [definition, math, intuition, code, tradeoffs, interview, failure-modes]
   added: [visual, motivation, cost, production]

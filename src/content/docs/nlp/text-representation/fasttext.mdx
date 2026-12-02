@@ -1,0 +1,160 @@
+---
+title: FastText
+description: Word vectors built from character n-grams, so unseen words, misspellings and rich morphology still get sensible embeddings.
+tags: [nlp, embeddings, multilingual]
+level: intermediate
+prerequisites: [nlp/text-representation/word2vec]
+related: [nlp/tokenization/subword-tokenization, nlp/text-representation/glove]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 4
+tldr:
+  - "Word2Vec and GloVe give one vector per vocabulary word; unseen words, typos and rare inflections get nothing."
+  - "**FastText** represents a word as the **sum** (the library averages) of vectors for its character n-grams (n = 3–6) plus the whole word, with `<` `>` boundary markers."
+  - "'where' → <wh, whe, her, ere, re>, …, <where> — 15 pieces including the full word."
+  - "Training is skip-gram with negative sampling; gradients flow to every n-gram of the target, so 'ing' is shared across running, eating, jumping."
+  - "Unseen words get a vector from their known n-grams — essential for morphologically rich languages (Turkish, Finnish)."
+key_formulas:
+  - label: FastText word vector
+    tex: 'v_w=\sum_{g\in G_w}z_g'
+quick_gotchas:
+  - "The n-gram vectors are hashed into a fixed number of buckets (2M by default), so unrelated n-grams can share a vector."
+  - "A string with no known n-grams still gets a (meaningless) vector; FastText never refuses, so check for garbage inputs."
+coverage:
+  covered: [definition, motivation, code, tradeoffs, interview]
+  added: [math, visual, cost, failure-modes]
+  thin: [production]
+sources:
+  - llm_basic/03_glove_fasttext.ipynb § 2 FastText, § 3 Q3, Q4
+references:
+  - title: Bojanowski et al. (2017). Enriching Word Vectors with Subword Information
+    url: https://arxiv.org/abs/1607.04606
+  - title: Joulin et al. (2017). Bag of Tricks for Efficient Text Classification (fastText classifier)
+    url: https://arxiv.org/abs/1607.01759
+practice:
+  recall:
+    - q: How does FastText build a word's vector?
+      a: "Add boundary markers (<word>), extract all character n-grams with n = 3–6 plus the whole word, look up a vector for each n-gram, and sum them."
+    - q: How does FastText handle a word it never saw in training?
+      a: "It decomposes the word into character n-grams, looks up the ones that were learned (e.g. from related words), and sums them. 'runners' shares most n-grams with 'runner', so it gets a similar vector."
+    - q: Why are the < and > markers needed?
+      a: "They distinguish prefixes and suffixes from the same characters in the middle of a word: '<he' (word start), 'he>' (word end) and the full word '<he>' are different units from an internal 'he'."
+  grill:
+    - q: Why does FastText matter more for Turkish or Finnish than for English?
+      a: "Agglutinative languages build many word forms from one root by attaching suffixes (Turkish 'ev' house → 'evde', 'evlerde', 'evlerinizden'). Most forms are rare or unseen, so per-word vectors fail; subword vectors share the root and the suffixes across forms."
+  runit:
+    - prompt: "How many distinct units (character 3- to 6-grams plus the whole word, with < > markers) does FastText use for the word 'where'?"
+      code: |
+        def ngrams(word, mn=3, mx=6):
+            w = f"<{word}>"
+            grams = {w}
+            for n in range(mn, mx + 1):
+                grams |= {w[i:i + n] for i in range(len(w) - n + 1)}
+            return grams
+        g = ngrams("where")
+        print(sorted(g))
+        print(len(g))
+      answer: 15
+      tolerance: 0.001
+      explain: "'<where>' has 7 characters: 5 trigrams, 4 four-grams, 3 five-grams and 2 six-grams = 14, plus the whole word '<where>' = 15."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the FastText section of the notebook; corrected the n-gram listing; resolved sum vs average; added hashing buckets and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Word2Vec](/nlp/text-representation/word2vec/) and [GloVe](/nlp/text-representation/glove/) assign one vector to each vocabulary word. Anything else has no representation:
+
+- **new words:** "COVID", "selfie", unknown to a 2010 Wikipedia model;
+- **morphological variants:** "running", "runner", "runs" each need their own vector and their own training data;
+- **misspellings:** "recieve";
+- **jargon and names** from specialised domains.
+
+Words also have internal structure ("un-happi-ness") that per-word vectors ignore.
+
+## The key idea
+
+Represent a word by its **pieces**: character n-grams. Learn a vector for every n-gram, and make the word's vector the **sum** of its n-gram vectors. Words that share pieces share vectors, and any string, even one never seen before, can be built from the pieces it contains.
+
+## How it works
+
+### Decomposing a word
+
+Add boundary markers, `<where>`, then take all character n-grams for $n=3$ to $6$, plus the whole word:
+
+<Stepper
+	title="Character n-grams of “where”"
+	steps={[
+		{ title: 'Add markers', body: '`<where>`: the markers make prefixes and suffixes distinct, so `<he` (start of a word), `he>` (end) and `<he>` (the whole word "he") are different from an internal "he".' },
+		{ title: '3-grams', body: '`<wh` `whe` `her` `ere` `re>`' },
+		{ title: '4-grams', body: '`<whe` `wher` `here` `ere>`' },
+		{ title: '5- and 6-grams', body: '`<wher` `where` `here>` and `<where` `where>`' },
+		{ title: 'Plus the word, then sum', body: 'Add the whole word `<where>`: 15 units in total. $v_{where}=\\sum_g z_g$, the sum of their 15 vectors.' },
+	]}
+/>
+
+<Callout variant="corrected" title="Two n-grams were missing their end marker" source="Bojanowski et al. (2017); verified in Python">
+My notebook listed `ere` among the 4-grams and `here` among the 5-grams of "where". With the boundary markers they are `ere>` and `here>`; the corrected lists are above (15 units including the whole word).
+</Callout>
+
+<Callout variant="conflict" title="Sum or average of the n-gram vectors?">
+My notebook writes the word vector as the **average** of its n-gram vectors; the FastText paper defines it as the **sum**. Both are in use: the paper's formula is a sum, while the official implementation (as I understand its code) divides by the number of n-grams. Averaging only rescales the vector, so directions and cosine similarities are the same either way. This page writes the paper's sum.
+</Callout>
+
+### Training
+
+Same skip-gram with negative sampling as Word2Vec, except the target word's vector is the sum of its n-gram vectors, and the gradient flows back to **every** n-gram. Common patterns get trained by many words: the `ing>` vector is updated by running, eating and jumping.
+
+### Unseen words
+
+For a word never seen in training, such as "unhappiness" when only "unhappy" occurred: decompose it, look up whichever n-grams exist (`<un`, `unh`, `hap`, `app`, `ness`, …), and sum them. Misspellings like "runnning" share most n-grams with "running", so they land close to it.
+
+<Added>
+**Hashing.** Storing a vector for every possible n-gram would explode memory, so FastText hashes n-grams into a fixed number of buckets (2 million by default). Some unrelated n-grams collide and share a vector; with millions of buckets this costs little quality.
+</Added>
+
+## A worked example
+
+"runner" and "runners" share the units `<ru`, `run`, `unn`, `nne`, `ner`, `<run`, `runn`, `unne`, `nner`, … Only a handful of units differ (`ers`, `rs>`, `ners`, …). Their summed vectors are therefore very close even if "runners" never appeared in training, which is exactly the robustness Word2Vec lacks.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Learning words the way you guess them in a foreign language: you may never have seen "unreadable", but you know "un-", "read" and "-able", so you can guess what it means.
+</TabItem>
+<TabItem label="💾 Cost">
+A vocabulary of $V$ words plus 2M n-gram buckets, each with $d$ dimensions: for $d=300$ that is about 2.4 GB of n-gram vectors in FP32 on top of the word vectors. Each lookup sums about 10–20 vectors, so training and inference are a little slower than Word2Vec.
+</TabItem>
+<TabItem label="🏭 Production">
+- Pretrained FastText vectors exist for 157 languages (Common Crawl + Wikipedia).
+- The same library includes a very fast linear text classifier (fastText classification), still a strong baseline for language ID and simple categorisation.
+- For modern NLP, subword *tokenizers* ([BPE, WordPiece, Unigram](/nlp/tokenization/subword-tokenization/)) with contextual models solve the same out-of-vocabulary problem at the input level.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How does FastText handle OOV words?"** It represents words as the sum of character n-gram vectors (3–6, with boundary markers). An unseen word is decomposed into n-grams and its known n-gram vectors are summed, so morphological variants and typos get sensible vectors.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Word2Vec | GloVe | FastText |
+| --- | --- | --- | --- |
+| Out-of-vocabulary words | No vector | No vector | Built from n-grams |
+| Morphology | Separate vectors | Separate vectors | Shared subwords |
+| Misspellings | Fail | Fail | Close to the correct word |
+| Model size | $V\times d$ | $V\times d$ | $V\times d$ + buckets × $d$ |
+| Best for | General English | General English | Morphologically rich languages, noisy or domain text |
+
+<Callout variant="gotcha" title="Every string gets a vector">
+FastText never says "unknown": random character strings, IDs or another script still get a vector from whatever n-grams overlap, which can be meaningless. Filter or flag such inputs.
+</Callout>

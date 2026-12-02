@@ -1,0 +1,194 @@
+---
+title: Hyperparameter Search (Grid, Random, Bayesian, Hyperband/ASHA, PBT)
+description: Ways to search hyperparameter space — why random beats grid, how Bayesian optimisation picks the next trial, successive halving in Hyperband and ASHA, population-based training — with an honest comparison of what is actually used for LLMs.
+tags: [hyperparameters, optimization, experimentation]
+level: intermediate
+prerequisites: [pretraining/hyperparameters/pretraining-hyperparameters]
+related: [pretraining/hyperparameters/tuning-workflow, pretraining/hyperparameters/mu-p]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "**Grid** costs $k^d$ runs and wastes them when only a few hyperparameters matter. **Random** search gives every run a new value of every hyperparameter, so it covers the important ones far better (Bergstra & Bengio 2012)."
+  - "**Bayesian optimisation** fits a surrogate (e.g. a Gaussian process) to finished trials and picks the next point with an acquisition function (e.g. expected improvement) balancing exploitation and exploration. Sample-efficient, but mostly sequential."
+  - "**Hyperband / ASHA** run many configs briefly and promote the best: with η = 3, 27 configs → 9 → 3 → 1 at 1, 3, 9, 27 units of budget. ASHA promotes asynchronously."
+  - "**PBT** trains a population in parallel; weak members copy strong members' weights and perturb their hyperparameters mid-run, discovering schedules."
+  - "In LLM practice the search space is shrunk to ~1–2 dimensions (LR; LR + β for DPO), so a small parallel grid is the norm."
+key_formulas:
+  - label: Grid cost
+    tex: '\text{runs}=k^{d}'
+  - label: Expected improvement
+    tex: '\mathrm{EI}(x)=\mathbb E\big[\max(0,\,f^\star-f(x))\big]'
+  - label: Successive halving
+    tex: 'n_r=\frac{n}{\eta^{\,r}},\qquad b_r=b\,\eta^{\,r}'
+quick_gotchas:
+  - "Sample learning rates log-uniformly, not uniformly."
+  - "Early stopping methods assume early loss ranks configs like final loss; schedules with long warmup or different decay lengths break that."
+  - "Select on a validation metric, report on a separate test set."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, interview]
+  added: [visual, cost, failure-modes, production]
+  thin: []
+sources:
+  - LLM_Training/Chapter_04/lesson_03.md (all)
+  - LLM_Training/Chapter_10/lesson_01.md (all)
+references:
+  - title: Bergstra & Bengio (2012). Random Search for Hyper-Parameter Optimization
+    url: https://www.jmlr.org/papers/v13/bergstra12a.html
+  - title: Snoek, Larochelle & Adams (2012). Practical Bayesian Optimization of Machine Learning Algorithms
+    url: https://arxiv.org/abs/1206.2944
+  - title: Li et al. (2018). Hyperband — A Novel Bandit-Based Approach to Hyperparameter Optimization
+    url: https://arxiv.org/abs/1603.06560
+  - title: Li et al. (2020). A System for Massively Parallel Hyperparameter Tuning (ASHA)
+    url: https://arxiv.org/abs/1810.05934
+  - title: Jaderberg et al. (2017). Population Based Training of Neural Networks
+    url: https://arxiv.org/abs/1711.09846
+practice:
+  recall:
+    - q: Why does random search beat grid search at the same budget?
+      a: "If only one or two hyperparameters matter (low effective dimensionality), a k^d grid tests only k distinct values of the important one, repeating them across the unimportant dimensions. Random search gives every run a fresh value of every hyperparameter, so n runs explore n distinct values of the important one."
+    - q: What does the acquisition function in Bayesian optimisation balance?
+      a: "Exploitation (points the surrogate predicts to be good) and exploration (points where it is uncertain). Expected improvement scores a point by the expected amount it beats the best result so far, so high uncertainty can make a mediocre-mean point attractive."
+    - q: Describe successive halving with η = 3 and 27 configurations.
+      a: "Train 27 configs for 1 unit, keep the best 9; train those to 3 units, keep 3; train to 9 units, keep 1; train it to 27 units. Each round spends about 27 units, 108 in total, versus 729 to train all 27 fully. Hyperband runs several such brackets with different n/budget trade-offs; ASHA promotes asynchronously."
+    - q: What makes PBT different from the others?
+      a: "Hyperparameters change during a single run: a population trains in parallel, and periodically weak members copy a strong member's weights (exploit) and perturb its hyperparameters (explore). It can discover schedules for any hyperparameter, but needs the whole population running at once."
+  grill:
+    - q: You have 2 hyperparameters, 5 values each, and a large cluster. Which method?
+      a: "A 25-point grid run in parallel. Bayesian optimisation's sample efficiency barely matters in 2-D with 25 points, and its sequential nature wastes the cluster; random search is equivalent. Exhaustive coverage is also easy to interpret."
+    - q: You can afford 15 runs of a moderately expensive model. Which method?
+      a: "Bayesian optimisation (or a few rounds of it in small parallel batches) if several dimensions are uncertain, since each trial informs the next; if only the LR matters, a 5-point log-spaced sweep plus refinement around the best is simpler and just as good."
+  runit:
+    - prompt: "9 runs, 2 hyperparameters, only the first matters. How many distinct values of the important one does a 3 × 3 grid test, and how many does random search test (expected)? Enter the random-search count."
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        grid = [(lr, wd) for lr in (1e-4, 3e-4, 1e-3) for wd in (0.0, 0.1, 0.3)]
+        rand = [(10 ** rng.uniform(-4, -3), rng.uniform(0, 0.3)) for _ in range(9)]
+        print("grid distinct LRs:", len({lr for lr, _ in grid}))
+        print("random distinct LRs:", len({round(lr, 12) for lr, _ in rand}))
+        print(len({round(lr, 12) for lr, _ in rand}))
+      answer: 9
+      tolerance: 0.001
+      explain: "The grid tests only 3 learning rates (each repeated with 3 irrelevant weight decays); random search tests 9 different learning rates with the same budget."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 4 lesson 3 and chapter 10 lesson 1; added the successive-halving budget arithmetic, expected-improvement formula, a grid-vs-random simulation and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A few [hyperparameters](/pretraining/hyperparameters/pretraining-hyperparameters/) decide whether a run succeeds, and the best values depend on the model and data. Trying values costs a training run each. How do you find good values with as few runs as possible?
+
+## The key idea
+
+The methods improve on each other along two axes: **which** points to try (grid → random → Bayesian) and **how long** to run each (all to completion → stop bad ones early → change hyperparameters during training).
+
+<Mermaid
+	client:visible
+	caption="Each method fixes a limitation of the previous one."
+	chart={`flowchart LR
+    G["Grid<br/>k^d combinations"] -->|"wastes runs on unimportant dims"| R["Random<br/>new value per run"]
+    R -->|"ignores finished results"| B["Bayesian optimisation<br/>surrogate + acquisition"]
+    B -->|"runs everything to completion"| H["Hyperband / ASHA<br/>kill bad runs early"]
+    H -->|"one fixed config per run"| P["PBT<br/>mutate during training"]`}
+/>
+
+## How it works
+
+### Grid search
+
+Pick $k$ values per hyperparameter and try all $k^d$ combinations. Simple and parallel, but if only one of $d$ dimensions matters, $k^d$ runs give only $k$ distinct experiments on it.
+
+### Random search
+
+Sample each hyperparameter independently from a distribution: **log-uniform** for learning rates (good values span orders of magnitude), uniform for things like dropout. Every run tests new values of everything, so with low effective dimensionality random search finds good values with far fewer runs (Bergstra & Bengio 2012).
+
+```python
+import math, random
+def sample():
+    return {"lr": math.exp(random.uniform(math.log(1e-5), math.log(1e-2))),   # log-uniform
+            "weight_decay": random.uniform(0.0, 0.3)}
+```
+
+### Bayesian optimisation
+
+Fit a **surrogate** model (commonly a Gaussian process, or tree-based TPE) of hyperparameters → validation loss from finished trials, then choose the next trial by maximising an **acquisition function**. Expected improvement,
+
+$$
+\mathrm{EI}(x)=\mathbb E\big[\max(0,\ f^\star-f(x))\big],
+$$
+
+rewards points likely to beat the best loss so far $f^\star$, either because the predicted mean is good (exploit) or because uncertainty is high (explore). Strong when trials are expensive and dimensions few (≲ 10–20). Weakness: it is largely **sequential**, and in 1–2 dimensions a parallel grid is just as efficient.
+
+### Hyperband and ASHA
+
+Exploit the fact that early loss usually ranks configurations like final loss. **Successive halving** with rate η:
+
+<Stepper
+	title="One bracket, η = 3, 27 configurations"
+	steps={[
+		{ title: 'Rung 0', body: 'Train all 27 configs for 1 unit of budget (27 units). Keep the best 9.' },
+		{ title: 'Rung 1', body: 'Train the 9 survivors to 3 units (27 units). Keep the best 3.' },
+		{ title: 'Rung 2', body: 'Train the 3 to 9 units (27 units). Keep the best 1.' },
+		{ title: 'Rung 3', body: 'Train the winner to 27 units (27 units). Total ≈ 108 units, versus 729 to train all 27 fully.' },
+	]}
+/>
+
+**Hyperband** runs several brackets with different trade-offs between many-configs-short and few-configs-long, hedging against early loss being misleading. **ASHA** promotes a config to the next rung as soon as it ranks in the top $1/\eta$ of its rung, instead of waiting for the whole rung, so cluster workers never idle.
+
+### Population-based training (PBT)
+
+Every method above keeps one configuration fixed for a whole run. PBT trains a **population** in parallel and periodically:
+
+1. **evaluates** all members;
+2. **exploits**: the bottom fraction copy the weights and hyperparameters of a top member;
+3. **explores**: they perturb the copied hyperparameters (e.g. × 0.8 or × 1.2) and continue.
+
+The result is a hyperparameter **schedule** discovered during training (e.g. a high LR early, lower later). It needs the whole population running at once and infrastructure for checkpoint copying; it came from DeepMind's RL work and is rare for LLM pretraining.
+
+## A worked example: grid vs random
+
+Nine runs, two hyperparameters, only the learning rate matters. A 3 × 3 grid tests **3** learning rates, each repeated three times with an irrelevant weight decay. Random search with log-uniform sampling tests **9** different learning rates for the same cost, so it is much more likely to land near the optimum.
+
+## Comparison
+
+| Method | Sample efficiency | Parallelism | Complexity | Where you see it |
+| --- | --- | --- | --- | --- |
+| Grid | Low ($k^d$) | Perfect | Very low | Small 1–2-D spaces: the LLM norm |
+| Random | Low–moderate | Perfect | Very low | Slightly larger spaces |
+| Bayesian | High per trial | Poor (sequential) | Moderate–high | Classical ML, small models |
+| Hyperband/ASHA | Moderate–high | Good (async) | Moderate | Fine-tuning-scale searches, NAS |
+| PBT | High for schedules | Needs full population | High | RL, some vision |
+
+<Added>
+**What LLM teams actually do.** Published LLaMA-style replications sweep only the **learning rate**, over 4–6 log-spaced values at proxy scale; SFT sweeps the LR over 3–5 values; DPO sweeps LR and β. Everything else is inherited from published recipes. The real skill is shrinking the space, covered in the [tuning workflow](/pretraining/hyperparameters/tuning-workflow/), and making small-scale results transfer, covered by [μP](/pretraining/hyperparameters/mu-p/).
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Looking for the best spot to fish: grid = fish at fixed points on a lattice; random = spread out randomly; Bayesian = go where catches have been good or nobody has tried; Hyperband = try many spots briefly and stay longer where it bites; PBT = a fleet that keeps moving boats towards whoever is catching most.
+</TabItem>
+<TabItem label="🎤 Interview">
+Explain random > grid with effective dimensionality; Bayesian's exploit/explore via the acquisition function; successive halving arithmetic; PBT's mid-run mutation. Then say what LLM practice actually is: a tiny LR sweep at proxy scale.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Early stopping with mismatched schedules">
+If each trial uses a cosine schedule tied to its own total length, short-budget rungs see a different schedule from the final run and can mis-rank configs. Use schedules that are comparable across budgets (e.g. WSD with a short decay) when pruning early.
+</Callout>
+
+<Callout variant="gotcha" title="Overfitting the validation set">
+Hundreds of trials selected on the same validation set make its score optimistic. Keep a separate test set for the final report.
+</Callout>

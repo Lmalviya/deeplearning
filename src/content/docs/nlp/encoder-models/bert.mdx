@@ -1,0 +1,236 @@
+---
+title: BERT
+description: Bidirectional Encoder Representations from Transformers — an encoder-only Transformer pretrained by filling in masked words, the workhorse for classification and NER, and why its raw outputs make poor sentence embeddings.
+tags: [nlp, transformers, encoders]
+level: intermediate
+prerequisites: [nlp/tokenization/subword-tokenization]
+related: [nlp/encoder-models/sentence-bert, nlp/encoder-models/deberta, foundations/math/cosine-similarity-pitfalls]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 1
+tldr:
+  - "BERT is an **encoder-only** Transformer: every token attends to every other token, left and right (bidirectional), giving one contextual vector per token."
+  - "Input = token + segment + learned absolute position embeddings, summed. WordPiece vocabulary of 30,522; max 512 tokens."
+  - "Pretrained with **masked language modelling** (predict 15% hidden tokens) plus **next-sentence prediction**."
+  - "BERT-base: 12 layers, d = 768, 12 heads, ≈ 110M parameters. BERT-large: 24 layers, d = 1,024, 16 heads, ≈ 340M."
+  - "Great for fine-tuned classification, NER and QA; **bad as an off-the-shelf sentence embedder** ([CLS] and mean pooling without fine-tuning underperform averaged GloVe on similarity)."
+key_formulas:
+  - label: BERT input
+    tex: 'h_i^{(0)}=E_{\text{tok}}[x_i]+E_{\text{seg}}[s_i]+E_{\text{pos}}[i]'
+  - label: MLM loss (over masked positions M)
+    tex: '\mathcal L_{\text{MLM}}=-\frac{1}{|M|}\sum_{i\in M}\log p_\theta(x_i\mid \tilde x)'
+quick_gotchas:
+  - "BERT cannot generate text left-to-right; it is an encoder, not a language model you can sample from."
+  - "The [CLS] vector is only meaningful after fine-tuning on a task that trains it."
+  - "Inputs longer than 512 tokens must be truncated or chunked."
+coverage:
+  covered: [definition, motivation, failure-modes]
+  added: [math, visual, code, cost, tradeoffs, production, interview]
+  thin: []
+sources:
+  - llm_basic/05_bert_and_sbert.ipynb § BERT Model Architecture, § Problem in BERT Model (Problems 1–5)
+  - llm_basic/05_deBerta.ipynb § 1 BERT recap
+references:
+  - title: Devlin et al. (2019). BERT — Pre-training of Deep Bidirectional Transformers for Language Understanding
+    url: https://arxiv.org/abs/1810.04805
+  - title: Liu et al. (2019). RoBERTa — A Robustly Optimized BERT Pretraining Approach
+    url: https://arxiv.org/abs/1907.11692
+  - title: Reimers & Gurevych (2019). Sentence-BERT (Table 1, STS results for raw BERT embeddings)
+    url: https://arxiv.org/abs/1908.10084
+  - title: Ethayarajh (2019). How Contextual are Contextualized Word Representations? (anisotropy)
+    url: https://arxiv.org/abs/1909.00512
+practice:
+  recall:
+    - q: What does "bidirectional" mean in BERT?
+      a: "Self-attention has no causal mask, so each token's representation is computed from tokens on both its left and right. That is why BERT is pretrained by filling in masked tokens rather than predicting the next token."
+    - q: What three embeddings make up BERT's input?
+      a: "Token (WordPiece) embedding + segment embedding (sentence A or B) + learned absolute position embedding (positions 0–511), summed element-wise, then LayerNorm."
+    - q: How does BERT's masked language modelling choose and corrupt tokens?
+      a: "15% of token positions are selected. Of those, 80% are replaced by [MASK], 10% by a random token and 10% left unchanged; the model must predict the original token at every selected position. The 10/10 keeps the model from relying on seeing [MASK], which never appears at fine-tuning time."
+    - q: What are BERT-base's dimensions?
+      a: "12 layers, hidden size 768, 12 attention heads (64 dims each), feed-forward size 3,072, ≈ 110M parameters (109.5M counted)."
+  grill:
+    - q: Why is raw BERT a poor sentence embedder?
+      a: "Neither pretraining task (MLM, NSP) asks whether two sentences mean the same thing; [CLS] is trained only for NSP; and contextual embeddings are anisotropic, occupying a narrow cone so that random sentences have high cosine similarity. In the SBERT paper, raw [CLS] averaged 29.2 Spearman on STS tasks and mean pooling 54.8, below averaged GloVe at 61.3."
+    - q: Why can't you just use BERT as a cross-encoder for semantic search?
+      a: "A cross-encoder needs a full forward pass for every (query, document) pair, so searching 10,000 documents costs 10,000 passes per query, and finding the most similar pair among 10,000 sentences takes 49,995,000 passes (about 65 hours on a V100). There are no independent vectors to index."
+    - q: What did RoBERTa change, and what did it not change?
+      a: "More data and longer training, larger batches, dynamic masking, and dropping NSP, which turned out not to help. It kept BERT's architecture, including summed absolute position embeddings, which DeBERTa later revisited."
+  runit:
+    - prompt: "Count BERT-base's parameters (vocab 30,522, 512 positions, 2 segments, d = 768, FFN 3,072, 12 layers, pooler included). How many millions?"
+      code: |
+        d, ff, V, L = 768, 3072, 30522, 12
+        emb = V*d + 512*d + 2*d + 2*d                 # token, position, segment, LayerNorm
+        layer = 4*(d*d + d) + 2*d + (d*ff + ff) + (ff*d + d) + 2*d
+        pooler = d*d + d
+        total = emb + L*layer + pooler
+        print(f"embeddings {emb/1e6:.1f}M, per layer {layer/1e6:.2f}M, total {total/1e6:.1f}M")
+      answer: 109.5
+      tolerance: 0.2
+      explain: "Embeddings 23.8M (mostly the 30,522 × 768 token table), 7.09M per layer × 12 = 85.1M, pooler 0.6M: 109.5M, the '110M' in the paper."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the BERT problem cells of the SBERT notebook and the DeBERTa recap; added architecture, MLM recipe, parameter count, anisotropy numbers and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Word2Vec](/nlp/text-representation/word2vec/) and [GloVe](/nlp/text-representation/glove/) give "bank" the same vector in "river bank" and "bank loan". Meaning depends on context, and on context from **both** sides: in "He sat by the river bank", the clue ("river") comes before the word; in "the bank, which flooded, …" it comes after. Left-to-right language models only see one side.
+
+## The key idea
+
+<Added>
+Use a Transformer **encoder** with no causal mask, so every token attends to every other token in both directions, and pretrain it on a task that bidirectionality makes non-trivial: hide some words and predict them from all the rest. The result is one contextual vector per token, which a small head can be fine-tuned on top of for almost any understanding task.
+</Added>
+
+<MaskGrid
+	client:visible
+	title="Who can attend to whom"
+	n={8}
+	showW={false}
+	tokens={['[CLS]', 'he', 'sat', 'by', 'the', 'river', 'bank', '[SEP]']}
+	presets={[
+		{ label: 'BERT (bidirectional)', expr: 'true', note: 'Every token sees every token. "bank" (row) attends to "river" and to anything after it.' },
+		{ label: 'GPT (causal)', expr: 'j <= i', note: 'Each token sees only itself and earlier tokens. Needed for generation, but a token cannot use right context.' },
+	]}
+	caption="Rows are queries, columns keys. BERT's full grid is why it is good at understanding and cannot generate left-to-right."
+/>
+
+## How it works
+
+### Input
+
+Text is tokenised with [WordPiece](/nlp/tokenization/subword-tokenization/) (30,522 tokens), wrapped in special tokens, and embedded as the **sum** of three vectors:
+
+$$
+h_i^{(0)}=E_{\text{tok}}[x_i]+E_{\text{seg}}[s_i]+E_{\text{pos}}[i]
+$$
+
+- **Token embedding**: which WordPiece token it is.
+- **Segment embedding**: whether the token belongs to sentence A or B (for pair tasks).
+- **Position embedding**: a learned vector for absolute positions 0–511.
+
+`[CLS] the cat sat [SEP] it was tired [SEP]`: `[CLS]` starts every input; `[SEP]` ends each segment.
+
+My DeBERTa notes point out the cost of the sum: once "bank" and "position 5" are added together, attention cannot treat *what* a word is separately from *where* it is. [DeBERTa](/nlp/encoder-models/deberta/) keeps them apart.
+
+### The encoder stack
+
+| | BERT-base | BERT-large |
+| --- | --- | --- |
+| Layers | 12 | 24 |
+| Hidden size $d$ | 768 | 1,024 |
+| Heads | 12 (64 dims each) | 16 (64 dims each) |
+| Feed-forward size | 3,072 | 4,096 |
+| Parameters | ≈ 110M | ≈ 340M |
+
+Each layer is a standard Post-LN Transformer block: multi-head self-attention, then a GELU feed-forward network, each wrapped in a residual connection followed by LayerNorm.
+
+### Pretraining
+
+1. **Masked language modelling (MLM).** Pick 15% of positions. Replace 80% of them with `[MASK]`, 10% with a random token, and leave 10% unchanged. Predict the original token at every picked position with cross-entropy. The random/unchanged cases stop the model from assuming that only `[MASK]` positions matter, since `[MASK]` never appears during fine-tuning.
+2. **Next-sentence prediction (NSP).** Given segments A and B, predict from the `[CLS]` vector whether B really followed A (50%) or is a random sentence (50%). RoBERTa later showed that NSP does not help and dropped it.
+
+Training data: BooksCorpus + English Wikipedia (about 3.3B words).
+
+### Fine-tuning
+
+Add a small head and train everything for a few epochs: a linear layer on `[CLS]` for classification, a per-token layer for NER, and start/end pointers for extractive QA. This "pretrain, then fine-tune" recipe set the state of the art on GLUE and SQuAD in 2018–2019.
+
+<Calculator
+	client:visible
+	title="Where BERT's parameters live"
+	inputs={[
+		{ id: 'L', label: 'Layers', min: 2, max: 48, value: 12 },
+		{ id: 'd', label: 'Hidden size d', min: 128, max: 2048, step: 64, value: 768 },
+		{ id: 'V', label: 'Vocabulary', min: 5000, max: 250000, value: 30522, log: true },
+	]}
+	outputs={[
+		{ label: 'Embeddings (V + 512 + 2)·d', expr: '(V + 514)*d', format: 'params' },
+		{ label: 'Encoder layers ≈ 12·d²·L', expr: '12*d*d*L', format: 'params' },
+		{ label: 'Total', expr: '(V + 514)*d + 12*d*d*L + d*d', format: 'params', main: true },
+	]}
+	caption="With FFN size 4d, one layer is about 12d² parameters (4d² attention + 8d² feed-forward). For BERT-base the 30,522-token embedding table is a fifth of the model."
+/>
+
+## A worked example: why raw BERT embeddings disappoint
+
+My notes list five problems with using BERT directly for sentence similarity. They group into three:
+
+1. **The wrong training signal.** Neither MLM nor NSP ever asks "do these two sentences mean the same thing?". `[CLS]` is trained only for NSP. The notes' analogy: asking the class monitor to summarise a lecture when they were only trained to take attendance.
+2. **Anisotropy.** Contextual embeddings occupy a narrow cone, so even unrelated sentences have high cosine similarity: like telling apart 10,000 arrows that all point roughly north-east. See [cosine similarity pitfalls](/foundations/math/cosine-similarity-pitfalls/).
+3. **Cross-encoder cost.** BERT *can* judge similarity well if both sentences go in together (`[CLS] A [SEP] B [SEP]` → score). But then there are no standalone vectors to store or index: finding the most similar pair among 10,000 sentences needs $\binom{10{,}000}{2}=49{,}995{,}000$ forward passes, about 65 hours on a V100.
+
+<Added>
+The numbers, from the Sentence-BERT paper (average Spearman correlation over seven semantic textual similarity benchmarks, higher is better): averaged GloVe vectors **61.3**, BERT mean pooling **54.8**, BERT `[CLS]` **29.2**, SBERT **74.9**. A 2014 static model beats raw BERT. [Sentence-BERT](/nlp/encoder-models/sentence-bert/) fixes this with fine-tuning.
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+BERT is a fill-in-the-blank expert. Having solved billions of blanks using clues from both sides, its token vectors encode what each word means *here*, which is exactly what tagging and classification need.
+</TabItem>
+<TabItem label="💾 Cost">
+Attention is $O(n^2)$ in sequence length, which is why BERT caps inputs at 512 tokens. Inference is one forward pass per input (no autoregressive loop), so a 110M encoder is very cheap: thousands of short texts per second on one GPU.
+</TabItem>
+<TabItem label="🏭 Production">
+- Encoder models are still the right tool for classification, NER, reranking and embeddings where latency and cost matter. Prefer modern descendants: RoBERTa, [DeBERTa-v3](/nlp/encoder-models/deberta/), ModernBERT (8K context, RoPE), and for embeddings, sentence-transformer models.
+- Use the matching tokenizer (cased vs uncased models differ).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"BERT vs GPT?"** BERT is an encoder with bidirectional attention, pretrained with masked-token prediction, used for understanding tasks via fine-tuning. GPT is a decoder with causal attention, pretrained with next-token prediction, used for generation. BERT cannot generate text left-to-right; GPT cannot use right context.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+from transformers import AutoTokenizer, AutoModel
+import torch
+
+tok = AutoTokenizer.from_pretrained("bert-base-uncased")
+model = AutoModel.from_pretrained("bert-base-uncased")
+batch = tok(["He sat by the river bank.", "She went to the bank for a loan."],
+            return_tensors="pt", padding=True)
+with torch.no_grad():
+    out = model(**batch).last_hidden_state      # (2, seq_len, 768)
+
+def vec(i, word):
+    ids = batch["input_ids"][i].tolist()
+    return out[i, ids.index(tok.convert_tokens_to_ids(word))]
+
+print(out.shape)
+print(torch.cosine_similarity(vec(0, "bank"), vec(1, "bank"), dim=0))
+```
+
+Expected output: a shape of `torch.Size([2, 11, 768])` (the exact length depends on padding) and a cosine similarity for the two "bank" vectors that is clearly below 1, typically around 0.5–0.7, because each vector reflects its context. A static Word2Vec vector would give exactly 1.
+
+## Trade-offs and comparisons
+
+| | BERT (encoder) | GPT (decoder) |
+| --- | --- | --- |
+| Attention | Bidirectional | Causal |
+| Pretraining | Masked tokens (+ NSP) | Next token |
+| Output | Vector per token | Next-token distribution |
+| Best at | Classification, NER, QA extraction, embeddings (after fine-tuning) | Generation, in-context learning |
+| Typical size | 100M–1.5B | 1B–1T |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Using [CLS] without fine-tuning">
+Pretrained `[CLS]` encodes what NSP needed, not sentence meaning. For embeddings, use a model trained for them (Sentence-BERT and successors).
+</Callout>
+
+<Callout variant="gotcha" title="Silent truncation at 512 tokens">
+Tokenizers truncate long inputs when `truncation=True`; the end of a long document simply disappears. Chunk long texts, or use a long-context encoder.
+</Callout>

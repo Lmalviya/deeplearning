@@ -1,0 +1,236 @@
+---
+title: DeepSeek Sparse Attention (NSA, DSA, Lightning Indexer)
+description: Content-aware sparse attention that is trained with the model — NSA's compressed, selected and sliding-window branches, and DSA's FP8 lightning indexer with top-k token selection in DeepSeek-V3.2 — plus the Hadamard trick that makes 8-bit scoring accurate.
+tags: [transformers, attention, long-context, deepseek]
+level: advanced
+prerequisites: [transformers/long-context-attention/sparse-attention, transformers/efficient-attention/multi-head-latent-attention]
+related: [transformers/long-context-attention/sliding-window-attention, transformers/efficient-attention/flash-attention, transformers/efficient-attention/kv-cache]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 4
+tldr:
+  - "Static sparse patterns cannot know which distant tokens matter. DeepSeek's methods **select** keys from the content with a cheap scorer, trained together with the model."
+  - "**NSA** (Feb 2025): three branches per query — compressed blocks (coarse global), top-n selected blocks (fine, chosen by the compressed scores), and a sliding window — mixed by learned sigmoid gates; trained sparse from the start."
+  - "**DSA** (DeepSeek-V3.2, Sep 2025): a **lightning indexer** scores every past token with a few ReLU heads in FP8, $I_{t,s}=\\sum_jw_{t,j}\\,\\mathrm{ReLU}(q^I_{t,j}\\cdot k^I_s)$, and main attention runs on the top 2,048 tokens only."
+  - "DSA training: a dense warm-up trains only the indexer to match the main attention (KL), then sparse training updates everything."
+  - "A Hadamard rotation before 8-bit quantisation spreads outlier dimensions so low-precision scores stay accurate."
+key_formulas:
+  - label: Lightning indexer score
+    tex: 'I_{t,s}=\sum_{j=1}^{H^I}w_{t,j}\,\mathrm{ReLU}\big(q^I_{t,j}\cdot k^I_s\big)'
+  - label: DSA attention over selected tokens
+    tex: 'u_t=\mathrm{Attn}\big(h_t,\ \{c_s : I_{t,s}\in\mathrm{Top\text{-}k}(I_{t,:})\}\big)'
+  - label: NSA output
+    tex: 'o_t=\sum_{c\in\{\mathrm{cmp},\mathrm{slc},\mathrm{win}\}}g^c_t\cdot\mathrm{Attn}\big(q_t,\tilde K^c_t,\tilde V^c_t\big)'
+quick_gotchas:
+  - "Top-k selection itself is not differentiable; the selector is trained through its own signal (NSA - compressed-attention scores; DSA - a KL loss)."
+  - "The indexer still touches every past token (O(N²) total), just with very cheap FP8 operations."
+  - "Selected sets must be shared across the heads of a group for efficient kernels."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, interview]
+  added: [visual, code, cost, production, failure-modes]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_3_3.md § The Gap, § DeepSeek Native Sparse Attention, § Quantization and Hadamard rotation, § NSA results, § NSA training, § Comparison
+  - llm_basic/04_attention.ipynb § From MLA to Sparse Attention (DSA), § Lightning Indexer, § Partial RoPE, § 8-bit quantisation, § Improving quantisation with rotation, § Training the Lightning Indexer
+references:
+  - title: Yuan et al. (2025). Native Sparse Attention — Hardware-Aligned and Natively Trainable Sparse Attention
+    url: https://arxiv.org/abs/2502.11089
+  - title: DeepSeek-AI (2025). DeepSeek-V3.2-Exp — Boosting Long-Context Efficiency with DeepSeek Sparse Attention
+    url: https://github.com/deepseek-ai/DeepSeek-V3.2-Exp
+  - title: Ashkboos et al. (2024). QuaRot — Outlier-Free 4-Bit Inference in Rotated LLMs
+    url: https://arxiv.org/abs/2404.00456
+practice:
+  recall:
+    - q: What are NSA's three branches?
+      a: "Compression: keys/values grouped into overlapping blocks and compressed by a learned MLP into one vector each (coarse view of the whole past). Selection: blocks ranked using the compression branch's attention scores; the top-n blocks are attended at full resolution. Sliding window: the most recent w tokens. A learned sigmoid gate per branch mixes the three outputs."
+    - q: How does DSA's lightning indexer work?
+      a: "For query token t and each past token s it computes I_{t,s} = Σ_j w_{t,j} ReLU(q^I_{t,j} · k^I_s) with a few small indexer heads (one shared key per token), in FP8. The top-k scoring tokens (k = 2,048 in V3.2) are the only keys the main MLA attention uses for that query."
+    - q: How was DSA trained?
+      a: "Starting from a dense DeepSeek-V3.1-Terminus checkpoint: (1) dense warm-up — freeze the model, train only the indexer so its distribution matches the main attention (sum over heads, L1-normalised) under a KL loss; (2) sparse training — switch to top-k selection, train the whole model with the LM loss and the indexer with KL on the selected tokens, with the indexer's inputs detached."
+  grill:
+    - q: The indexer still scores every past token. Why is DSA faster?
+      a: "The expensive part of attention is the main computation with 128 heads of wide MLA dimensions. The indexer has few heads, small dimensions and runs in FP8, so even though it is O(N²) its constant is tiny; the main attention drops from O(N²) to O(N·k) with k = 2,048. At 128K tokens the main attention touches 64× fewer keys."
+    - q: Why rotate with a Hadamard matrix before 8-bit quantisation?
+      a: "Query/key vectors have a few outlier dimensions; per-tensor 8-bit scales are set by them, so ordinary values lose resolution. A Hadamard matrix is orthogonal (dot products are unchanged) and mixes every coordinate into every output, spreading outliers evenly so the quantisation grid fits the data. It costs O(d log d) with the fast Walsh–Hadamard transform."
+    - q: How do NSA and DSA differ?
+      a: "NSA selects blocks using its compression branch and combines three branches with gates; it is trained sparse from scratch. DSA selects individual tokens with a separate FP8 indexer, uses only the selected tokens in the main attention, and is added to an already-trained dense model via a warm-up plus sparse continued training."
+  runit:
+    - prompt: "128-dim query and key vectors with two outlier dimensions (×40), quantised to 8 bits per vector. By what factor does a Hadamard rotation reduce the mean absolute error of the dot product? (1 decimal)"
+      code: |
+        import numpy as np
+        from scipy.linalg import hadamard
+        rng = np.random.default_rng(0)
+        d = 128
+        H = hadamard(d) / np.sqrt(d)                  # orthogonal: (Hq)·(Hk) = q·k
+
+        def quant(x, bits=8):
+            s = np.abs(x).max() / (2 ** (bits - 1) - 1)
+            return np.round(x / s) * s
+
+        plain, rotated = [], []
+        for _ in range(2000):
+            q, k = rng.normal(size=d), rng.normal(size=d)
+            q[[3, 77]] *= 40; k[[3, 77]] *= 40        # a few outlier dimensions
+            exact = q @ k
+            plain.append(abs(quant(q) @ quant(k) - exact))
+            rotated.append(abs(quant(H @ q) @ quant(H @ k) - exact))
+        print(f"plain {np.mean(plain):.3f}  hadamard {np.mean(rotated):.3f}")
+        print(round(np.mean(plain) / np.mean(rotated), 1))
+      answer: 4.1
+      tolerance: 0.3
+      explain: "Without rotation the 8-bit scale is set by the two outliers, so the 126 ordinary dimensions get only a few levels. After the Hadamard rotation the largest entry falls from ~10× the RMS to ~2×, the grid fits the data, and the dot-product error drops about 4×."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the NSA part of lesson 3.3 and the notebook's DSA/lightning-indexer sections; separated NSA from DSA (warm-up, Hadamard, selection details), corrected compression and differentiability claims, replaced unsourced speed figures with the papers' numbers.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Even with [MLA](/transformers/efficient-attention/multi-head-latent-attention/), every generated token attends to **all** previous tokens, so time per token keeps growing with context length. Static sparse patterns ([window, global, random](/transformers/long-context-attention/sparse-attention/)) are fixed before the input arrives: a decisive clause 50K tokens back is reached only by luck. And sparse methods bolted onto a dense model at inference time tend to lose quality, because the model never learned to work with them.
+
+## The key idea
+
+Let the model **choose** which past tokens each query should read, using a scorer cheap enough to run over the whole context, and train that choice together with the model so that attention is sparse natively rather than approximated afterwards.
+
+## How it works
+
+### NSA — Native Sparse Attention (Yuan et al., Feb 2025)
+
+Each query gets three views of the past, mixed by learned gates $g^c_t=\sigma(\text{MLP}(h_t))$:
+
+<Mermaid
+	client:visible
+	caption="NSA: three branches per query, combined by learned gates."
+	chart={`flowchart TD
+    Q["query q_t"] --> C["Compression<br/>blocks (length 32, stride 16) → learned MLP → 1 vector each<br/>coarse view of everything"]
+    Q --> S["Selection<br/>rank blocks (length 64) by the compression scores,<br/>keep the top-n, attend to their tokens exactly"]
+    Q --> W["Sliding window<br/>last 512 tokens"]
+    C --> G["gated sum Σ g_c · output_c"]
+    S --> G
+    W --> G`}
+/>
+
+- **Compression.** Consecutive keys/values are grouped into overlapping blocks and compressed into one vector per block by a **learned MLP** with intra-block positions: a cheap summary of the whole history.
+- **Selection.** The attention scores the query already computed against the compressed blocks indicate which regions matter; NSA keeps the top-$n$ selection blocks (16 in the paper, always including the first block and the local ones) and attends to their tokens at full resolution. Blocks are shared across the heads of a GQA group so the kernel can load contiguous memory.
+- **Sliding window.** The recent tokens, kept as a separate branch so local patterns do not dominate the other two.
+
+NSA is trained **sparse from the start** ("natively trainable"). On a 27B-parameter model it matched or beat full attention on general, long-context and reasoning benchmarks, with kernel speed-ups at 64K tokens of about 9× (forward), 6× (backward) and 11.6× (decoding) over FlashAttention-2.
+
+<Callout variant="corrected" title="How NSA compresses and selects" source="Yuan et al. (2025), §3.3">
+My lesson describes the compression branch as plain **mean pooling** over non-overlapping blocks, and selection as scoring a separate mean-pooled key per block with a "differentiable" top-k. In the paper, compression uses a **learnable MLP** over overlapping blocks, selection **reuses the compression branch's attention scores**, and the top-$n$ operation is not differentiable: the selector learns because the compression branch it relies on is trained through the gated output. The gate is a sigmoid per branch, not a softmax over the three.
+</Callout>
+
+### DSA — DeepSeek Sparse Attention (DeepSeek-V3.2, Sep 2025)
+
+DSA keeps MLA and adds a **lightning indexer** that picks individual tokens:
+
+$$
+I_{t,s}=\sum_{j=1}^{H^I}w_{t,j}\cdot\mathrm{ReLU}\big(q^I_{t,j}\cdot k^I_s\big)
+$$
+
+- A few small indexer heads $q^I_{t,j}$ per query, **one shared key** $k^I_s$ per past token, per-head weights $w_{t,j}$, and a ReLU (cheap, and only positive evidence counts).
+- Partial RoPE: position is applied to part of the indexer dimensions.
+- It runs in **FP8**: the indexer needs a ranking, not exact scores.
+- The main attention then uses only the **top-$k$ = 2,048** tokens for that query.
+
+Core attention cost drops from $O(N^2)$ to $O(N\cdot k)$. The indexer still scores all past tokens, but with so few, so small, 8-bit heads that it is a minor cost.
+
+**Training (from a dense V3.1-Terminus checkpoint at 128K context):**
+
+1. **Dense warm-up.** Freeze the model; train only the indexer for 1,000 steps (2.1B tokens) so that its distribution matches the main attention: sum the main attention over heads, L1-normalise it, and minimise the KL divergence to the indexer's softmax.
+2. **Sparse training.** Switch to top-$k$ selection and train everything for about 15,000 steps (944B tokens): the main model with the language-modelling loss, the indexer with KL on the selected tokens only, with the indexer's inputs detached from the main graph.
+
+The result matched V3.1-Terminus on benchmarks while making long-context prefill and decoding much cheaper.
+
+<Callout variant="corrected" title="NSA and DSA are different methods" source="Yuan et al. (2025); DeepSeek-V3.2-Exp report">
+My lesson presents one "DeepSeek NSA" with a two-stage dense-warm-up-then-sparse training recipe and Hadamard-rotated quantisation. Those two features belong to **DSA** in DeepSeek-V3.2 (Sep 2025), whose lightning indexer is warmed up on a dense model and runs in FP8 with a Hadamard rotation. **NSA** (Feb 2025) is a separate design that is trained sparse from scratch. My notebook's DSA section describes the indexer and the warm-up correctly.
+</Callout>
+
+<Callout variant="verify" title="'2–3× faster, 30–40% less memory'">
+Both my lesson (for NSA) and my notebook (for DSA) quote 2–3× speed-up and 30–40% memory reduction. I could not find these figures in either paper. NSA reports ~9× forward, 6× backward and 11.6× decoding kernel speed-ups at 64K; DSA is reported in terms of much lower per-token prefill and decoding cost at long context. Treat the 2–3× / 30–40% numbers as unverified.
+</Callout>
+
+### Making 8-bit scoring accurate: the Hadamard trick
+
+Low-bit formats struggle when a vector mixes a few huge entries with many small ones: the quantisation scale is set by the outlier, so ordinary entries get only a few levels or round to zero. My notebook's example $q=[100, 0.1, 0.05, 0.01]$ shows the problem: at 8 bits the three small entries all become 0.
+
+The fix is to rotate first. A normalised **Hadamard matrix** $H$ has entries $\pm1/\sqrt n$ and is orthogonal ($HH^\top=I$), so $(Hq)\cdot(Hk)=q\cdot k$: dot products are unchanged. Every output coordinate is a signed sum of all inputs, so a few large values are spread evenly over all dimensions. The fast Walsh–Hadamard transform costs $O(d\log d)$ with only additions and subtractions, cheaper than a random orthogonal matrix ($O(d^2)$), and in my notebook's comparison it gave the lowest and most stable error.
+
+Measured with 128-dimensional vectors that have two outlier dimensions: the largest entry falls from about **10×** the RMS to about **2×** after rotation, and the 8-bit dot-product error drops about **4×** (code in Practice).
+
+<Callout variant="corrected" title="The 4-dimensional example does not show the benefit" source="Verified in NumPy">
+Rotating my notebook's 4-D example gives $Hq\approx[50.08, 49.97, 50.02, 49.93]$; the entries now differ by less than one 8-bit step (≈ 0.39), so after rounding and rotating back the small components are still lost (max error 0.16 vs 0.10 without rotation). Spreading outliers pays off when there are many dimensions to spread them over, as in real 64–128-dim heads.
+</Callout>
+
+<Added>
+The same idea is the core of QuaRot and SpinQuant for 4-bit LLM inference and of FlashAttention-3's FP8 mode ("incoherent processing").
+</Added>
+
+<Calculator
+	client:visible
+	title="How much attention DSA skips"
+	inputs={[
+		{ id: 'N', label: 'Context length N', min: 2048, max: 1048576, value: 131072, log: true },
+		{ id: 'k', label: 'Selected tokens k', min: 256, max: 8192, value: 2048, log: true },
+	]}
+	outputs={[
+		{ label: 'Keys per query: dense', expr: 'N', format: 'int' },
+		{ label: 'Keys per query: DSA main attention', expr: 'min(N, k)', format: 'int' },
+		{ label: 'Reduction in main-attention work', expr: 'N / min(N, k)', format: 'x', main: true },
+	]}
+	caption="At 128K tokens the main attention reads 64× fewer keys per query; below 2,048 tokens DSA is effectively dense."
+/>
+
+## A worked example
+
+A query at position 100,000 in a 128K-token context with DSA:
+
+1. The indexer computes 100,000 FP8 scores $I_{t,s}$ with a few small heads.
+2. It keeps the 2,048 highest-scoring tokens; perhaps a definition at position 3,200, a table around 57,000 and the last few hundred tokens.
+3. MLA attention runs over just those 2,048 latents: about 49× less main-attention work than dense, and the fetched cache entries are the ones that matter for this query.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Instead of re-reading the whole book for every sentence you write, you keep a fast, rough index (the lightning indexer) and look up only the pages it points to. NSA adds a table of contents (compression) and the current page (window).
+</TabItem>
+<TabItem label="💾 Cost">
+NSA: compressed branch $O(N/\text{stride})$, selection $O(n\cdot64)$, window $O(512)$ keys per query. DSA: indexer $O(N)$ per query in FP8 with few heads; main attention $O(k)$. Both need custom kernels; selections are shared within GQA/MQA groups for contiguous memory access.
+</TabItem>
+<TabItem label="🏭 Production">
+- DeepSeek-V3.2(-Exp) uses DSA on top of MLA; inference code and kernels were released (vLLM and SGLang support it).
+- NSA's design informs later trainable-sparsity work; both show sparse attention can match dense quality when trained in, not bolted on.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How does DSA choose tokens?"** FP8 lightning indexer with ReLU heads and a shared key; top-2,048 tokens. **"How is it trained?"** Dense warm-up with KL to the main attention, then sparse training. **"Why Hadamard?"** Orthogonal, spreads outliers, keeps dot products, $O(d\log d)$.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Static sparse (BigBird) | NSA | DSA |
+| --- | --- | --- | --- |
+| Selection | Fixed pattern | Blocks, by compressed-attention scores | Tokens, by FP8 indexer |
+| Long-range | Random/global links | Compressed + selected blocks | Top-k tokens |
+| Training | Sparse | Sparse from scratch | Dense warm-up → sparse |
+| Quality vs dense | Lower on hard retrieval | ≈ or better (paper) | ≈ (V3.2 vs V3.1) |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Missed tokens">
+Selection is a heuristic: a token whose indexer (or block) score is low but whose true attention would be high is skipped. NSA's window and compressed branches and DSA's generous $k$ reduce, but do not remove, this risk.
+</Callout>
+
+<Callout variant="gotcha" title="Short contexts">
+With $k=2{,}048$, sequences shorter than that gain nothing from DSA, and the indexer is pure overhead. The benefits appear at tens of thousands of tokens.
+</Callout>

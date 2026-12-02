@@ -1,0 +1,230 @@
+---
+title: Linear Attention (Kernel Trick and the RNN View)
+description: Replace softmax's exp(q·k) with a feature-map dot product φ(q)·φ(k) so matrix associativity turns O(N²) attention into O(N), and causal attention into an RNN with a fixed-size state — what it costs in quality, and its comeback in gated hybrids.
+tags: [transformers, attention, long-context, efficiency]
+level: advanced
+prerequisites: [transformers/attention/scaled-dot-product-attention]
+related: [transformers/long-context-attention/performer, transformers/long-context-attention/linformer, transformers/long-context-attention/sparse-attention, transformers/efficient-attention/kv-cache]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 6
+tldr:
+  - "Attention is a weighted average $\\sum_j\\mathrm{sim}(q_i,k_j)v_j/\\sum_j\\mathrm{sim}(q_i,k_j)$; softmax uses $\\mathrm{sim}=e^{q\\cdot k/\\sqrt d}$."
+  - "Choose $\\mathrm{sim}(q,k)=\\phi(q)^\\top\\phi(k)$ with a non-negative feature map. Then $(\\phi(Q)\\phi(K)^\\top)V=\\phi(Q)(\\phi(K)^\\top V)$: no $N\\times N$ matrix, cost $O(N d^2)$."
+  - "Causal version = an **RNN**: $S_i=S_{i-1}+\\phi(k_i)v_i^\\top$, $z_i=z_{i-1}+\\phi(k_i)$, $o_i=\\phi(q_i)^\\top S_i/\\phi(q_i)^\\top z_i$: constant memory and $O(1)$ work per generated token."
+  - "Katharopoulos et al. used $\\phi=\\mathrm{elu}+1$: up to 4,000× faster autoregressive generation; equal quality on image generation, worse on speech recognition."
+  - "Exact softmax needs an infinite feature map, so linear attention is a different kernel. Weak at precise recall; revived with gating/delta rules (Mamba-2, Gated DeltaNet) in hybrids with a few full-attention layers."
+key_formulas:
+  - label: Generalised attention
+    tex: 'o_i=\frac{\sum_j\mathrm{sim}(q_i,k_j)\,v_j}{\sum_j\mathrm{sim}(q_i,k_j)}'
+  - label: Kernelised, reordered
+    tex: 'o_i=\frac{\phi(q_i)^\top\big(\sum_j\phi(k_j)v_j^\top\big)}{\phi(q_i)^\top\sum_j\phi(k_j)}'
+  - label: Causal recurrence
+    tex: 'S_i=S_{i-1}+\phi(k_i)v_i^\top,\quad z_i=z_{i-1}+\phi(k_i),\quad o_i=\frac{\phi(q_i)^\top S_i}{\phi(q_i)^\top z_i}'
+quick_gotchas:
+  - "φ must be non-negative, or the normaliser can approach zero or flip sign."
+  - "The state is d×d per head however long the sequence is; it cannot store everything, so exact retrieval suffers."
+  - "Training the causal form in parallel needs chunked algorithms; a naive cumulative sum of outer products is memory-hungry."
+coverage:
+  covered: [definition, motivation, math, cost, tradeoffs, interview]
+  added: [visual, code, production, failure-modes]
+  thin: []
+sources:
+  - re/Attention_and_Position/linear_time_complexity/01_lesson.md (all)
+references:
+  - title: Katharopoulos, Vyas, Pappas & Fleuret (2020). Transformers are RNNs — Fast Autoregressive Transformers with Linear Attention
+    url: https://arxiv.org/abs/2006.16236
+  - title: Tsai et al. (2019). Transformer Dissection — A Unified Understanding of Transformer's Attention via the Lens of Kernel
+    url: https://arxiv.org/abs/1908.11775
+  - title: Arora et al. (2023). Zoology — Measuring and Improving Recall in Efficient Language Models
+    url: https://arxiv.org/abs/2312.04927
+  - title: Yang et al. (2024). Gated Delta Networks — Improving Mamba2 with Delta Rule
+    url: https://arxiv.org/abs/2412.06464
+  - title: Dao & Gu (2024). Transformers are SSMs (Mamba-2, structured state-space duality)
+    url: https://arxiv.org/abs/2405.21060
+practice:
+  recall:
+    - q: Why can kernelised attention be computed in O(N)?
+      a: "With sim(q,k) = φ(q)ᵀφ(k), the attention numerator is φ(Q)φ(K)ᵀV. Matrix multiplication is associative, so compute φ(K)ᵀV first: a d×d (feature × value) matrix independent of N, costing O(N d²), then multiply by φ(Q): another O(N d²). The N×N matrix is never formed."
+    - q: Why can't you do this with softmax directly?
+      a: "Softmax applies exp to each score and normalises each row before multiplying by V, so there is no product structure to regroup. exp(q·k) can be written as φ(q)ᵀφ(k) only with an infinite-dimensional φ (its Taylor series), which cannot be stored."
+    - q: Why must φ be non-negative, and why elu + 1?
+      a: "For o_i to be a weighted average, weights must be ≥ 0; otherwise the normaliser Σ φ(q)ᵀφ(k) can be near zero or negative. elu(x) + 1 is positive everywhere (exp(x) for x ≤ 0, x + 1 for x > 0), finite and smooth; ReLU would give zero gradients for negative inputs."
+    - q: Write causal linear attention as a recurrence.
+      a: "S_i = S_{i−1} + φ(k_i)v_iᵀ (a d×d state), z_i = z_{i−1} + φ(k_i), o_i = φ(q_i)ᵀS_i / φ(q_i)ᵀz_i. Each step is O(d²) work and memory, independent of i."
+  grill:
+    - q: Why did linear attention not replace softmax for LLMs?
+      a: "Quality: a fixed-size state compresses the whole past, so the model cannot look up an arbitrary earlier token precisely (associative recall). The elu+1 kernel also spreads attention instead of focusing sharply. Experiments were task-dependent (on par for image generation, worse for speech), and later work reported training instabilities. FlashAttention also made exact softmax fast enough for most lengths."
+    - q: What brought linear attention back?
+      a: "Gated and delta-rule variants that let the state forget and overwrite (RetNet, GLA, Mamba-2, DeltaNet, Gated DeltaNet), hardware-efficient chunked training, and hybrid designs that keep a few full-attention layers for recall. Examples: MiniMax-01 (lightning attention hybrid) and Qwen3-Next (Gated DeltaNet with gated attention, 3:1)."
+    - q: Compare decode cost with a KV-cached softmax model.
+      a: "Softmax decode reads the whole cache each step: O(t·d) per token and memory that grows with t. Linear attention updates a d×d state: O(d²) per token and constant memory. At 32K tokens with d = 128, one head's state is ~16.5K numbers vs ~8.4M cached numbers for softmax."
+  runit:
+    - prompt: "Causal linear attention with φ = identity, 1-D keys and values: (k, v) = (2, 3), (1, 4), (3, 2). What is the output at step 3? (3 decimals)"
+      code: |
+        S = Z = 0.0
+        for i, (k, v) in enumerate([(2, 3), (1, 4), (3, 2)], 1):
+            S += k * v        # running sum of phi(k) v
+            Z += k            # running normaliser
+            print(f"step {i}: S={S}, Z={Z}, output={S / Z:.3f}")
+        print(round(S / Z, 3))
+      answer: 2.667
+      tolerance: 0.001
+      explain: "S = 6 → 10 → 16 and Z = 2 → 3 → 6, giving 3, 3.333, 2.667. Each step uses only the previous state and the new token: the O(1)-per-step property."
+changelog:
+  - date: 2026-12-02
+    summary: Converted the linear-attention study notes into a page; added a numerical check of both identities, the KV-cache comparison, the recall limitation and the 2024–25 gated/delta-rule revival.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A Transformer layer is $T(x)=f(A(x)+x)$. The feed-forward $f$ works on each token independently, so it is linear in $N$. All mixing between tokens happens in attention $A$, which compares every query with every key: the **only** quadratic part. Make attention linear in $N$ and the whole layer becomes linear.
+
+## The key idea
+
+Write attention as a weighted average with a free similarity function:
+
+$$
+o_i=\frac{\sum_j\mathrm{sim}(q_i,k_j)\,v_j}{\sum_j\mathrm{sim}(q_i,k_j)}
+$$
+
+Softmax attention is the case $\mathrm{sim}(q,k)=e^{q\cdot k/\sqrt d}$. If instead the similarity is a dot product of **feature maps**, $\mathrm{sim}(q,k)=\phi(q)^\top\phi(k)$, then $\phi(q_i)$ can be pulled out of the sum over $j$:
+
+$$
+o_i=\frac{\phi(q_i)^\top\big(\sum_j\phi(k_j)v_j^\top\big)}{\phi(q_i)^\top\sum_j\phi(k_j)}
+$$
+
+The bracket no longer depends on $i$: compute it **once** and every query reuses it.
+
+## How it works
+
+### Kernels and feature maps
+
+A kernel $k(x,y)\ge0$ measures similarity. Many kernels are secretly dot products in a transformed space. For 2-D vectors, $(x\cdot y)^2=x_1^2y_1^2+2x_1x_2y_1y_2+x_2^2y_2^2=\phi(x)^\top\phi(y)$ with $\phi(x)=(x_1^2,\sqrt2x_1x_2,x_2^2)$. Choosing a similarity of this form buys two things: non-negativity (if $\phi\ge0$) and an honest matrix product that associativity can regroup.
+
+### Reordering: from $O(N^2)$ to $O(N)$
+
+$$
+\big(\phi(Q)\,\phi(K)^\top\big)V=\phi(Q)\,\big(\phi(K)^\top V\big)
+$$
+
+| Order | Intermediate | Cost |
+| --- | --- | --- |
+| Left: $(\phi(Q)\phi(K)^\top)V$ | $N\times N$ | $O(N^2D)+O(N^2M)$ |
+| Right: $\phi(Q)(\phi(K)^\top V)$ | $D\times M$, fixed | $O(NDM)$ |
+
+Same answer, different order. Softmax cannot be regrouped because it exponentiates and normalises each row of $QK^\top$ before $V$ enters.
+
+**Why not linearise softmax exactly?** $e^{q\cdot k}=\sum_n(q\cdot k)^n/n!$: every power has a finite feature map, but the sum has infinitely many, so the exact $\phi$ is infinite-dimensional. Every practical linear attention is therefore either a **different kernel** (elu + 1, polynomial) or an **approximation** of softmax ([Performer](/transformers/long-context-attention/performer/)). A degree-2 polynomial kernel has an exact finite map of size $\approx F^2$ (cost $O(ND^2M)$, still linear in $N$), and Tsai et al. found polynomial kernels competitive with exponential ones.
+
+### Causal attention is an RNN
+
+With a causal mask the sums run only to $i$. Name the running sums:
+
+$$
+S_i=S_{i-1}+\phi(k_i)v_i^\top,\qquad z_i=z_{i-1}+\phi(k_i),\qquad o_i=\frac{\phi(q_i)^\top S_i}{\phi(q_i)^\top z_i}
+$$
+
+$S_i$ is a fixed-size **state** ($D\times M$ per head) updated with constant work per token: exactly an RNN. Generation needs no growing cache, which is where the paper's "up to 4,000× faster" autoregressive prediction on long sequences comes from.
+
+<Stepper
+	title="The recurrence by hand (φ = identity, 1-D, from my notes)"
+	steps={[
+		{ title: 'Token 1: k = 2, v = 3', body: 'S = 2·3 = 6, Z = 2, output 6/2 = **3** (only one value seen).' },
+		{ title: 'Token 2: k = 1, v = 4', body: 'S = 6 + 4 = 10, Z = 3, output 10/3 = **3.333**. Token 1 is not revisited; it lives in S.' },
+		{ title: 'Token 3: k = 3, v = 2', body: 'S = 10 + 6 = 16, Z = 6, output 16/6 = **2.667**. Constant work per step.' },
+	]}
+/>
+
+<Added>
+Checked numerically: for 64 random tokens with $\phi=\mathrm{elu}+1$, the regrouped computation equals the explicit $N\times N$ version, and the step-by-step recurrence equals the causal-masked version exactly.
+</Added>
+
+### The feature map: elu + 1
+
+$$
+\phi(x)=\mathrm{elu}(x)+1=\begin{cases}x+1&x>0\\e^x&x\le0\end{cases}
+$$
+
+Positive everywhere (so weights are valid), finite and cheap, and smooth with non-zero gradient for negative inputs (ReLU would kill them). It is a pragmatic choice, not derived as optimal, which is why later work explored many other maps.
+
+## A worked example: when is it cheaper?
+
+Per head, softmax attention costs about $N^2d$ multiply-adds for scores and $N^2d$ for mixing; linear attention about $2Nd^2$. Linear wins when $N>d$, i.e. beyond ~128 tokens for 128-dim heads, and the gap grows linearly.
+
+<Calculator
+	client:visible
+	title="Softmax vs linear attention, one head"
+	inputs={[
+		{ id: 'N', label: 'Sequence length N', min: 128, max: 1048576, value: 32768, log: true },
+		{ id: 'd', label: 'Head / feature dim d', min: 16, max: 512, value: 128, log: true },
+	]}
+	outputs={[
+		{ label: 'Softmax MACs ≈ 2N²d', expr: '2*N*N*d', format: 'flops' },
+		{ label: 'Linear MACs ≈ 2Nd²', expr: '2*N*d*d', format: 'flops' },
+		{ label: 'Speed-up in arithmetic', expr: 'N/d', format: 'x', main: true },
+		{ label: 'Decode memory: KV cache vs state', expr: '2*N*d/(d*d + d)', format: 'x' },
+	]}
+	caption="At 32K tokens and d = 128: 256× fewer multiply-adds, and a 16.5K-number state instead of an 8.4M-number cache per head. Real speed depends on kernels: dense FlashAttention is very fast up to tens of thousands of tokens."
+/>
+
+## What the experiments showed
+
+- **Image generation** (autoregressive pixels): on par with softmax.
+- **Speech recognition:** noticeably worse than softmax.
+- **Speed:** up to 4,000× faster autoregressive generation on long sequences.
+- **Stability:** later comparisons (e.g. Performer's appendix) reported training instabilities for elu + 1 linear attention.
+
+So the cost saving is real but the quality trade-off depends on the task.
+
+<Callout variant="corrected" title="What softmax decoding really costs" source="KV-cache arithmetic">
+My notes contrast linear attention with softmax attention that must "recompute attention over all $i$ previous tokens from scratch" at each generation step. With a [KV cache](/transformers/efficient-attention/kv-cache/), softmax decoding does not recompute keys and values, but it still **reads** all $t$ cached keys and values per step ($O(t\cdot d)$) and the cache grows with $t$. Linear attention's step is $O(d^2)$ with constant memory: the real difference.
+</Callout>
+
+## Where it breaks, and the comeback
+
+<Callout variant="updated" title="Linear attention is back, gated and in hybrids" source="Yang et al. (2024); MiniMax-01 (2025); Qwen3-Next (2025)">
+For several years linear attention lost to softmax on language modelling. The main reason, formalised by Arora et al. (2023), is **recall**: a fixed $d\times d$ state cannot store an arbitrary number of key–value associations, so precise lookup of an old token fails. Since 2024 the idea has returned with **gates** that let the state decay (RetNet, GLA, Mamba-2) and **delta rules** that overwrite old associations instead of only adding (DeltaNet, Gated DeltaNet), trained with chunked parallel kernels. Production models mix them with a few full-attention layers for recall: MiniMax-01 (lightning attention) and Qwen3-Next (Gated DeltaNet and gated attention in a 3:1 ratio).
+</Callout>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Softmax attention keeps every past note and rereads all of them for each new question. Linear attention keeps one running summary sheet (the state $S$) that every new note is added to; each question is answered from the sheet alone. Fast, but some details get blurred together.
+</TabItem>
+<TabItem label="📐 Math">
+The output is a ratio of two linear functions of $\phi(q_i)$: $\phi(q_i)^\top S/\phi(q_i)^\top z$. The model can only express attention patterns of rank ≤ $D$, versus the full-rank $N\times N$ patterns of softmax. That is the expressivity cost.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How does linear attention reach O(N)?"** Kernel feature maps + associativity: compute $\phi(K)^\top V$ once. **"Why can't softmax do that?"** The exponential kernel needs an infinite feature map. **"Why 'Transformers are RNNs'?"** The causal form is a recurrence with a fixed-size state. **"Downsides?"** Weaker recall and focus; task-dependent quality.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Softmax (+FlashAttention) | Linear attention | [Performer](/transformers/long-context-attention/performer/) | [Linformer](/transformers/long-context-attention/linformer/) |
+| --- | --- | --- | --- | --- |
+| Similarity | exp(q·k) | φ(q)·φ(k), a different kernel | Random features ≈ exp(q·k) | Exact softmax on projected K, V |
+| Cost in N | $O(N^2)$ | $O(N)$ | $O(N)$ | $O(N)$ |
+| Causal / decode | KV cache, grows | Fixed state, $O(1)$ per token | Fixed state | Not causal |
+| Precise recall | Strong | Weak | Weak | Medium |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Denominator near zero">
+Even with positive $\phi$, $\phi(q)^\top z$ can be tiny for some queries, amplifying noise. Implementations add an epsilon or normalise the state; gated variants often drop the denominator in favour of a normalisation layer.
+</Callout>
+
+<Callout variant="gotcha" title="Naive parallel training">
+Computing all prefix states $S_1,\dots,S_N$ at once materialises $N$ matrices of size $D\times M$. Practical training uses chunked algorithms (quadratic inside small chunks, recurrent across chunks).
+</Callout>

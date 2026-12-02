@@ -1,0 +1,218 @@
+---
+title: Pre-LN vs Post-LN
+description: Where the normalization sits relative to the residual connection decides how gradients flow through a deep Transformer — and why modern LLMs normalise before each sub-layer.
+tags: [normalization, transformers, training]
+level: intermediate
+prerequisites: [foundations/normalization/layer-norm, foundations/building-blocks/residual-connections]
+related: [foundations/normalization/rmsnorm, pretraining/diagnostics/training-instability, foundations/optimization/learning-rate-schedules, transformers/architecture/transformer]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 5
+tldr:
+  - "**Post-LN** (original Transformer): `x = Norm(x + F(x))`. Every path, including the shortcut, goes through a norm at every layer."
+  - "**Pre-LN** (GPT-2, LLaMA, almost all LLMs): `x = x + F(Norm(x))`. The residual path never touches a norm: a clean gradient highway from output to input."
+  - "Post-LN at init has much larger gradients near the output than near the input, so it needs long, careful warmup and becomes fragile with depth. Pre-LN trains stably at large depth."
+  - "Pre-LN's costs: the residual stream's scale grows with depth, so a **final norm** before the output head is required, and some studies find a slightly lower quality ceiling than a well-tuned Post-LN."
+  - "Hybrids exist: DeepNorm (scaled Post-LN), sandwich norm (Gemma 2/3 normalise sub-layer inputs and outputs), QK-norm."
+key_formulas:
+  - label: Post-LN vs Pre-LN block
+    tex: 'x_{\ell+1}=\mathrm{Norm}\big(x_\ell+F(x_\ell)\big)\quad\text{vs}\quad x_{\ell+1}=x_\ell+F\big(\mathrm{Norm}(x_\ell)\big)'
+quick_gotchas:
+  - "Pre-LN models need a final LayerNorm/RMSNorm before the LM head; forgetting it hurts badly."
+  - "Pre-LN reduces but does not remove the need for warmup in large LLM runs; recipes still warm up."
+  - "Instability that grows only with depth is often a norm-placement problem, not just a learning-rate one."
+coverage:
+  covered: [definition, motivation, intuition, tradeoffs, failure-modes, interview]
+  added: [math, visual, code, production]
+  thin: []
+sources:
+  - re/Normalization/Appendix.md
+  - re/Normalization/Chapter_1.md § 2 Pre-LN vs Post-LN
+  - llm_basic/06_llm_architecture_comparision.ipynb § Pre-Norm placement in modern Transformers
+  - Issues_and_Debugging/03_architecture.md § C4 LayerNorm placement
+references:
+  - title: Xiong et al. (2020). On Layer Normalization in the Transformer Architecture
+    url: https://arxiv.org/abs/2002.04745
+  - title: Liu et al. (2020). Understanding the Difficulty of Training Transformers (Admin)
+    url: https://arxiv.org/abs/2004.08249
+  - title: Wang et al. (2022). DeepNet — Scaling Transformers to 1,000 Layers (DeepNorm)
+    url: https://arxiv.org/abs/2203.00555
+  - title: Gemma Team (2024). Gemma 2 — pre- and post-normalisation with RMSNorm
+    url: https://arxiv.org/abs/2408.00118
+practice:
+  recall:
+    - q: Write the Post-LN and Pre-LN block formulas.
+      a: "Post-LN: x ← Norm(x + F(x)). Pre-LN: x ← x + F(Norm(x)). In Pre-LN the norm is inside the residual branch; in Post-LN it is on the main path after the addition."
+    - q: Why is Pre-LN more stable in deep stacks?
+      a: "Its residual path is a pure identity from the output back to the input, so gradients reach early layers without being rescaled by a norm at every block. In Post-LN every gradient, including the shortcut, passes through a norm at each layer, and at initialisation the gradients near the output are much larger than near the input, which makes training fragile without long warmup."
+    - q: What extra component does a Pre-LN model need?
+      a: "A final LayerNorm/RMSNorm after the last block, before the output head, because the residual stream is never normalised on the main path and its scale grows with depth."
+  grill:
+    - q: "If Pre-LN is so much more stable, why do some papers prefer Post-LN?"
+      a: "Studies such as Liu et al. (2020) found that when Post-LN does train (with careful warmup or initialisation like Admin, or DeepNorm's scaling), it can reach slightly better quality, partly because in Pre-LN the deeper layers' contributions become small relative to the growing residual stream. Pre-LN trades a little ceiling for robustness; at LLM scale robustness wins, and hybrids try to get both."
+    - q: A 12-layer version trains fine, the 48-layer version diverges unless warmup is very long. What do you check?
+      a: "Normalization placement. Depth-specific instability with Post-LN is the classic symptom. Swap to Pre-LN (or a DeepNorm-style scaled Post-LN) with everything else fixed and a normal warmup; if it stabilises, placement was the bottleneck, and long warmup was only a workaround."
+  breakit:
+    - title: Pre-LN model with garbage logits
+      symptoms: "A custom Pre-LN decoder trains, but its loss is much worse than the reference implementation and the logits have huge magnitude that grows with the number of layers."
+      postmortem: "The final norm before the LM head was missing. In Pre-LN the residual stream is never normalised on the main path, so its scale grows with depth; the head received unnormalised activations. Add the final LayerNorm/RMSNorm after the last block."
+      root_cause: Missing final normalization in a Pre-LN stack.
+  runit:
+    - prompt: "Random 48-block stacks at initialisation: in Post-LN, how many times larger is the gradient norm of the last block's first weight than the first block's? (Pre-LN is ≈ 0.76×.)"
+      code: |
+        import torch, torch.nn as nn
+        d, L = 256, 48
+        class Block(nn.Module):
+            def __init__(s, pre):
+                super().__init__(); s.pre = pre; s.ln = nn.LayerNorm(d)
+                s.f = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+            def forward(s, x):
+                return x + s.f(s.ln(x)) if s.pre else s.ln(x + s.f(x))
+        torch.manual_seed(0)
+        blocks = nn.ModuleList([Block(False) for _ in range(L)])
+        h = torch.randn(64, d)
+        for b in blocks:
+            h = b(h)
+        h.pow(2).mean().backward()
+        g = [blk.f[0].weight.grad.norm().item() for blk in blocks]
+        print(round(g[-1] / g[0], 1))
+      answer: 5.6
+      tolerance: 0.1
+      explain: "Post-LN's gradients grow towards the output (last block ≈ 5.6× the first at this depth), the imbalance Xiong et al. identified as the reason Post-LN needs warmup. Pre-LN's are roughly flat across depth (≈ 0.76× from first to last)."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the normalization appendix, the chapter's Pre/Post-LN section, the notebook's placement section and debugging C4; resolved the warmup and quality-ceiling conflict; added a measured gradient-flow experiment and hybrids.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Every Transformer sub-layer (attention, feed-forward) is wrapped in a [residual connection](/foundations/building-blocks/residual-connections/), `x + F(x)`, and a normalization. During backprop the gradient splits: one path through the sub-layer, one identity path straight through `x`. That identity path is what keeps gradients alive in deep networks. Where you put the normalization decides whether the identity path stays clean, and with 32–126 layers in an LLM, that decides whether training is stable.
+
+## The key idea
+
+**Post-LN** normalises *after* the addition, on the main path: every gradient, including the shortcut, is rescaled by a norm at every layer. **Pre-LN** normalises *inside* the branch, before the sub-layer: the addition happens after the branch rejoins, so the identity path never touches a norm and gradients have a direct highway from output to input.
+
+## How it works
+
+<Mermaid
+	client:visible
+	caption="Post-LN (left) puts the norm on the main path; Pre-LN (right) puts it inside the residual branch."
+	chart={`flowchart LR
+    subgraph POST["Post-LN (original Transformer)"]
+      direction TB
+      a1["x"] --> f1["Sublayer F"] --> s1(("+")) --> n1["Norm"] --> o1["out"]
+      a1 --> s1
+    end
+    subgraph PRE["Pre-LN (GPT-2, LLaMA)"]
+      direction TB
+      a2["x"] --> n2["Norm"] --> f2["Sublayer F"] --> s2(("+")) --> o2["out"]
+      a2 --> s2
+    end`}
+/>
+
+**Post-LN:** $x_{\ell+1}=\mathrm{Norm}(x_\ell+F(x_\ell))$. Following the gradient down, it passes through a norm at this layer, then at the next, and so on for every layer. Even the shortcut merges *before* the norm, so there is no escape. Across 80 layers, those repeated rescalings compound.
+
+**Pre-LN:** $x_{\ell+1}=x_\ell+F(\mathrm{Norm}(x_\ell))$. Unrolled, $x_L=x_0+\sum_\ell F_\ell(\cdot)$: the output is the input plus a sum of branch outputs, so $\partial x_L/\partial x_0$ contains a pure identity term whatever the depth. Modern LLMs use Pre-RMSNorm: one norm before attention and one before the feed-forward network in every block, plus a final norm before the output head.
+
+<Added>
+### Measured: gradient flow at initialisation
+
+48 blocks (width 256, GELU MLP sub-layers), random initialisation, one backward pass. Gradient norm of each block's first weight matrix, relative to block 1:
+
+| Block | 1 | 12 | 24 | 36 | 48 |
+| --- | --- | --- | --- | --- | --- |
+| Post-LN | 1.00 | 1.08 | 1.24 | 1.38 | **5.6** |
+| Pre-LN | 1.00 | 0.91 | 0.85 | 0.82 | 0.76 |
+
+Post-LN's gradients are lopsided: the layers near the output get much bigger gradients than the early ones. Xiong et al. (2020) proved this at initialisation and showed it is *why* Post-LN needs a learning-rate warmup: without it, the large near-output gradients make the first updates destructive. Pre-LN's gradients are roughly balanced across depth. The same run shows Pre-LN's cost: the residual stream's RMS grew from 1.0 to 1.7 over the 48 blocks, because nothing normalises the main path.
+</Added>
+
+### Trade-offs, and a conflict in my notes
+
+<Callout variant="conflict" title="Does Pre-LN need warmup, and does it cost quality?">
+My normalization appendix and notebook say Pre-LN "often doesn't need warmup" / "works without warmup". My debugging notes say Pre-LN is more stable "at some cost to final performance ceiling". Both have support, and neither is the full story:
+- Xiong et al. (2020) trained Pre-LN Transformers **without warmup** in their experiments. In practice, large LLM recipes (all Pre-LN) **still use warmup**, because Adam's early statistics and large learning rates are risky regardless of norm placement ([LR schedules](/foundations/optimization/learning-rate-schedules/)).
+- Liu et al. (2020) found that when Post-LN is made to train stably (their Admin initialisation), it can slightly **outperform** Pre-LN: in Pre-LN, later layers' updates are small relative to the growing residual stream, so depth is used less effectively. At LLM scale, stability usually wins, and hybrids aim to get both.
+</Callout>
+
+| | Post-LN | Pre-LN |
+| --- | --- | --- |
+| Gradients pass through a norm | At every layer, no escape | Only in the branch |
+| Identity path | Not clean | Clean |
+| Stability at large depth | Fragile | Stable |
+| Warmup | Essential, often long | Still used in LLMs, less critical |
+| Residual-stream scale | Fixed by the norm | Grows with depth; needs a final norm |
+| Quality ceiling | Can be slightly higher if trained stably | Slightly lower in some studies |
+| Used in | Original Transformer, BERT | GPT-2/3, LLaMA, most LLMs |
+
+<Added>
+**Hybrids.** *DeepNorm* (Wang et al., 2022) keeps Post-LN but scales the residual by a constant $\alpha>1$ and shrinks the sub-layer initialisation, training 1,000-layer models. *Sandwich norm* normalises both the input and output of each sub-layer (Gemma 2/3 apply RMSNorm before and after attention and the MLP). *QK-norm* normalises queries and keys inside attention to stop attention logits from growing. All target the same goal: Pre-LN's stability with better use of depth.
+</Added>
+
+### Diagnosing a placement problem
+
+**Symptoms.** A shallow version of an architecture trains fine; a much deeper version fails or diverges unless warmup is extremely long and careful, with nothing else changed.
+
+**Confirming experiment.** Hold depth, data and optimizer fixed, swap only the norm placement, and use a normal (shorter) warmup. If the Pre-LN version is clearly more stable, placement was the bottleneck.
+
+<Callout variant="gotcha" title="Chasing depth instability with LR tuning alone">
+Long warmups and lower learning rates can paper over Post-LN instability up to a point. Changing the placement often removes the need for that delicate tuning in the first place.
+</Callout>
+
+## A worked example
+
+A 48-layer Post-LN model diverges in the first 500 steps unless warmup is 8,000 steps. With Pre-LN and everything else unchanged, a 2,000-step warmup trains smoothly. The measured table above shows why: Post-LN's top layers receive gradients several times larger than its bottom layers at initialisation, so early updates at full learning rate wreck them. Pre-LN's balanced gradients tolerate a normal schedule; it only needs the final norm added before the output head.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+Xiong et al. show that at initialisation the gradient of the last layer's parameters in Post-LN is $O(d\sqrt{\ln d})$, independent of depth $L$, while in Pre-LN it is $O\big(d\sqrt{\ln d/L}\big)$: Pre-LN's gradients shrink with depth uniformly, keeping updates balanced. In Pre-LN the residual stream is a running sum, so its variance grows roughly linearly with the number of blocks unless sub-layer outputs are scaled down (GPT-2's $1/\sqrt{2N}$ init).
+</TabItem>
+<TabItem label="🧠 Intuition">
+Post-LN puts a checkpoint on the main road after every junction: every message gets inspected and rewritten, and after 80 checkpoints little of the original survives. Pre-LN puts the checkpoint on the side road only: the main road stays open end to end.
+</TabItem>
+<TabItem label="🏭 Production">
+- Default: Pre-RMSNorm in every block, final norm before the head (LLaMA, Mistral, Qwen).
+- Very deep or very large runs add QK-norm or sandwich norms for stability.
+- When porting a model, check its placement exactly; BERT is Post-LN, GPT-2 is Pre-LN.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Pre-LN vs Post-LN?"** Post-LN normalises after the residual add, so every gradient passes through a norm at every layer and gradients near the output are much larger than near the input at init; it needs long warmup and is fragile at depth. Pre-LN normalises inside the branch, leaving an identity highway for gradients; it trains stably, at the cost of a growing residual stream (hence a final norm) and possibly a slightly lower quality ceiling.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch.nn as nn
+
+class PreLNBlock(nn.Module):
+    def __init__(self, d, attn, mlp):
+        super().__init__()
+        self.n1, self.n2, self.attn, self.mlp = nn.LayerNorm(d), nn.LayerNorm(d), attn, mlp
+    def forward(self, x):
+        x = x + self.attn(self.n1(x))      # norm inside the branch
+        return x + self.mlp(self.n2(x))
+
+class PostLNBlock(nn.Module):
+    def __init__(self, d, attn, mlp):
+        super().__init__()
+        self.n1, self.n2, self.attn, self.mlp = nn.LayerNorm(d), nn.LayerNorm(d), attn, mlp
+    def forward(self, x):
+        x = self.n1(x + self.attn(x))      # norm on the main path
+        return self.n2(x + self.mlp(x))
+# A Pre-LN stack also needs: logits = lm_head(final_norm(x))
+```
+
+## Trade-offs and comparisons
+
+See the table above. In short: Pre-LN for robustness (the default), Post-LN or DeepNorm when squeezing out quality with careful training, sandwich/QK-norm for extra stability at scale.

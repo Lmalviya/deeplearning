@@ -18,7 +18,7 @@ tldr:
   - "Backward costs about 2× the forward FLOPs, and needs the stored activations, which is why activation memory matters (and why gradient checkpointing exists)."
 key_formulas:
   - label: Chain rule through a layer y = f(x; W)
-    tex: \frac{\partial\mathcal L}{\partial W}=\frac{\partial\mathcal L}{\partial y}\frac{\partial y}{\partial W},\qquad \frac{\partial\mathcal L}{\partial x}=\frac{\partial\mathcal L}{\partial y}\frac{\partial y}{\partial x}
+    tex: '\frac{\partial\mathcal L}{\partial W}=\frac{\partial\mathcal L}{\partial y}\frac{\partial y}{\partial W},\qquad \frac{\partial\mathcal L}{\partial x}=\frac{\partial\mathcal L}{\partial y}\frac{\partial y}{\partial x}'
 quick_gotchas:
   - "Gradients accumulate in .grad; forgetting optimizer.zero_grad() adds this step's gradients to the last step's."
   - "Activations from the forward pass must be kept for backward, so activation memory grows with batch size and sequence length."

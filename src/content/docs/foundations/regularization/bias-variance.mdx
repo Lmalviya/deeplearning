@@ -1,0 +1,172 @@
+---
+title: Bias–Variance Trade-off
+description: Expected error = bias² + variance + noise. Why simple models underfit, flexible ones overfit, what regularization trades — and how double descent complicates the classic U-curve.
+tags: [regularization, generalization, basics]
+level: beginner
+prerequisites: []
+related: [foundations/regularization/overfitting-underfitting, foundations/regularization/l1-l2-elastic-net, foundations/regularization/dropout, foundations/regularization/early-stopping]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 1
+tldr:
+  - "Expected test error (squared loss) = **bias²** (systematically wrong assumptions) + **variance** (sensitivity to which training set you got) + **irreducible noise**."
+  - "Simple models: high bias, low variance (underfit). Flexible models: low bias, high variance (overfit). Classic picture: U-shaped test error vs complexity."
+  - "**Regularization deliberately adds a little bias to remove more variance**; every regulariser is a different way to do that."
+  - "Diagnose from train vs validation error: both high and close → bias; low train, high validation → variance."
+  - "Modern caveat: very over-parameterised networks show **double descent** — test error can fall again past the point where the model fits the training data exactly."
+key_formulas:
+  - label: Bias–variance decomposition (squared loss)
+    tex: '\mathbb E\big[(y-\hat f(x))^2\big]=\underbrace{\big(\mathbb E[\hat f(x)]-f(x)\big)^2}_{\text{bias}^2}+\underbrace{\mathrm{Var}[\hat f(x)]}_{\text{variance}}+\underbrace{\sigma^2}_{\text{noise}}'
+quick_gotchas:
+  - "The clean decomposition holds for squared loss; for other losses it is a useful analogy, not an identity."
+  - "A train/validation gap present from the very start is often leakage or a mismatched validation set, not variance."
+coverage:
+  covered: [definition, motivation, intuition, math, tradeoffs, interview]
+  added: [visual, code, failure-modes, production]
+  thin: []
+sources:
+  - re/Regularization/Chapter_1.md § Intro, § 1 Bias-variance trade-off, § 9 (interview questions)
+references:
+  - title: Hastie, Tibshirani & Friedman (2009). The Elements of Statistical Learning, §7.3
+    url: https://hastie.su.domains/ElemStatLearn/
+  - title: Belkin et al. (2019). Reconciling modern machine-learning practice and the classical bias–variance trade-off (double descent)
+    url: https://arxiv.org/abs/1812.11118
+  - title: Nakkiran et al. (2019). Deep Double Descent — Where Bigger Models and More Data Hurt
+    url: https://arxiv.org/abs/1912.02292
+practice:
+  recall:
+    - q: State the bias–variance decomposition and what each term means.
+      a: "Expected squared error = bias² + variance + irreducible noise. Bias: how far the average prediction (over training sets) is from the truth, from wrong assumptions. Variance: how much predictions change when the training set changes. Noise: randomness in the target that no model can remove."
+    - q: What does regularization do in bias–variance terms?
+      a: "It constrains the model, deliberately increasing bias a little to reduce variance more, so total test error falls."
+    - q: How do you tell high bias from high variance using train and validation error?
+      a: "High bias: both errors high and close together. High variance: low training error, much higher validation error (a big gap)."
+  grill:
+    - q: Does 'bigger models overfit more' still hold for deep networks?
+      a: "Not monotonically. Over-parameterised networks show double descent: test error rises near the interpolation threshold (where the model can just fit the training data) and then falls again as capacity keeps growing (Belkin et al., 2019; Nakkiran et al., 2019). Implicit regularisation from SGD and architecture shapes which of the many perfect-fit solutions is found. Regularisation and data still matter, but 'make it smaller' is not the only lever."
+  runit:
+    - prompt: "Fit a degree-1 and a degree-9 polynomial to 10 noisy points of sin(2πx) many times. Which has the larger variance of its prediction at x = 0.95? Enter the ratio (degree-9 variance / degree-1 variance), rounded."
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        x = np.linspace(0, 1, 10)
+        preds = {1: [], 9: []}
+        for _ in range(500):
+            y = np.sin(2 * np.pi * x) + rng.normal(0, 0.2, size=x.size)
+            for deg in preds:
+                coefs = np.polyfit(x, y, deg)
+                preds[deg].append(np.polyval(coefs, 0.95))
+        for deg in preds:
+            p = np.array(preds[deg])
+            print(f"degree {deg}: bias^2={(p.mean() - np.sin(2*np.pi*0.95))**2:.4f}  variance={p.var():.4f}")
+        print(round(np.var(preds[9]) / np.var(preds[1])))
+      answer: 160
+      tolerance: 0.1
+      explain: "The straight line is badly biased (it cannot bend) but barely changes between datasets. The degree-9 polynomial passes through every noisy point, so its bias is small (0.002 vs 0.09) but its prediction swings with the noise: its variance is about 160× larger near the edge of the data (1.84 vs 0.011)."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the regularization chapter's bias–variance section; added the decomposition, a simulation, double descent and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+My regularization notes open with the question every technique answers: *how do we stop the model from memorising the training data?* To answer it you first need words for the two ways a model can be wrong. A model can be wrong because its assumptions are too rigid to capture the pattern, or because it chased the particular quirks of the training set it happened to see. Those failures have opposite fixes, so mixing them up wastes effort.
+
+## The key idea
+
+Imagine training the same kind of model many times, each time on a fresh random training set, and averaging its error on a test point. That expected error splits into three parts:
+
+- **Bias²:** how far the *average* prediction is from the truth. Wrong assumptions: a straight line fitted to a curve is systematically wrong however much data you give it.
+- **Variance:** how much the prediction *moves* between training sets. A wiggly model that passes through every training point gives very different answers if you swap 10% of the data.
+- **Irreducible noise:** randomness in the target itself. No model can remove it.
+
+Simple models have high bias and low variance; flexible models have low bias and high variance. **Regularization deliberately accepts a little more bias to remove a lot more variance.**
+
+## How it works
+
+For squared loss with $y=f(x)+\varepsilon$, $\mathrm{Var}(\varepsilon)=\sigma^2$, and $\hat f$ trained on a random dataset:
+
+$$
+\mathbb E\big[(y-\hat f(x))^2\big]=\big(\mathbb E[\hat f(x)]-f(x)\big)^2+\mathrm{Var}\big[\hat f(x)\big]+\sigma^2
+$$
+
+As complexity grows, bias falls and variance rises, so the classical test-error curve is U-shaped with a sweet spot in the middle.
+
+<FunctionPlot
+	client:visible
+	title="Classical picture: error vs. model complexity"
+	x={[0.5, 10]}
+	y={[0, 3]}
+	xLabel="model complexity"
+	yLabel="error"
+	params={[{ id: 'n', label: 'Noise σ²', min: 0, max: 0.8, step: 0.05, value: 0.3 }]}
+	curves={[
+		{ label: 'Bias²', expr: '2.5/(x*x)' },
+		{ label: 'Variance', expr: '0.02*x*x' },
+		{ label: 'Noise', expr: 'n', dash: true },
+		{ label: 'Total test error', expr: '2.5/(x*x) + 0.02*x*x + n' },
+		{ label: 'Double descent (sketch)', expr: 'x < 6 ? 2.5/(x*x) + 0.02*x*x + n : n + 0.75*exp(-(x-6)*0.6)', dash: true, hidden: true },
+	]}
+	caption="Stylised curves. The total is minimised where falling bias and rising variance balance. Turn on the double-descent sketch: for heavily over-parameterised models, test error can fall again past the interpolation point."
+/>
+
+### Diagnosing which one you have
+
+| Symptom | Problem | Fix |
+| --- | --- | --- |
+| High training error, high validation error, close together | High bias (underfitting) | More capacity, better features, train longer |
+| Low training error, much higher validation error | High variance (overfitting) | Regularise, more data, smaller model |
+
+The full diagnosis, including the traps (leakage, under-training mistaken for low capacity), is on [overfitting and underfitting](/foundations/regularization/overfitting-underfitting/).
+
+### What regularization does
+
+Every regulariser shrinks the model's *effective* complexity in a different way: [L1/L2 penalties](/foundations/regularization/l1-l2-elastic-net/) keep weights small, [dropout](/foundations/regularization/dropout/) prevents units from co-adapting, [early stopping](/foundations/regularization/early-stopping/) limits how far parameters travel, data augmentation adds variety. All add a little bias to cut variance. Too much of any of them gives underfitting.
+
+<Added>
+### Double descent
+
+The U-curve describes classical models well, but deep networks broke it. Belkin et al. (2019) and Nakkiran et al. (2019) found **double descent**: as capacity grows, test error first follows the U, peaks around the **interpolation threshold** (the size at which the model can just fit the training data exactly, noise included), and then *falls again* as the model grows further. Past that point there are many perfect-fit solutions, and gradient descent's implicit preferences (for example small-norm solutions) pick ones that generalise. Practical consequences: very large models plus regularisation and plenty of data can beat "right-sized" ones, and making a model slightly bigger can occasionally hurt if it lands near the threshold.
+</Added>
+
+## A worked example
+
+Ten noisy points from $\sin(2\pi x)$, fitted 500 times with fresh noise (the Run-it card below). At $x=0.95$:
+
+- A **straight line** has a large bias² (0.090: it cannot bend to follow the sine) but tiny variance (0.011): every refit looks similar.
+- A **degree-9 polynomial** passes through all ten points, so its bias² is tiny (0.002), but its prediction swings with the noise: its variance (1.84) is about 160× the line's.
+
+Neither is good. A cubic, or a degree-9 fit with an L2 penalty, sits nearer the sweet spot.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Archery: bias is how far the centre of your arrow cluster is from the bullseye; variance is how spread out the cluster is. A rigid archer always hits the same wrong spot; a jittery archer is centred but scattered. Regularisation steadies the jitter, at the cost of a slight aim offset.
+</TabItem>
+<TabItem label="🏭 Production">
+- More data reduces variance without adding bias, so it is usually the best regulariser when available.
+- In LLM pretraining (one pass over huge data) variance is rarely the issue and dropout is often 0; in fine-tuning on small datasets, overfitting returns and regularisation, early stopping and data mixing matter again.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What is the bias–variance trade-off?"** Expected test error = bias² + variance + noise. Bias is systematic error from model assumptions; variance is sensitivity to the particular training set. Complex models trade bias for variance. Regularisation deliberately increases bias a little to reduce variance more. Mention that deep networks can show double descent, so the classic U-curve is not the whole story.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Calling every train/validation gap 'variance'">
+A gap that is there from the first evaluation often means data leakage or a validation set that does not match training, not overfitting. Look at how the gap develops over training.
+</Callout>
+
+<Callout variant="gotcha" title="Fixing bias with regularisation">
+If both errors are high and close, regularising more makes it worse. Add capacity, features or training time instead.
+</Callout>

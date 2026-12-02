@@ -4,6 +4,7 @@ Usage: python scripts/add-concepts.py <<'YAML'
 YAML
 """
 import sys, re
+sys.stdin.reconfigure(encoding='utf-8')
 p = 'src/data/concepts.yaml'
 s = open(p, encoding='utf-8').read()
 new = sys.stdin.read().rstrip() + '\n'

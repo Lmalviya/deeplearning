@@ -1,0 +1,218 @@
+---
+title: Fine-Tuning Decision Framework (Symptom → Root Cause → Intervention)
+description: Before fine-tuning, diagnose — restate the symptom, list structurally different causes, find distinguishing evidence, then pick the cheapest intervention that fixes the confirmed cause; the full intervention menu by cost, the three-layer taxonomy, and how to choose among full fine-tuning, LoRA, QLoRA and lighter PEFT.
+tags: [fine-tuning, diagnosis, decision-making]
+level: intermediate
+prerequisites: [fine-tuning/foundations/full-fine-tuning]
+related: [fine-tuning/foundations/capability-gap-diagnosis, fine-tuning/peft/peft-overview, fine-tuning/peft/lora, fine-tuning/peft/qlora, fine-tuning/foundations/rag-vs-fine-tuning, fine-tuning/objectives/domain-adaptation]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "\"The model performs badly\" is a symptom, not a diagnosis. Restate it precisely → list ≥ 2 structurally different causes → find evidence that separates them → only then pick a fix."
+  - "Check layers in order: **foundation** (knowledge / vocabulary) → **behaviour** (instruction following, tools, reasoning, structured output, code, multilingual, long context) → **calibration** (refusals). Foundation gaps masquerade as behaviour gaps."
+  - "The intervention menu spans ~3 orders of magnitude of cost: no change, prompt, schema, constrained decoding, RAG fix, SFT, PEFT, full FT, tokenizer extension, continued pretraining, alignment retuning, a different base model."
+  - "Cheap fixes first, always. Training is for confirmed capability gaps; calibration problems route to alignment, not generic SFT."
+  - "Method choice: foundation gap → continued pretraining (+tokenizer); broad change with data and compute → full FT; narrow gap → LoRA; memory-bound → QLoRA; quick first experiment → low-rank LoRA / IA³."
+key_formulas:
+  - label: Will the frozen base fit? (BF16)
+    tex: '\text{bytes}\approx2\times N_{\text{params}}\ \ (13\text{B}\Rightarrow26\text{ GB})'
+quick_gotchas:
+  - "A bundle of complaints is usually several symptoms with different causes; route each one separately."
+  - "Evaluation-harness bugs (parsing, scoring) are a common 'model problem' that needs no model change."
+coverage:
+  covered: [definition, motivation, tradeoffs, interview]
+  added: [visual, cost, failure-modes, production]
+  thin: [math, code]
+sources:
+  - LLM_Training/Chapter_05/lesson_01.md (all)
+  - LLM_Training/Chapter_05/lesson_11.md (all)
+  - LLM_Training/Chapter_05/lesson_12.md (interview lab)
+  - LLM_Training/Chapter_07/lesson_09.md (method routing)
+  - LLM_Training/Chapter_07/lesson_10.md (interview lab)
+references:
+  - title: Anthropic / OpenAI prompt-engineering and fine-tuning guidance (try prompting and retrieval before fine-tuning)
+    url: https://platform.openai.com/docs/guides/fine-tuning
+  - title: Ovadia et al. (2024). Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs
+    url: https://arxiv.org/abs/2312.05934
+practice:
+  recall:
+    - q: What are the four steps before proposing a fix?
+      a: "Restate the symptom as a specific, falsifiable observation (input A gave B instead of C); list at least two structurally different candidate causes; identify cheap evidence that distinguishes them; only then name the intervention, tied to the cause the evidence supports."
+    - q: Give four different root causes for "the model gives wrong answers about our product".
+      a: "Knowledge gap (never learned the facts: confident, consistent errors); instruction-following gap (correct context provided but ignored); retrieval/system gap (the right facts never reached the model); formatting/evaluation gap (answer is right but the harness misreads it). Each has a different fix: RAG/continued pretraining, SFT, fix retrieval, fix the eval."
+    - q: Why check foundation before behaviour?
+      a: "A model missing domain knowledge or with a poor tokenizer fit fails at almost everything in that domain, so it looks like an instruction-following or reasoning problem. Ruling out the foundation layer first prevents treating a knowledge gap with behaviour training."
+  grill:
+    - q: "Plan for this report: 'Our assistant gives wrong answers, ignores formatting instructions and sometimes refuses things it should do.'"
+      a: "Split into three symptoms and route each. Wrong answers: foundation check (fertility, does providing facts in context fix it?) then reasoning/code paths. Ignored formatting: structured-output diagnosis — often an instruction-following problem or solvable with constrained decoding. Refusals: calibration — an alignment-stage fix (preference data), not general SFT. Three causes, possibly three different fixes and costs."
+    - q: 13B model, narrow tool-use gap, one 24 GB GPU. Which method?
+      a: "Confirmed behavioural (not foundation) gap; narrow, so not full fine-tuning; 13B in BF16 is ~26 GB, which does not fit with training overhead → QLoRA with moderate rank on attention (or all linear) layers, curated loss-masked tool-use data, then a tool-use eval plus a regression suite."
+    - q: Is QLoRA a quality compromise relative to LoRA?
+      a: "Mostly a memory decision. Dettmers et al. found QLoRA (NF4 base + BF16 adapters) matched 16-bit LoRA and full fine-tuning on their benchmarks. But the forward pass uses dequantized NF4 weights, so quantization error is present and gradients do flow through those weights (they are just not updated); small degradations are possible, and merging adapters into a quantized base needs care."
+  runit:
+    - prompt: "Which method does the routing chart choose for a 7B model, narrow structured-output gap, one 40 GB GPU? Compute the BF16 weight memory (GB) that decides between LoRA and QLoRA."
+      code: |
+        def bf16_gb(params):
+            return params * 2 / 1e9
+        for name, p, gpu in [("7B on 40 GB", 7e9, 40), ("13B on 24 GB", 13e9, 24), ("70B on 80 GB", 70e9, 80)]:
+            w = bf16_gb(p)
+            choice = "LoRA (bf16 base fits)" if w < 0.7 * gpu else "QLoRA (4-bit base)"
+            print(f"{name}: frozen bf16 weights {w:.0f} GB -> {choice}")
+        print(bf16_gb(7e9))
+      answer: 14
+      tolerance: 0.01
+      explain: "7B × 2 bytes = 14 GB, comfortably under 40 GB with room for activations and adapter states → plain LoRA. 13B (26 GB) on 24 GB or 70B (140 GB) on 80 GB → QLoRA (4-bit weights ≈ 0.5–0.55 bytes/param)."
+  explain:
+    prompt: How would you approach a model that is not performing well? (my rebuilt interview answer, compressed)
+    script: |
+      I would not jump to a fix; I would diagnose in layers. First the foundation: is there a data or vocabulary mismatch? I would measure tokenizer fertility on domain text and test whether confidently wrong answers improve when I give the model the right facts in context. If so, the fix is retrieval, continued pretraining or tokenizer extension, not generic fine-tuning.
+
+      If the foundation is fine, I would check specific capabilities separately: instruction following, tool use, reasoning, structured output, code, multilingual and long context, because each fails differently and often has a cheap fix, like a better prompt, a clearer tool schema, chain-of-thought prompting or constrained decoding.
+
+      Only once a real capability gap is confirmed would I train, matching the method to the gap and the hardware: LoRA for a narrow gap, QLoRA when memory is tight, full fine-tuning for a broad change with plenty of data. And I would treat refusal problems separately, as calibration for the alignment stage. Finally, I would validate on the target task and on a regression suite of everything else.
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 5 lessons 1, 11, 12 and chapter 7 lessons 9, 10 into one framework page; corrected the 'gradients never flow through quantized weights' QLoRA argument; added the memory-based routing Run-it and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+"The model isn't performing well — let's fine-tune it." Fine-tuning is expensive, slow to iterate, risks [forgetting](/fine-tuning/foundations/catastrophic-forgetting/), and often fixes the wrong thing: the same complaint can come from causes that need completely different fixes, several of which involve no training at all.
+
+## The key idea
+
+**Diagnose before prescribing.** Three questions in order: what exactly is the observable symptom, what are the candidate root causes, and what evidence distinguishes them? Then choose the **cheapest** intervention that fixes the **confirmed** cause.
+
+## How it works
+
+### One symptom, four causes
+
+"The model gives wrong answers to questions about our product":
+
+| Candidate cause | What it looks like | Distinguishing test | Fix |
+| --- | --- | --- | --- |
+| Knowledge gap | Confident, consistent errors across rephrasing | Do answers become right when the facts are in the prompt? | RAG; continued pretraining if large and permanent |
+| Instruction-following gap | Right facts in context, answer ignores them | "Answer only from this context" still fails | SFT / PEFT |
+| Retrieval/system gap | Sensible answer to whatever it was given | Log the actual context sent | Fix retrieval, not the model |
+| Formatting/eval gap | Correct when a human reads it | Inspect the harness's parsing | Fix the evaluation |
+
+### Three layers, checked in order
+
+<Mermaid
+	client:visible
+	caption="My chapter-5 taxonomy. Foundation problems masquerade as almost any behaviour problem, so they are checked first."
+	chart={`flowchart TB
+    subgraph L1["Layer 1 — Foundation: does it know the domain? (knowledge, vocabulary)"]
+        A["Data distribution & vocabulary mismatch"]
+    end
+    subgraph L2["Layer 2 — Behaviour: can it use what it knows?"]
+        B["Instruction following · Tool use · Reasoning · Structured output · Code · Multilingual · Long context"]
+    end
+    subgraph L3["Layer 3 — Calibration: does it refuse appropriately?"]
+        C["Over- and under-refusal"]
+    end
+    L1 --> L2 --> L3`}
+/>
+
+See [capability-gap diagnosis](/fine-tuning/foundations/capability-gap-diagnosis/) for the foundation and instruction-following tests.
+
+### The intervention menu
+
+| Intervention | Changes | Cost |
+| --- | --- | --- |
+| None (misdiagnosis) | Nothing | ~0 |
+| Prompt / system message | Instructions at inference | ~0 |
+| Tool schema / descriptions | Tool definitions | ~0 |
+| Constrained decoding | Decoding rules | Low |
+| RAG / retrieval fix | Context supplied to the model | Low–moderate |
+| Instruction tuning / SFT | Learned behaviour | Moderate |
+| PEFT (LoRA, QLoRA, …) | Small added parameters | Moderate |
+| Full fine-tuning | All weights | High |
+| Tokenizer extension | Vocabulary (+ new embeddings) | High (usually with continued pretraining) |
+| Continued pretraining (DAPT) | Domain knowledge | Very high |
+| Alignment retuning | Preference-driven behaviour, refusals | High |
+| Different base model | Everything | Highest, sometimes cheaper than forcing the wrong base |
+
+Costs span about three orders of magnitude; the whole point of diagnosis is not to pay for the expensive end when the cheap end suffices.
+
+### Master routing
+
+<Mermaid
+	client:visible
+	caption="Cheap fixes before training; calibration routed to alignment."
+	chart={`flowchart TD
+    S["Symptom (one at a time)"] --> F{"Foundation signal?<br/>high fertility, or confidently wrong<br/>until facts are given in context"}
+    F -->|"vocabulary"| T["Tokenizer extension (+ continued pretraining)"]
+    F -->|"knowledge, facts in context fix it"| R["RAG, or continued pretraining<br/>if large and permanent"]
+    F -->|"no / still fails with facts"| B{"Which capability?"}
+    B --> C1["Instruction following → test prompts first"]
+    B --> C2["Tools → fix schemas first"]
+    B --> C3["Reasoning → try CoT prompting first"]
+    B --> C4["Structured output → constrained decoding first"]
+    B --> C5["Code / multilingual / long context → their own tests"]
+    C1 & C2 & C3 & C4 & C5 --> G{"Gap confirmed after cheap fixes?"}
+    G -->|Yes| M["Choose a training method (below)"]
+    G -->|No| D["Done — no training"]
+    B -->|"Refusals"| A["Calibration → alignment stage (preference data)"]`}
+/>
+
+### Choosing the training method
+
+<Mermaid
+	client:visible
+	caption="From my chapter-7 routing lesson."
+	chart={`flowchart TD
+    A["Confirmed need to train"] --> Q1{"Foundation gap?"}
+    Q1 -->|Yes| F1["Continued pretraining (+ tokenizer)"]
+    Q1 -->|No| Q2{"Size of behaviour change?"}
+    Q2 -->|"broad overhaul"| Q3{"Plenty of data AND compute?"}
+    Q3 -->|Yes| F2["Full fine-tuning"]
+    Q3 -->|No| F3["Higher-rank LoRA"]
+    Q2 -->|"narrow gap"| Q4{"BF16 base fits in GPU memory<br/>with training overhead?"}
+    Q4 -->|Yes| F4["LoRA, moderate rank"]
+    Q4 -->|No| F5["QLoRA"]
+    Q2 -->|"very light / first experiment"| F6["Low-rank LoRA or IA³"]`}
+/>
+
+<Callout variant="corrected" title="Why QLoRA's quality is close to LoRA's" source="Dettmers et al. (2023), QLoRA">
+My routing lesson says the LoRA-vs-QLoRA choice is "purely a memory question" because "gradients never flow through the quantized weights". Gradients do flow **through** the (dequantized) base weights to reach adapters in earlier layers; what is true is that those weights are frozen, so no gradient is ever **applied** to them in 4-bit. The reason QLoRA is close in quality is empirical: with NF4, double quantisation and BF16 adapters, Dettmers et al. matched 16-bit LoRA and full fine-tuning on their benchmarks. Treat it as mostly a memory decision, but the forward pass does carry quantisation error. See [QLoRA](/fine-tuning/peft/qlora/).
+</Callout>
+
+## A worked example
+
+**Bundled complaint:** "Our internal tools assistant sometimes gives wrong answers, sometimes ignores formatting instructions, and occasionally refuses things it should do." Run the chart once **per symptom**:
+
+1. *Wrong answers*: fertility normal, still wrong with facts in context → a reasoning (or code) path, not a knowledge gap.
+2. *Ignored formatting*: structured-output diagnosis; often an instruction-following problem in disguise, or solved by constrained decoding.
+3. *Refusals*: calibration → alignment stage with preference data, not more SFT.
+
+Three symptoms, three causes, potentially three fixes with very different costs; "let's fine-tune it" would have missed all of that.
+
+**Method example** (from my lab): a structured-output schema for a 7B model on one 40 GB GPU. Check constrained decoding first. If generation quality still degrades on a complex schema: narrow gap → LoRA (14 GB BF16 base fits, no need for QLoRA), rank ~16, α ~32, attention projections to start; curated, schema-valid, loss-masked data; evaluate format validity and content correctness separately, plus a regression suite.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A doctor does not prescribe surgery for "I feel unwell". They take a history, form a differential diagnosis, run the cheapest test that separates the candidates, and only then treat.
+</TabItem>
+<TabItem label="🏭 Production">
+Keep a short "before fine-tuning" checklist in the team's process: precise failing examples, harness verified, prompt/schema/RAG variants tried, constrained decoding tried, regression suite ready. Most fine-tuning requests end at one of these steps.
+</TabItem>
+<TabItem label="🎤 Interview">
+Open with the diagnosis, not a technique. Name layers, cheap fixes first, matched intervention, calibration separate, validate with a regression suite.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="The familiar fix">
+Teams reach for the technique they know best. Write down the evidence that points to the cause before the fix; if you cannot, the diagnosis is not done.
+</Callout>

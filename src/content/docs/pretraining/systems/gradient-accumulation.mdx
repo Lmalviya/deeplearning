@@ -1,0 +1,170 @@
+---
+title: Gradient Accumulation
+description: Reach a large effective batch on limited memory by summing gradients over several micro-batches before one optimizer step — the loss-scaling rule, when it is exactly equivalent and when it is not, and how it combines with data parallelism.
+tags: [pretraining, systems, training]
+level: beginner
+prerequisites: [foundations/optimization/batch-size-scaling, pretraining/systems/training-memory-budget]
+related: [pretraining/systems/gradient-checkpointing, pretraining/systems/distributed-training, pretraining/objectives/causal-language-modeling]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "Want an effective batch of 512 but only 64 fit? Run 8 micro-batches, let `.backward()` **add** their gradients, then take one optimizer step."
+  - "Scale each micro-batch loss by 1/k (k = accumulation steps), or the summed gradient is k times too large — verified: forgetting it multiplies the gradient norm by exactly 8."
+  - "Exactly equal to one big batch only when every micro-batch has the same number of loss tokens; with padding/variable lengths, normalise by the **total token count** instead (measured cosine 0.98 otherwise)."
+  - "Costs wall-clock time (sequential passes), not quality. Global batch = micro-batch × k × data-parallel GPUs."
+  - "Different problem from gradient checkpointing (batch size vs activation memory); they combine well."
+key_formulas:
+  - label: Accumulated gradient
+    tex: 'g=\sum_{i=1}^{k}\nabla_\theta\frac{\mathcal L_i}{k}=\nabla_\theta\Big(\frac1k\sum_i\mathcal L_i\Big)'
+  - label: Token-exact version
+    tex: 'g=\nabla_\theta\frac{\sum_i\sum_{t\in i}\ell_t}{\sum_i n_i}'
+  - label: Global batch
+    tex: 'B_{\text{global}}=b_{\text{micro}}\times k\times N_{\text{DP}}'
+quick_gotchas:
+  - "Do not call optimizer.zero_grad() inside the micro-batch loop."
+  - "Under DDP, skip gradient all-reduce on non-final micro-batches (no_sync) or you pay k times the communication."
+  - "Learning-rate schedulers should step per optimizer step, not per micro-batch."
+coverage:
+  covered: [definition, motivation, code, tradeoffs, interview]
+  added: [math, visual, cost, failure-modes, production]
+  thin: []
+sources:
+  - LLM_Training/Chapter_03/lesson_04.md § 1–2, § 5
+references:
+  - title: PyTorch DistributedDataParallel.no_sync documentation
+    url: https://pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html
+  - title: Hugging Face (2024). Fixing Gradient Accumulation (per-token normalisation)
+    url: https://huggingface.co/blog/gradient_accumulation
+practice:
+  recall:
+    - q: What problem does gradient accumulation solve and how?
+      a: "A target batch too large for memory. Run k smaller micro-batches, each forward + backward; PyTorch adds gradients into .grad across calls; after k micro-batches take one optimizer step and zero the gradients."
+    - q: Why divide each micro-batch loss by k?
+      a: "Each micro-batch loss is already a mean over its tokens; summing k such gradients gives k times the gradient of the average loss, effectively multiplying the learning rate (and gradient-clipping threshold behaviour) by k. Dividing by k makes the accumulated gradient equal the gradient of the mean."
+  grill:
+    - q: Is accumulation always identical to a big batch?
+      a: "Only when every micro-batch contributes the same number of loss terms (and ignoring dropout randomness, floating-point summation order and batch-dependent layers like BatchNorm). With variable lengths or padding, mean-per-micro-batch then /k over-weights tokens in short micro-batches. Sum token losses and divide by the total number of valid tokens in the whole accumulated batch."
+    - q: How does accumulation interact with DDP?
+      a: "Global batch = micro-batch × k × world size. Gradients only need averaging across GPUs once per optimizer step, so wrap the first k − 1 backward passes in model.no_sync() to skip the all-reduce."
+  runit:
+    - prompt: "Simulate 8 accumulation steps without dividing the loss by 8. By what factor is the accumulated gradient norm larger than the true full-batch gradient?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        X, y = rng.standard_normal((64, 16)), rng.integers(0, 10, 64)
+        W = rng.standard_normal((16, 10)) * 0.1
+
+        def grad(Xb, yb):                              # gradient of mean cross-entropy for logits X @ W
+            z = Xb @ W; p = np.exp(z - z.max(1, keepdims=True)); p /= p.sum(1, keepdims=True)
+            p[np.arange(len(yb)), yb] -= 1
+            return Xb.T @ p / len(yb)
+
+        full = grad(X, y)
+        acc_div = sum(grad(X[i*8:(i+1)*8], y[i*8:(i+1)*8]) / 8 for i in range(8))
+        acc_nodiv = sum(grad(X[i*8:(i+1)*8], y[i*8:(i+1)*8]) for i in range(8))
+        print("with /8 equals full batch:", np.allclose(full, acc_div))
+        print(round(np.linalg.norm(acc_nodiv) / np.linalg.norm(full), 2))
+      answer: 8
+      tolerance: 0.01
+      explain: "Without the 1/k factor the gradient is exactly k = 8 times too large, equivalent to an 8× learning rate (until gradient clipping kicks in). With it, the accumulated gradient matches the full batch."
+changelog:
+  - date: 2026-12-02
+    summary: Built from LT chapter 3 lesson 4 (§1–2, §5); qualified 'mathematically identical' with a measured counter-example (unequal token counts); added DDP no_sync, global-batch formula and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Batch size](/foundations/optimization/batch-size-scaling/) is a training hyperparameter: LLM pretraining uses millions of tokens per step. But one GPU's memory limits how many sequences can go through forward and backward at once, mostly because of [activations](/pretraining/systems/training-memory-budget/).
+
+## The key idea
+
+Gradients are **linear**: the gradient of an average of losses is the average of their gradients. So process the big batch in pieces, add up the pieces' gradients, and step once.
+
+$$
+g=\sum_{i=1}^{k}\nabla_\theta\frac{\mathcal L_i}{k}=\nabla_\theta\Big(\frac1k\sum_i\mathcal L_i\Big)
+$$
+
+## How it works
+
+Target 512 sequences, 64 fit at once: $k=8$ micro-batches per optimizer step.
+
+```python
+k = 8
+optimizer.zero_grad()
+for i, batch in enumerate(loader):
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = model(**batch).loss / k            # scale so the sum is a mean
+    loss.backward()                               # .grad accumulates (adds)
+    if (i + 1) % k == 0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()                          # per optimizer step
+        optimizer.zero_grad()
+```
+
+**Why divide by $k$:** each micro-batch loss is already a mean; without the division the accumulated gradient is the **sum** of 8 means, 8× too large. Checked numerically: forgetting it multiplies the gradient norm by exactly 8.00; with it, the result equals the full-batch gradient.
+
+### Exact or not?
+
+<Callout variant="corrected" title="'Mathematically identical' needs a condition" source="Measured in PyTorch; Hugging Face (2024)">
+My lesson says accumulation produces "the exact same parameter update" as the large batch. That holds when every micro-batch contributes the same number of loss terms. In language modelling, padding and variable lengths make the counts differ, and "mean per micro-batch, then divide by $k$" gives each micro-batch equal weight regardless of how many real tokens it has. In a test where some micro-batches were mostly padding, the accumulated gradient had cosine similarity **0.98** with the true gradient, not 1. The fix: sum token losses and divide by the **total number of valid tokens** across all $k$ micro-batches. Dropout randomness and floating-point summation order also differ slightly.
+</Callout>
+
+### With data parallelism
+
+$$
+B_{\text{global}}=b_{\text{micro}}\times k\times N_{\text{DP}}
+$$
+
+Gradients only need averaging across GPUs once per optimizer step, so skip the all-reduce on the first $k-1$ micro-batches (`with model.no_sync():` in DDP; FSDP has equivalents).
+
+<Calculator
+	client:visible
+	title="Effective batch"
+	inputs={[
+		{ id: 'b', label: 'Micro-batch (sequences per GPU)', min: 1, max: 64, value: 4, log: true },
+		{ id: 'k', label: 'Accumulation steps k', min: 1, max: 128, value: 8, log: true },
+		{ id: 'n', label: 'Data-parallel GPUs', min: 1, max: 4096, value: 64, log: true },
+		{ id: 's', label: 'Sequence length', min: 512, max: 32768, value: 4096, log: true },
+	]}
+	outputs={[
+		{ label: 'Global batch (sequences)', expr: 'b*k*n', format: 'int' },
+		{ label: 'Tokens per optimizer step', expr: 'b*k*n*s', format: 'tokens', main: true },
+	]}
+	caption="4 × 8 × 64 sequences of 4,096 tokens ≈ 8.4M tokens per step, in the range used for 7–70B pretraining."
+/>
+
+## A worked example
+
+You move a job from 64 to 32 GPUs. Keep the global batch (and therefore the learning-rate setting) fixed by doubling $k$ from 8 to 16. Each step now takes about twice as long, but training dynamics are unchanged. Forgetting to adjust $k$ silently halves the batch.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Counting votes in several rooms and adding the tallies before announcing a result: the same answer as counting everyone in one hall, just slower.
+</TabItem>
+<TabItem label="💾 Cost">
+Memory: only one micro-batch of activations at a time. Time: $k$ sequential passes, slightly less efficient than one large pass. Quality: unchanged (with token-exact normalisation).
+</TabItem>
+<TabItem label="🎤 Interview">
+Accumulation vs [checkpointing](/pretraining/systems/gradient-checkpointing/): accumulation trades **time** for **batch size** at no quality cost; checkpointing trades **compute** for **activation memory**. Use both: checkpointing frees memory for a larger micro-batch, which reduces $k$.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Zeroing gradients every micro-batch">
+`optimizer.zero_grad()` inside the inner loop throws away all but the last micro-batch: the effective batch silently becomes $b_{\text{micro}}$.
+</Callout>
+
+<Callout variant="gotcha" title="Scheduler stepping per micro-batch">
+Stepping the learning-rate scheduler on every micro-batch runs warmup and decay $k$ times too fast.
+</Callout>

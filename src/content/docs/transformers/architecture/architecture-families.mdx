@@ -1,0 +1,208 @@
+---
+title: Architecture Families (Encoder, Decoder, Encoder–Decoder, Prefix-LM)
+description: One masking spectrum from fully bidirectional to fully causal — encoder-only, prefix-LM, encoder–decoder and decoder-only Transformers — what each is good at, and a constraint-driven way to choose among them (including MoE and long-context variants).
+tags: [transformers, architecture, design]
+level: intermediate
+prerequisites: [transformers/architecture/transformer, transformers/attention/attention-masking]
+related: [transformers/attention/cross-attention, nlp/encoder-models/bert, transformers/architecture/mixture-of-experts, transformers/position/rope-extensions]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 2
+tldr:
+  - "The families differ mainly in **where attention may look**: encoder-only (bidirectional), prefix-LM (bidirectional prefix + causal rest), decoder-only (causal); encoder–decoder splits the same idea into two stacks joined by cross-attention."
+  - "**Decoder-only** (GPT, LLaMA): the default for general generation — one stack, training matches inference, scales simply."
+  - "**Encoder–decoder** (T5, BART, Whisper): strong for clean input → output tasks; each token passes through only half the parameters, and the input is encoded bidirectionally."
+  - "**Encoder-only** (BERT, DeBERTa): understanding tasks — classification, NER, embeddings, reranking — cannot generate."
+  - "Choose by the binding constraint (task shape, cost per token, context length, team's ability to operate it), and check first that the problem is architectural at all."
+key_formulas:
+  - label: Prefix-LM mask (prefix length p)
+    tex: '\text{allowed}(i,j)\iff j\le i\ \ \text{or}\ \ j<p'
+quick_gotchas:
+  - "Instruction-tuned decoder-only models are purely causal even over the system prompt; they only resemble prefix-LM conceptually."
+  - "With a KV cache, decoder-only models also process the prompt only once."
+coverage:
+  covered: [definition, motivation, tradeoffs, interview]
+  added: [visual, math, cost, production, failure-modes]
+  thin: [code]
+sources:
+  - LLM_Training/01_PreTraining/lesson_03.md § 1 masking spectrum, § 2 prefix-LM, § 3 encoder–decoder, § 5 when each is chosen
+  - LLM_Training/01_PreTraining/lesson_06.md (all)
+references:
+  - title: Raffel et al. (2020). Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer (T5; architecture comparison §3.2)
+    url: https://arxiv.org/abs/1910.10683
+  - title: Wang et al. (2022). What Language Model Architecture and Pretraining Objective Work Best for Zero-Shot Generalization?
+    url: https://arxiv.org/abs/2204.05832
+  - title: Tay et al. (2023). UL2 — Unifying Language Learning Paradigms
+    url: https://arxiv.org/abs/2205.05131
+practice:
+  recall:
+    - q: Place the four families on the masking spectrum.
+      a: "Encoder-only: fully bidirectional. Prefix-LM: one stack, bidirectional among prefix tokens, causal after. Decoder-only: fully causal. Encoder–decoder: a bidirectional encoder stack plus a causal decoder stack that reads the encoder via cross-attention: the prefix-LM idea with two weight sets."
+    - q: Prefix-LM vs encoder–decoder?
+      a: "Same idea (understand the input bidirectionally, generate causally). Prefix-LM uses one shared stack and a mixed mask; encoder–decoder uses separate encoder and decoder weights connected by cross-attention, so input and output tokens each pass through only their own stack."
+    - q: Why is decoder-only the default for general LLMs?
+      a: "One stack and one objective (next token) that matches inference exactly; any task can be phrased as text continuation; simple to scale, serve (KV cache) and fine-tune; huge ecosystem. It wins on simplicity and generality rather than being best at every task."
+  grill:
+    - q: When is encoder–decoder still a good choice?
+      a: "Fixed input → output tasks with long inputs and short outputs (translation, summarisation, speech recognition, extraction). The input is encoded bidirectionally once, and for a given total parameter count each token is processed by only half of them, so encoder–decoder can match a decoder-only model's quality at lower compute. Whisper and many translation systems use it."
+    - q: Your dense decoder-only model is bad on 80-page documents. Switch to encoder–decoder?
+      a: "Diagnose first. Check whether the failure is architectural or data/training: is the context long enough, was the model fine-tuned on genuinely long documents, does retrieval from the middle work (needle tests)? Often long-context fine-tuning or better data fixes it. Name the binding constraint (latency, cost, context, operability) before proposing an architecture change."
+  runit:
+    - prompt: "Build the prefix-LM mask for 5 tokens with a prefix of 3 and count how many query–key pairs are allowed (vs 15 for a causal mask)."
+      code: |
+        import numpy as np
+        n, p = 5, 3
+        i, j = np.indices((n, n))
+        causal = j <= i
+        prefix_lm = (j <= i) | (j < p)
+        print(prefix_lm.astype(int))
+        print("causal:", causal.sum(), "prefix-LM:", prefix_lm.sum(), "bidirectional:", n * n)
+        print(prefix_lm.sum())
+      answer: 18
+      tolerance: 0.001
+      explain: "The 3×3 prefix block is fully open (9 pairs, 3 more than causal's 6 there); the generated rows stay causal. 15 causal pairs + 3 extra = 18, between causal (15) and bidirectional (25)."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT lesson 3 (masking spectrum, prefix-LM, encoder–decoder, when to choose) and lesson 6 (decision tree, constraint cases, diagnostic habit); corrected the encoder–decoder inference-efficiency argument; added a mask explorer and practice. Span corruption moves to the pretraining objectives.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+The [Transformer](/transformers/architecture/transformer/) block is the same everywhere, yet BERT, GPT, T5 and LLaMA behave very differently. What actually distinguishes the families, and how do you choose one for a real system?
+
+## The key idea
+
+It is one spectrum of **how much bidirectional attention you allow, and where**:
+
+<MaskGrid
+	client:visible
+	title="The masking spectrum (rows = queries)"
+	n={8}
+	w={4}
+	wLabel="Prefix length p"
+	presets={[
+		{ label: 'Encoder-only (BERT)', expr: 'true', note: 'Every token sees every token: best understanding, cannot generate left-to-right.' },
+		{ label: 'Prefix-LM', expr: 'j <= i || j < w', note: 'The prefix (prompt, source) is read bidirectionally; generated tokens stay causal. One stack.' },
+		{ label: 'Decoder-only (GPT, LLaMA)', expr: 'j <= i', note: 'Fully causal: training matches generation exactly.' },
+	]}
+	caption="Encoder–decoder (T5) realises the prefix-LM idea with two stacks: a bidirectional encoder for the input and a causal decoder that reads it through cross-attention."
+/>
+
+## How it works
+
+### Encoder-only
+
+Bidirectional self-attention, pretrained with masked-token objectives ([BERT](/nlp/encoder-models/bert/), RoBERTa, [DeBERTa](/nlp/encoder-models/deberta/)). Produces a contextual vector per token; used with task heads for classification, NER, embeddings and reranking. Cannot generate text left to right.
+
+### Decoder-only
+
+Causal self-attention, next-token objective (GPT, LLaMA, Mistral, Qwen). Every task is phrased as continuing text. Training and inference use the same mask and objective, so there is no train/inference mismatch, and serving uses the [KV cache](/transformers/efficient-attention/kv-cache/).
+
+### Prefix-LM
+
+One decoder stack, but the prefix gets full bidirectional attention among itself while the rest is causal:
+
+```
+              Translate:  The   cat   Le    chat
+Translate:   [   0,       0,    0,   -∞,   -∞ ]
+The          [   0,       0,    0,   -∞,   -∞ ]
+cat          [   0,       0,    0,   -∞,   -∞ ]
+Le           [   0,       0,    0,    0,   -∞ ]
+chat         [   0,       0,    0,    0,    0 ]
+```
+
+The instruction or source text benefits from two-sided context; the output keeps the causal property needed for generation. Used in UniLM, U-PaLM/UL2-style training, and many vision-language models where the image prefix is bidirectional.
+
+### Encoder–decoder
+
+A bidirectional encoder reads the input; a causal decoder generates the output and reads the encoder through [cross-attention](/transformers/attention/cross-attention/) (T5, BART, mT5, Whisper).
+
+| | Prefix-LM | Encoder–decoder |
+| --- | --- | --- |
+| Weights | One shared stack | Separate encoder and decoder |
+| Input processing | Bidirectional within the prefix | Bidirectional encoder, run once |
+| Best for | Single-stack simplicity | Clear input → output tasks |
+
+<Callout variant="corrected" title="Where encoder–decoder actually saves compute" source="Raffel et al. (2020), §3.2.2; KV-cache mechanics">
+My lesson says encoder–decoder is more efficient for long-input/short-output tasks "since the encoder runs once and its output is cached, versus a decoder-only model that reprocesses the full input as part of its causal sequence". A decoder-only model also processes the prompt once (prefill) and caches it. The real differences: with the same **total** parameters, an encoder–decoder sends each input token only through the encoder and each output token only through the decoder, so it costs about as much per token as a decoder-only model of **half** the size (the T5 paper's argument); and the input is encoded bidirectionally.
+</Callout>
+
+## A worked example: choosing under constraints
+
+My lessons' decision tree, a starting heuristic to state quickly and then refine:
+
+<Mermaid
+	client:visible
+	caption="Pick by the binding constraint, then name the cost of the choice."
+	chart={`flowchart TD
+    Q1{"Clear, fixed input → output task?<br/>(translate, summarise, extract, ASR)"}
+    Q1 -->|"Yes, long input / short output"| ED["Encoder–decoder<br/>(or decoder-only, for ecosystem reasons)"]
+    Q1 -->|"No: open-ended chat, code, general"| Q2
+    Q2{"Capacity per FLOP the binding constraint<br/>at very large scale?"}
+    Q2 -->|Yes| MOE["MoE decoder-only"]
+    Q2 -->|No| Q3
+    Q3{"Must reason over 100K+ tokens?"}
+    Q3 -->|Yes| LC["Decoder-only + long-context training / RoPE scaling"]
+    Q3 -->|No| D["Dense decoder-only"]
+    U["Understanding only<br/>(classify, embed, rerank)"] --> ENC["Encoder-only"]`}
+/>
+
+| Case | Reasonable choice | The cost to name |
+| --- | --- | --- |
+| Cheap, high-volume support chatbot | Small dense decoder-only | Leaves MoE efficiency unused; simplest to operate |
+| Summarising 50-page contracts at volume | Encoder–decoder or decoder-only (both defensible) | Two stacks to maintain vs ecosystem/tooling advantages |
+| Max capability per training dollar | [MoE](/transformers/architecture/mixture-of-experts/) decoder | Expert-parallel serving, load balancing, harder debugging |
+| Assistant over a whole codebase | Decoder-only + [long context](/transformers/position/rope-extensions/) | Needs genuinely long training data, not just position tricks |
+| Semantic search | Encoder (bi-encoder + cross-encoder reranker) | Separate model from the generator |
+
+**Diagnose before prescribing.** Before "switch architectures", ask: is this an architecture problem or a data/training problem? What is the binding constraint (latency, training budget, serving complexity, team skills)? What is the fallback if the ideal choice is too hard to operate? A dense model your team can debug at 2 a.m. often beats a theoretically better MoE nobody understands.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Encoder: a reader who sees the whole page at once. Decoder: a writer who can only look back at what is already written. Prefix-LM: a writer who first reads the brief properly, then writes. Encoder–decoder: two people, a reader who briefs a writer.
+</TabItem>
+<TabItem label="💾 Cost">
+Per token, compute ≈ 2 × the parameters it passes through. Decoder-only: all of them for every token. Encoder–decoder: half for input tokens, half (plus cross-attention) for output tokens. MoE: only the active experts.
+</TabItem>
+<TabItem label="🏭 Production">
+<Added>
+- Almost all general chat/code LLMs since 2023 are decoder-only (dense or MoE).
+- Encoder–decoder lives on in speech (Whisper), translation and some summarisation/extraction systems; T5 variants remain popular for fine-tuned seq2seq tasks.
+- Encoder-only models dominate embeddings, classification and reranking because they are small and fast.
+</Added>
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why decoder-only?"** Simplicity and generality at scale; objective matches inference. **"Why encoder–decoder?"** Clean input → output tasks; bidirectional input; half the parameters per token. **Always** name the trade-off axis and a real cost.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Encoder-only | Prefix-LM | Encoder–decoder | Decoder-only |
+| --- | --- | --- | --- | --- |
+| Attention over input | Bidirectional | Bidirectional | Bidirectional | Causal |
+| Generates text | No | Yes | Yes | Yes |
+| Stacks | 1 | 1 | 2 | 1 |
+| Typical objective | Masked tokens | Prefix → continuation | Span corruption / denoising | Next token |
+| Examples | BERT, DeBERTa | UniLM, many VLMs | T5, BART, Whisper | GPT, LLaMA, Mistral |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="'Prefix-LM' chat models">
+My lesson notes that a system prompt + user turn + generation resembles prefix-LM. Conceptually yes, but instruction-tuned decoder-only models are still causal over the system prompt; nothing becomes bidirectional at inference.
+</Callout>
+
+<Callout variant="gotcha" title="Architecture as the default fix">
+Most "the model can't do X" problems are data, prompt, fine-tuning or evaluation issues. An architecture change is the most expensive possible fix; make it last.
+</Callout>

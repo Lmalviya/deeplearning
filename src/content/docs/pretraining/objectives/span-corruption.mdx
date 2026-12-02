@@ -1,0 +1,124 @@
+---
+title: Span Corruption (T5)
+description: T5's denoising objective — replace random spans with sentinel tokens, let a bidirectional encoder read the corrupted text, and have the decoder generate only the missing spans; why it is efficient and how it relates to MLM, causal LM and UL2.
+tags: [pretraining, objectives, encoder-decoder]
+level: intermediate
+prerequisites: [pretraining/objectives/masked-language-modeling, transformers/architecture/architecture-families]
+related: [transformers/attention/cross-attention, pretraining/objectives/causal-language-modeling]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "Corrupt ~15% of tokens in spans (mean length 3); each span becomes one **sentinel** token in the encoder input."
+  - "The decoder generates only the missing spans, each preceded by its sentinel: `<X> sat on the <Y> all <Z>`."
+  - "Encoder: full bidirectional view of the corrupted text. Decoder: causal LM loss on a short target, so training is cheap per example."
+  - "Spans are closer to real omissions than single tokens, and the target is much shorter than reconstructing the whole input."
+  - "UL2 mixes span corruption at several lengths/rates with prefix-LM-style objectives."
+key_formulas:
+  - label: Decoder loss over the target y (spans + sentinels)
+    tex: '\mathcal L=-\sum_{t}\log P_\theta(y_t\mid y_{<t},\ \mathrm{Enc}(\tilde x))'
+quick_gotchas:
+  - "Sentinels are ordered vocabulary entries (<extra_id_0>, <extra_id_1>, …) and must match between input and target."
+  - "Fine-tuned T5 models expect task prefixes or formats they were trained with; raw span-corruption checkpoints only 'fill in sentinels'."
+coverage:
+  covered: [definition, motivation, tradeoffs]
+  added: [math, visual, code, cost, interview, failure-modes]
+  thin: [production]
+sources:
+  - LLM_Training/01_PreTraining/lesson_03.md § 4 T5's span corruption objective
+references:
+  - title: Raffel et al. (2020). Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer (T5)
+    url: https://arxiv.org/abs/1910.10683
+  - title: Tay et al. (2023). UL2 — Unifying Language Learning Paradigms
+    url: https://arxiv.org/abs/2205.05131
+practice:
+  recall:
+    - q: Describe span corruption with an example.
+      a: "Pick random spans covering ~15% of tokens (mean span length 3). Replace each span in the input with a unique sentinel; the target lists each sentinel followed by the tokens it replaced, ending with a final sentinel. 'The cat sat on the mat and slept all afternoon' → input 'The cat <X> mat and slept <Y> afternoon', target '<X> sat on the <Y> all <Z>'."
+    - q: How does span corruption differ from MLM and causal LM?
+      a: "Vs MLM: predicts variable-length spans, generated autoregressively, instead of independent single tokens. Vs causal LM: the encoder sees the whole corrupted input bidirectionally before the decoder writes anything, and the loss covers only the short target."
+  grill:
+    - q: Why is span corruption compute-efficient?
+      a: "The decoder target contains only the removed spans plus sentinels, roughly 15% of the input length plus a few sentinels, so decoder sequence length (and its cost) is small; reconstructing the entire input would make the target as long as the input. In T5's comparison it performed as well as alternatives at lower cost."
+  runit:
+    - prompt: "Corrupt 'The cat sat on the mat and slept all afternoon' by removing tokens 2–4 ('sat on the') and token 8 ('all'). How many tokens are in the decoder target, counting sentinels?"
+      code: |
+        words = "The cat sat on the mat and slept all afternoon".split()
+        spans = [(2, 5), (8, 9)]                     # [start, end) word indices
+        sentinels = ["<X>", "<Y>", "<Z>"]
+        inp, tgt, last = [], [], 0
+        for k, (s, e) in enumerate(spans):
+            inp += words[last:s] + [sentinels[k]]
+            tgt += [sentinels[k]] + words[s:e]
+            last = e
+        inp += words[last:]
+        tgt += [sentinels[len(spans)]]
+        print("input :", " ".join(inp))
+        print("target:", " ".join(tgt))
+        print(len(tgt))
+      answer: 7
+      tolerance: 0.001
+      explain: "Target '<X> sat on the <Y> all <Z>': 4 original tokens + 3 sentinels = 7, versus 10 tokens to regenerate the whole sentence. At realistic lengths (512 tokens, 15% corruption) the target is about a fifth of the input."
+changelog:
+  - date: 2026-12-02
+    summary: Built from LT pretraining lesson 3 §4; added T5's corruption rate and span length, the efficiency argument with numbers, code, UL2 and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[MLM](/pretraining/objectives/masked-language-modeling/) predicts single tokens independently and cannot generate; [causal LM](/pretraining/objectives/causal-language-modeling/) generates but never sees right context. An [encoder–decoder](/transformers/architecture/architecture-families/) model needs an objective that uses its bidirectional encoder **and** trains its generating decoder.
+
+## The key idea
+
+**Denoising with spans.** Delete random spans of text, mark each gap with a sentinel, let the encoder read the damaged text with full bidirectional attention, and train the decoder to write out only what was deleted.
+
+## How it works
+
+<Mermaid
+	client:visible
+	caption="My lesson's example: two spans removed."
+	chart={`flowchart LR
+    O["The cat sat on the mat and slept all afternoon"] --> I["Encoder input:<br/>The cat &lt;X&gt; mat and slept &lt;Y&gt; afternoon"]
+    O --> T["Decoder target:<br/>&lt;X&gt; sat on the &lt;Y&gt; all &lt;Z&gt;"]
+    I -->|"bidirectional encoder + cross-attention"| T`}
+/>
+
+- T5 corrupts **15%** of tokens with a **mean span length of 3**; each span collapses to one sentinel (`<extra_id_0>`, `<extra_id_1>`, …).
+- The target lists each sentinel followed by its missing tokens, ending with a final sentinel.
+- The loss is ordinary causal cross-entropy **within the decoder**, conditioned on the encoder output through [cross-attention](/transformers/attention/cross-attention/):
+
+$$
+\mathcal L=-\sum_t\log P_\theta(y_t\mid y_{<t},\ \mathrm{Enc}(\tilde x))
+$$
+
+## A worked example
+
+The sentence has 10 tokens. Encoder input: 7 kept tokens + 2 sentinels = 9. Decoder target: 4 removed tokens + 3 sentinels = **7**, versus 10 to regenerate everything. For a 512-token input, about 77 tokens are removed in ~26 spans, giving a target of about 100 tokens: the decoder runs on a fifth of the length.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A document with some phrases blacked out. You read the whole page (encoder), then write down only the missing phrases, labelled by which black box they belong to (decoder).
+</TabItem>
+<TabItem label="💾 Cost">
+Encoder cost ≈ full input; decoder cost ≈ 15–20% of the input length. T5's systematic comparison found span corruption at least as good as MLM-style and prefix-LM objectives while cheaper to train.
+</TabItem>
+<TabItem label="🏭 Production">
+T5, mT5, Flan-T5 and ByT5 are pretrained this way. UL2 mixes "R-denoisers" (short spans), "X-denoisers" (long spans / high rates) and an "S-denoiser" (prefix-LM), and UL2-style mixtures were also used to continue training decoder-only models (U-PaLM).
+</TabItem>
+<TabItem label="🎤 Interview">
+State the input/target format with sentinels, why spans (realistic omissions, generation practice), and why it is efficient (short target). Contrast with MLM and causal LM in one sentence each.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Using a raw T5 checkpoint as a chatbot">
+A span-corruption checkpoint has only learned to fill sentinels. Without fine-tuning (e.g. Flan-T5) it will not follow instructions.
+</Callout>

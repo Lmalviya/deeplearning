@@ -18,9 +18,9 @@ tldr:
   - "In PyTorch: `torch.autocast(\"cuda\", dtype=torch.bfloat16)` picks per-op precision; for FP16 add `torch.amp.GradScaler(\"cuda\")`."
 key_formulas:
   - label: Loss scaling (FP16)
-    tex: g=\frac{1}{S}\,\nabla_\theta\big(S\cdot\mathcal{L}\big),\qquad S\ \text{halved on overflow, grown after N clean steps}
+    tex: 'g=\frac{1}{S}\,\nabla_\theta\big(S\cdot\mathcal{L}\big),\qquad S\ \text{halved on overflow, grown after N clean steps}'
   - label: Training memory with Adam (bytes per parameter)
-    tex: \underbrace{2}_{\text{bf16 w}}+\underbrace{2}_{\text{bf16 grad}}+\underbrace{4}_{\text{fp32 master}}+\underbrace{8}_{\text{Adam } m,v}=16
+    tex: '\underbrace{2}_{\text{bf16 w}}+\underbrace{2}_{\text{bf16 grad}}+\underbrace{4}_{\text{fp32 master}}+\underbrace{8}_{\text{Adam } m,v}=16'
 quick_gotchas:
   - "No FP32 master copy → loss looks fine early, then the model stops improving."
   - "FP16 NaN that disappears in FP32 or BF16 is a range problem, not an exploding-gradient problem; clipping alone will not fix it."

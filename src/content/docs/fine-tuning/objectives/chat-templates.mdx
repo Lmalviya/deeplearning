@@ -1,0 +1,187 @@
+---
+title: Chat Templates and Special Tokens
+description: How a conversation becomes one token sequence — role delimiters and special tokens (ChatML, LLaMA-2, LLaMA-3), the generation prompt, apply_chat_template and Jinja templates in tokenizer_config.json, and the bugs that come from mismatched templates, double BOS, and untrained special tokens.
+tags: [fine-tuning, sft, tokenization]
+level: beginner
+prerequisites: [fine-tuning/objectives/instruction-tuning, nlp/tokenization/subword-tokenization]
+related: [fine-tuning/objectives/sft-data-preparation, fine-tuning/peft/lora, fine-tuning/objectives/tool-calling]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 30
+tldr:
+  - "A model sees one flat token sequence. A **chat template** turns a list of messages (system/user/assistant) into that sequence using **special tokens** that mark roles and turn ends."
+  - "Each model family has its own: ChatML (`<|im_start|>role ... <|im_end|>`), LLaMA-2 (`[INST] ... [/INST]`, `<<SYS>>`), LLaMA-3 (`<|start_header_id|>role<|end_header_id|>\\n\\n ... <|eot_id|>`)."
+  - "The template lives as Jinja code in `tokenizer_config.json`; `tokenizer.apply_chat_template(messages, add_generation_prompt=True)` renders it. Never hand-build it."
+  - "The **generation prompt** (the assistant header) is appended at inference so the model starts answering; the end-of-turn token is what it must learn to emit to stop."
+  - "Mismatch between training and inference templates, a doubled BOS, or new special tokens with untrained embeddings are silent quality killers."
+key_formulas: []
+quick_gotchas:
+  - "apply_chat_template already inserts BOS for LLaMA-3; tokenizing its output with add_special_tokens=True adds a second one."
+  - "Adding ChatML tokens to a base model creates untrained embeddings; train embed_tokens and lm_head (LoRA modules_to_save) or reuse existing reserved tokens."
+  - "Set generation to stop on the end-of-turn token (e.g. <|eot_id|>), not only on the tokenizer's default EOS."
+coverage:
+  covered: [definition, motivation, code]
+  added: [failure-modes, interview, tradeoffs]
+  thin: [math, visual, cost]
+sources:
+  - Fine_Tuning/5_Training_Objectives/Lesson_5_2.md § Prompt Templates
+  - LLM_Training/Chapter_07/lesson_03.md § 2 Common dataset formats
+references:
+  - title: Hugging Face — Chat templates documentation
+    url: https://huggingface.co/docs/transformers/main/en/chat_templating
+  - title: Meta Llama 3 model card (prompt format)
+    url: https://www.llama.com/docs/model-cards-and-prompt-formats/meta-llama-3/
+  - title: OpenAI ChatML description (openai-python, 2023)
+    url: https://github.com/openai/openai-python/blob/release-v0.28.0/chatml.md
+practice:
+  recall:
+    - q: What does add_generation_prompt=True do?
+      a: "It appends the header that opens an assistant turn (e.g. '<|im_start|>assistant\\n' or '<|start_header_id|>assistant<|end_header_id|>\\n\\n') so the model's next tokens are the reply. Use it at inference, not on training examples that already contain the assistant turn."
+    - q: Why did chat formats move from Alpaca-style text markers to special-token templates?
+      a: "Alpaca's '### Instruction / ### Response' handles a single turn and can collide with ordinary text. Special-token templates represent any number of turns, distinguish system/user/assistant/tool roles, and cannot be forged by user text when the tokenizer only produces those tokens from the template."
+  grill:
+    - q: You LoRA-fine-tune a LLaMA-2 base model with ChatML, adding <|im_start|> and <|im_end|> as new tokens. The model emits garbage around turn boundaries and never stops. Why?
+      a: "The new tokens' embedding rows (input and lm_head) start untrained, and plain LoRA freezes the embedding matrices, so the model cannot learn to read or emit them. Fix: train embed_tokens and lm_head (modules_to_save in PEFT), initialise the new rows sensibly, or use a template built from existing tokens."
+  runit:
+    - prompt: "A template already starts with BOS, and the tokenizer prepends BOS again by default. How many BOS tokens does the model see?"
+      code: |
+        BOS = "<|begin_of_text|>"
+        def llama3_template(messages, add_generation_prompt=False):
+            out = BOS
+            for m in messages:
+                out += f"<|start_header_id|>{m['role']}<|end_header_id|>\n\n{m['content']}<|eot_id|>"
+            if add_generation_prompt:
+                out += "<|start_header_id|>assistant<|end_header_id|>\n\n"
+            return out
+        def tokenize(text, add_special_tokens=True):        # toy: split on special tokens
+            return ([BOS] if add_special_tokens else []) + text.replace("<|", "\0<|").replace("|>", "|>\0").split("\0")
+        msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Capital of France?"}]
+        prompt = llama3_template(msgs, add_generation_prompt=True)
+        print(repr(prompt[-45:]))
+        print("BOS count (default tokenize):", tokenize(prompt).count(BOS))
+        print("BOS count (add_special_tokens=False):", tokenize(prompt, add_special_tokens=False).count(BOS))
+        print(tokenize(prompt).count(BOS))
+      answer: 2
+      tolerance: 0
+      explain: "Two BOS tokens: one from the template, one from the tokenizer. The model never saw that during training and quality drops quietly. Either call apply_chat_template(..., tokenize=True) directly or tokenize its text with add_special_tokens=False."
+changelog:
+  - date: 2026-12-02
+    summary: New page (missing core concept) built from the template sections of FT Lesson 5.2 and LT chapter 7 lesson 3; corrected the LLaMA-3 format; added generation prompt, Jinja templates, double-BOS and untrained-special-token pitfalls.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Added>
+This page fills a gap: my notes rely on chat templates everywhere (instruction tuning, masking, tool calling) but the planned lesson on them was never written.
+</Added>
+
+## The problem
+
+A chat is a list of messages with roles; a transformer reads one flat sequence of tokens. Something must encode "this part is the system's instruction, this is the user, now the assistant speaks, and here the turn ends", identically at training and inference.
+
+## The key idea
+
+A **chat template**: a fixed rule that serialises messages into text with **special tokens** marking roles and turn boundaries. Each model family defines its own, ships it with its tokenizer, and was trained on exactly that format.
+
+## How it works
+
+### Three common formats
+
+**ChatML** (OpenAI, Qwen, many open fine-tunes):
+
+```text
+<|im_start|>system
+You are a helpful assistant.<|im_end|>
+<|im_start|>user
+What is 2+2?<|im_end|>
+<|im_start|>assistant
+4<|im_end|>
+```
+
+**LLaMA-2 chat:**
+
+```text
+<s>[INST] <<SYS>>
+You are a helpful assistant.
+<</SYS>>
+
+What is 2+2? [/INST] 4 </s>
+```
+
+**LLaMA-3:**
+
+```text
+<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+
+You are a helpful assistant.<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+What is 2+2?<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+
+4<|eot_id|>
+```
+
+<Callout variant="corrected" title="Blank line after each LLaMA-3 header" source="Meta Llama 3 prompt-format documentation">
+My FT lesson writes `<|start_header_id|>user<|end_header_id|>` followed directly by the message. The official format has `\n\n` after every `<|end_header_id|>`. Small differences like this are exactly why templates should come from the tokenizer, not be typed by hand.
+</Callout>
+
+### The template is code shipped with the tokenizer
+
+`tokenizer_config.json` contains a `chat_template` field written in Jinja. `apply_chat_template` renders it:
+
+```python
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("meta-llama/Meta-Llama-3-8B-Instruct")
+
+messages = [{"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Capital of France?"}]
+
+ids = tok.apply_chat_template(messages, add_generation_prompt=True,
+                              return_tensors="pt")          # inference: ends with assistant header
+text = tok.apply_chat_template(messages + [{"role": "assistant", "content": "Paris."}],
+                               tokenize=False)              # training: full conversation
+```
+
+- **Generation prompt** (`add_generation_prompt=True`): appends the assistant header so the next tokens are the reply. Use at inference only.
+- **End-of-turn token** (`<|im_end|>`, `<|eot_id|>`, `</s>`): the model must emit it to stop; label it in training and configure generation to stop on it.
+
+<Added>
+**Why special tokens instead of text markers.** Alpaca's `### Instruction:` / `### Response:` handles one turn, has no system or tool roles, and can collide with ordinary text (a user can type "### Response:"). Special tokens that the tokenizer only produces from the template give unambiguous, multi-turn, multi-role structure. Tool-calling templates add further roles (`tool`, `ipython`) for function results; see [tool calling](/fine-tuning/objectives/tool-calling/).
+</Added>
+
+### Base vs instruct models
+
+Instruct models were trained with their template; use it exactly. Base models know none; you may pick any, but:
+
+- If you **add** new special tokens, their embedding rows are random and untrained. Plain LoRA freezes embeddings, so also train `embed_tokens` and `lm_head` (`modules_to_save` in PEFT), or reuse tokens that already exist (LLaMA-3 base includes `<|eot_id|>` and reserved tokens).
+- Set the same template on the tokenizer you save, so serving software (vLLM, TGI, Ollama) applies it.
+
+## A worked example
+
+The Practice Run-it renders a LLaMA-3 prompt and tokenizes it the way many scripts accidentally do (template text + default tokenizer call), producing **two** BOS tokens. The fix is a single tokenization path: `apply_chat_template(..., tokenize=True)`, or `tokenizer(text, add_special_tokens=False)`.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Stage directions in a script: "ALICE:", "BOB:", "(exit)". An actor trained on one script format gets confused if the next script marks speakers differently.
+</TabItem>
+<TabItem label="🏭 Production">
+Store the template with the model artefact, render prompts only through it, and add a test that compares the training-time and serving-time rendering of the same conversation byte for byte.
+</TabItem>
+<TabItem label="🎤 Interview">
+Know what a template is, where it lives (Jinja in tokenizer_config), the generation prompt, stop tokens, and the three classic bugs: mismatch, double BOS, untrained new tokens.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Wrong stop token at serving time">
+LLaMA-3-Instruct ends turns with `<|eot_id|>`, while the tokenizer's default EOS is `<|end_of_text|>`. Servers that only stop on the default EOS let the model run on and write a fake next turn. Configure stop tokens explicitly (`generation_config.eos_token_id` can be a list).
+</Callout>
+
+<Callout variant="gotcha" title="Template mismatch">
+Fine-tuning with ChatML and serving with the base model's LLaMA-3 template (or vice versa) gives a model that half-works: formatting drifts, system prompts are ignored, stopping is erratic. Pin one template for both.
+</Callout>

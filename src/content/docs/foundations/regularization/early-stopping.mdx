@@ -1,0 +1,157 @@
+---
+title: Early Stopping
+description: Watch validation performance and keep the best checkpoint instead of the last one — a free regulariser, with patience to ride out noise.
+tags: [regularization, training, fine-tuning]
+level: beginner
+prerequisites: [foundations/regularization/bias-variance]
+related: [foundations/regularization/overfitting-underfitting, fine-tuning/hyperparameters/fine-tuning-hyperparameters, foundations/regularization/l1-l2-elastic-net, evaluation/design/eval-design]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 4
+tldr:
+  - "Evaluate on a validation set during training; when validation stops improving, stop — and **restore the best checkpoint**, not the last."
+  - "**Patience**: wait N evaluations without improvement before stopping, so normal noise does not trigger a stop. Fine-tuning: 1–3 epochs, or a few eval steps."
+  - "It limits how far parameters move from initialisation; for linear models with gradient descent it behaves much like L2 regularisation."
+  - "Monitor the metric you care about: for imbalanced tasks, F1 or AUC, not just validation loss."
+  - "The real value is **checkpoint selection**: training usually degrades a little before patience runs out."
+key_formulas:
+  - label: Return the best checkpoint, not the last
+    tex: '\hat\theta=\theta_{t^*},\qquad t^*=\arg\min_{s\le t}\ \mathcal L_{val}(s)'
+quick_gotchas:
+  - "Returning the final model instead of the best checkpoint throws away the benefit."
+  - "Using the test set for early stopping leaks it into model selection; use a separate validation set."
+  - "A learning-rate schedule that is still decaying can make validation improve late; set patience with the schedule in mind."
+coverage:
+  covered: [definition, motivation, code, tradeoffs, interview]
+  added: [visual, math, failure-modes, production]
+  thin: []
+sources:
+  - re/Regularization/Chapter_1.md § 7 Early stopping, § 9 (interview question)
+  - LLM_Training/Chapter_08/lesson_05.md § 1 Early stopping
+references:
+  - title: Prechelt (1998). Early Stopping — But When?
+  - title: Goodfellow, Bengio & Courville (2016). Deep Learning, §7.8 (early stopping as L2 regularisation)
+    url: https://www.deeplearningbook.org/contents/regularization.html
+  - title: Hugging Face Transformers — EarlyStoppingCallback, load_best_model_at_end
+    url: https://huggingface.co/docs/transformers/main_classes/callback
+practice:
+  recall:
+    - q: Describe early stopping precisely.
+      a: "Evaluate on a validation set at regular intervals, track the best value and save that checkpoint; if the metric has not improved for `patience` evaluations, stop and return the best checkpoint, not the final weights."
+    - q: Why use patience instead of stopping at the first non-improvement?
+      a: "Validation metrics fluctuate from evaluation to evaluation, especially with small fine-tuning sets. Patience lets you tell a real trend from noise before committing."
+    - q: How is early stopping related to L2 regularisation?
+      a: "Both limit how far parameters travel from initialisation. For linear models trained by gradient descent, stopping after t steps with learning rate η behaves like L2 with λ ≈ 1/(ηt)."
+  grill:
+    - q: Your fine-tune's validation loss keeps falling but task F1 on the rare class drops. What do you monitor?
+      a: "The metric you care about (rare-class F1, PR-AUC, or a task score) — validation loss can improve on the majority class while the important behaviour degrades. Early-stop on that metric, or on a combination, and keep logging loss for diagnosis."
+  breakit:
+    - title: Shipping the overfit epoch
+      symptoms: "A fine-tune ran 5 epochs with early stopping (patience 2). Validation loss was best at epoch 2. The deployed model behaves noticeably worse than the epoch-2 evaluation suggested."
+      postmortem: "Training stopped correctly after epoch 4, but the pipeline saved and deployed the final weights instead of reloading the best checkpoint, so it shipped a model two epochs past the optimum and already overfitting. Save the best checkpoint and reload it at the end (`load_best_model_at_end=True` in HF Trainer)."
+      root_cause: Using the last checkpoint instead of the best one.
+changelog:
+  - date: 2026-12-02
+    summary: Merged the early-stopping sections from the regularization chapter and the fine-tuning validation lesson; added the L2 connection, HF settings and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Training loss keeps going down as long as you train. Validation loss usually goes down too, then flattens, then rises once the model starts memorising the training set. If you simply train for a fixed number of epochs you will usually stop too early or too late, and in fine-tuning, where datasets are small and overfitting comes fast, "too late" can be one epoch.
+
+## The key idea
+
+**Let the validation set decide when to stop.** Evaluate regularly, remember the best checkpoint, stop once validation has not improved for a while, and return that best checkpoint. It is a regulariser that needs no change to the model and no penalty strength to tune.
+
+<FunctionPlot
+	client:visible
+	integerX
+	title="Training vs validation loss (stylised)"
+	x={[0, 30]}
+	y={[0, 3]}
+	xLabel="epoch"
+	yLabel="loss"
+	params={[{ id: 'o', label: 'Overfitting onset (epoch)', min: 3, max: 25, step: 1, value: 10 }]}
+	curves={[
+		{ label: 'Training loss', expr: '0.3 + 2.4*exp(-x/6)' },
+		{ label: 'Validation loss', expr: '0.6 + 2.1*exp(-x/6) + (x > o ? 0.04*(x-o)**1.3 : 0)' },
+	]}
+	marks={[{ x: 'o', label: 'best checkpoint ≈ here' }]}
+	caption="Training loss keeps falling; validation loss bottoms out and then rises. Early stopping keeps the checkpoint near the bottom of the validation curve."
+/>
+
+## How it works
+
+```python
+best_val, patience, bad = float("inf"), 3, 0
+for epoch in range(max_epochs):
+    train_one_epoch(model)
+    val = evaluate(model, val_loader)
+    if val < best_val:
+        best_val, bad = val, 0
+        torch.save(model.state_dict(), "best.pt")       # remember the best
+    else:
+        bad += 1
+        if bad >= patience:
+            break
+model.load_state_dict(torch.load("best.pt"))            # return the BEST, not the last
+```
+
+**Patience.** Validation numbers fluctuate. Stopping at the first uptick risks reacting to noise. Patience waits for $P$ evaluations without improvement before stopping. Too small and you stop before real convergence; too large and you waste compute. For fine-tuning, where runs are only a few epochs long, 1–3 epochs (or a few evaluation steps) is typical.
+
+**Restore the best checkpoint.** By the time patience runs out, the model has trained $P$ more evaluations past the optimum and is already a little overfit. My fine-tuning notes stress this: early stopping's real value is **checkpoint selection**, not merely cutting training short.
+
+**What to monitor.** Validation loss is the default. For imbalanced tasks or when loss does not track what you care about, monitor F1, AUC or a task score: loss can keep improving while rare-class performance gets worse.
+
+### Why it regularises
+
+Early in training the model is underfit (high bias); later it starts fitting training-specific noise (variance rises). Stopping at the validation optimum picks the best balance, effectively limiting the model's capacity by limiting how far its parameters travel from initialisation.
+
+<Added>
+For a linear model trained by gradient descent from zero, stopping after $t$ steps with learning rate $\eta$ is approximately equivalent to L2 regularisation with strength $\lambda\approx1/(\eta t)$: directions with large curvature are learned early, and directions with small curvature (the ones L2 suppresses) have not been learned yet when you stop. In practice use both: weight decay as a principled pull, early stopping as a free safety net.
+</Added>
+
+| Pros | Cons |
+| --- | --- |
+| No model change, no λ to tune | Needs a validation set (less data for training) |
+| Saves compute by not running wasted epochs | Patience is a hyperparameter |
+| Gives model selection for free | Noisy validation can trigger premature stops |
+| Works with any model | Interacts with LR schedules (validation may improve late as LR decays) |
+
+## A worked example
+
+A fine-tune with patience 2 evaluated each epoch: validation loss 1.42, 1.31, **1.27**, 1.29, 1.33. The best is epoch 3; epochs 4 and 5 do not improve, so training stops after epoch 5 and **epoch 3's checkpoint** is restored. Deploying epoch 5 instead would ship a model that is already 0.06 worse on validation.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Baking bread: you check the loaf every few minutes and take it out at its best, not when the timer you set in advance goes off. Patience is not pulling it out the first time it looks slightly paler under the kitchen light.
+</TabItem>
+<TabItem label="🏭 Production">
+- Hugging Face Trainer: `eval_strategy="steps"`, `save_strategy="steps"`, `load_best_model_at_end=True`, `metric_for_best_model="eval_loss"` (or your task metric), plus `EarlyStoppingCallback(early_stopping_patience=3)`.
+- In LLM fine-tuning, also evaluate generations or task metrics, not just loss; see [eval design](/evaluation/design/eval-design/).
+- Keep the test set out of the stopping decision.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How do you decide how many epochs to fine-tune?"** I don't fix it in advance: I evaluate every N steps on a held-out set, keep the best checkpoint, stop with a small patience, and restore the best checkpoint at the end. I watch the train/validation gap to confirm overfitting, and monitor a task metric as well as loss.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Deploying the last checkpoint">
+Stopping is only half the mechanism. Always reload the best checkpoint.
+</Callout>
+
+<Callout variant="gotcha" title="Early stopping on the test set">
+If the test set decides when to stop, it is part of model selection and its score is optimistically biased. Use a separate validation split.
+</Callout>

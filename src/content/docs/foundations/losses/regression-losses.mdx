@@ -20,11 +20,11 @@ key_formulas:
   - label: Huber loss
     tex: 'L_\delta(e)=\begin{cases}\tfrac12 e^2 & |e|\le\delta\\ \delta\,(|e|-\tfrac12\delta) & |e|>\delta\end{cases},\quad e=y-\hat y'
   - label: Gradients with respect to the prediction
-    tex: \frac{\partial\,\mathrm{MSE}}{\partial\hat y}=-2e,\qquad \frac{\partial\,\mathrm{MAE}}{\partial\hat y}=-\mathrm{sign}(e),\qquad \frac{\partial L_\delta}{\partial\hat y}=-\mathrm{clip}(e,-\delta,\delta)
+    tex: '\frac{\partial\,\mathrm{MSE}}{\partial\hat y}=-2e,\qquad \frac{\partial\,\mathrm{MAE}}{\partial\hat y}=-\mathrm{sign}(e),\qquad \frac{\partial L_\delta}{\partial\hat y}=-\mathrm{clip}(e,-\delta,\delta)'
 quick_gotchas:
-  - PyTorch SmoothL1Loss(beta) = HuberLoss(delta=beta) / beta. Same shape, different scale.
-  - MSE is convex in the prediction, not in a deep network's weights.
-  - Choose δ around the typical size of normal errors; errors bigger than that are treated as outliers.
+  - "PyTorch SmoothL1Loss(beta) = HuberLoss(delta=beta) / beta. Same shape, different scale."
+  - "MSE is convex in the prediction, not in a deep network's weights."
+  - "Choose δ around the typical size of normal errors; errors bigger than that are treated as outliers."
 coverage:
   covered: [definition, intuition, math, tradeoffs, interview, failure-modes]
   added: [visual, code, production, cost]

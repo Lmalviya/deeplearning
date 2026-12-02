@@ -1,0 +1,210 @@
+---
+title: Why Positional Encoding
+description: Self-attention has no notion of order. Why that is, the two places position can be injected (absolute vs relative), what a good encoding needs, and how the methods evolved from sinusoids to RoPE.
+tags: [transformers, positional-encoding]
+level: intermediate
+prerequisites: [transformers/attention/scaled-dot-product-attention]
+related: [transformers/position/sinusoidal-pe, transformers/position/learned-pe, transformers/position/relative-position-bias, transformers/position/alibi, transformers/position/rope, transformers/position/rope-extensions]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "Self-attention is **permutation-equivariant**: shuffle the input tokens and the outputs shuffle the same way. Without position information, 'dog bites man' and 'man bites dog' are the same bag of tokens."
+  - "**Absolute** methods add a position vector to each token embedding once, at the input (sinusoidal, learned). **Relative** methods inject distance $i-j$ into every attention layer's scores (Shaw/T5 bias, ALiBi, RoPE)."
+  - "A good encoding is unique per position, smooth, exposes relative distance, works beyond the training length, and fits efficient kernels; no method wins on all."
+  - "Evolution: sinusoidal (2017) → learned (BERT/GPT-2) → relative bias (Shaw, T5) → ALiBi → **RoPE** (today's default) → RoPE context extension."
+  - "Causal decoders are not fully order-blind even without any encoding (NoPE): the causal mask breaks the symmetry."
+key_formulas:
+  - label: Permutation equivariance (no mask, no PE)
+    tex: '\mathrm{Attn}(PX)=P\,\mathrm{Attn}(X)'
+  - label: Absolute injection
+    tex: 'x_t=E[\text{token}_t]+p_t'
+  - label: Relative injection
+    tex: '\mathrm{score}(i,j)=\frac{q_i\cdot k_j}{\sqrt{d_k}}+b(i-j)'
+quick_gotchas:
+  - "Equivariant is not invariant; per-token outputs move with their tokens."
+  - "Absolute PE is added once at the bottom; relative PE acts in every layer."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, interview]
+  added: [visual, code, failure-modes]
+  thin: [cost, production]
+sources:
+  - re/Attention_and_Position/positional_encodings/Lesson_1.md (all)
+  - re/Attention_and_Position/positional_encodings/README.md § Evolution timeline, § Comparison table
+  - llm_basic/04_positional_embedding.ipynb § intro
+references:
+  - title: Vaswani et al. (2017). Attention Is All You Need, §3.5
+    url: https://arxiv.org/abs/1706.03762
+  - title: Haviv et al. (2022). Transformer Language Models without Positional Encodings Still Learn Positional Information
+    url: https://arxiv.org/abs/2203.16634
+  - title: Kazemnejad et al. (2023). The Impact of Positional Encoding on Length Generalization in Transformers (NoPE)
+    url: https://arxiv.org/abs/2305.19466
+  - title: Dufter, Schmitt & Schütze (2022). Position Information in Transformers — An Overview
+    url: https://arxiv.org/abs/2102.11090
+practice:
+  recall:
+    - q: Why does a Transformer need positional encoding?
+      a: "Self-attention scores depend only on the content of the vectors, so permuting the input just permutes the outputs (Attn(PX) = P·Attn(X)). Without position information the model sees a bag of tokens and cannot tell 'dog bites man' from 'man bites dog'."
+    - q: Where can position be injected?
+      a: "Absolute: add a position vector to each token embedding before the first layer (sinusoidal, learned). Relative: modify the attention scores inside every layer with a function of i − j (Shaw/T5 bias, ALiBi), or rotate Q and K by position (RoPE)."
+    - q: List the properties a good positional encoding should have.
+      a: "Unique per position; smooth (nearby positions similar); relative distance easy to read; works beyond the training length; few or no extra parameters; compatible with efficient attention kernels and the KV cache."
+  grill:
+    - q: Why not just feed the integer position index as a feature?
+      a: "A single unbounded scalar has a huge, growing scale (position 4,000 dwarfs the embedding), carries no multi-scale structure, and gives no easy way to read relative distance or to handle unseen positions. Encodings map positions into bounded, multi-frequency vectors or into the attention computation instead."
+    - q: Is it true that a Transformer without positional encoding is useless?
+      a: "For a bidirectional encoder, almost: it sees a bag of tokens. For a causal decoder, no. The causal mask breaks the symmetry (token t averages over exactly t tokens), and decoder LMs trained without any PE (NoPE) learn positional information and reach competitive perplexity (Haviv et al. 2022; Kazemnejad et al. 2023)."
+    - q: Why do relative methods tend to generalise better than absolute ones?
+      a: "Language relations mostly depend on distance, not absolute index. Relative methods present i − j directly in every layer, so 'one token to the left' looks the same at position 10 and at position 10,000; absolute methods make the model infer distance from two position vectors and give no signal for unseen positions."
+  runit:
+    - prompt: "Run single-head self-attention on 5 random tokens, then on the same tokens permuted. Is output(PX) equal to P·output(X)? Answer 1 for yes, 0 for no, for the bidirectional case."
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0); n, d = 5, 8
+        X = rng.normal(size=(n, d))
+        Wq, Wk, Wv = (rng.normal(size=(d, d)) / np.sqrt(d) for _ in range(3))
+        def attn(X, causal=False):
+            Q, K, V = X @ Wq, X @ Wk, X @ Wv
+            s = Q @ K.T / np.sqrt(d)
+            if causal:
+                s = np.where(np.tril(np.ones((n, n), bool)), s, -np.inf)
+            w = np.exp(s - s.max(1, keepdims=True)); w /= w.sum(1, keepdims=True)
+            return w @ V
+        P = np.eye(n)[[2, 0, 4, 1, 3]]
+        bi = np.allclose(attn(P @ X), P @ attn(X))
+        ca = np.allclose(attn(P @ X, True), P @ attn(X, True))
+        print("bidirectional equivariant:", bi, "| causal equivariant:", ca)
+        print(int(bi))
+      answer: 1
+      tolerance: 0.001
+      explain: "Without a mask, outputs simply move with their tokens (equivariance). With a causal mask the result is False: the mask already depends on position, which is why decoder-only models can learn order without any explicit encoding."
+changelog:
+  - date: 2026-12-02
+    summary: Merged positional-encodings lesson 1, the README's timeline and comparison table, and the notebook intro; corrected 'identical outputs' (equivariance) and the subject–verb example; added NoPE and an equivariance check.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Self-attention](/transformers/attention/scaled-dot-product-attention/) builds each token's output from dot products between vectors. Nothing in that computation knows **where** a vector sits in the sequence. Take "dog bites man" and "man bites dog": the same three token vectors, in a different order.
+
+Formally, for a permutation matrix $P$ that shuffles the rows of $X$:
+
+$$
+\mathrm{Attn}(PX)=P\,\mathrm{Attn}(X)
+$$
+
+The outputs shuffle exactly as the inputs did. This is **permutation equivariance**: each token gets the same output wherever it is placed. Any pooled summary (a mean, or a `[CLS]`-style readout without position) is then identical for both sentences, and the model cannot tell subject from object.
+
+<Callout variant="corrected" title="Equivariant, not identical" source="Direct check (code in Practice)">
+My lesson says the two sentences give "identical attention score matrices", and its interview answer says they "would produce identical outputs". The score matrix of the shuffled input is the shuffled score matrix ($PSP^\top$), and each token's output moves with the token. What becomes identical is anything order-independent built on top, such as a mean-pooled sentence vector. The practical conclusion, that the model is blind to order, is unchanged.
+</Callout>
+
+Language needs order everywhere. "The **key** to the cabinets **is** lost": the verb agrees with "key", five tokens back, not with the nearer plural "cabinets". Getting that right requires knowing which word is where.
+
+<Callout variant="corrected" title="The agreement example" source="English grammar">
+My lesson writes the example as "The key to the cabinets *are* lost". The grammatical sentence is "…*is* lost"; "are" is the classic agreement *error* that a model must learn to avoid, which is exactly why it needs positional information.
+</Callout>
+
+## The key idea
+
+Give the model position information in one of two places:
+
+- **Absolute:** add a vector that depends on the token's own position to its embedding, **once**, before the first layer: $x_t=E[\text{token}_t]+p_t$.
+- **Relative:** change the attention scores **inside every layer** using the distance between query and key: $\mathrm{score}(i,j)=q_i\cdot k_j/\sqrt{d_k}+b(i-j)$, or rotate $q$ and $k$ so that their dot product depends on $i-j$ (RoPE).
+
+<Mermaid
+	client:visible
+	caption="The two families. RoPE is a hybrid: it rotates each vector by its absolute position, but the resulting score depends only on relative distance."
+	chart={`flowchart TD
+    ABS["Absolute: added to the input once"] --> A1["Sinusoidal (Vaswani 2017)"]
+    ABS --> A2["Learned table (BERT, GPT-2)"]
+    REL["Relative: inside every attention layer"] --> R1["Learned relative bias (Shaw 2018, T5)"]
+    REL --> R2["ALiBi (Press 2021)"]
+    REL --> R3["RoPE (Su 2021): rotate Q and K"]`}
+/>
+
+## How it works
+
+### Absolute vs relative
+
+| | Absolute | Relative |
+| --- | --- | --- |
+| Injected | Once, at the input | In every attention layer |
+| What the model gets | "I am at position 8" | "you are 6 tokens to my left" |
+| Distance | Must be inferred from two position vectors | Given directly |
+| Unseen positions | No signal (learned) or unfamiliar vectors (sinusoidal) | Same distances as in training, if the window is small |
+| Cost | Free | Small extra work per layer (bias or rotation) |
+
+With absolute encoding, a verb at position 8 relating to a subject at position 2 must extract "6 apart" from two separate position vectors, an indirect learning problem; and the signal has to survive all the layers above. Relative methods make distance first-class at every layer.
+
+### What a good encoding needs
+
+| Requirement | Why | Methods that achieve it |
+| --- | --- | --- |
+| Unique per position | Positions must be distinguishable | All (approximately) |
+| Smooth | Nearby positions similar, distant ones different | Sinusoidal, RoPE, ALiBi |
+| Relative distance readable | "$k$ apart" should look the same anywhere | Relative bias, ALiBi, RoPE |
+| Works beyond training length | Longer inputs at inference | ALiBi (partly), RoPE + extensions |
+| No extra parameters | Simpler; nothing to overfit | Sinusoidal, ALiBi, RoPE |
+| Efficient-kernel and KV-cache friendly | FlashAttention, cached decoding | RoPE, ALiBi, sinusoidal |
+
+No method satisfies everything; each one in the series fixed a gap left by the previous.
+
+### The evolution
+
+| Method | Type | Extra parameters | Beyond training length | Used in |
+| --- | --- | --- | --- | --- |
+| [Sinusoidal](/transformers/position/sinusoidal-pe/) | Absolute | 0 | Defined, but poor | Original Transformer |
+| [Learned absolute](/transformers/position/learned-pe/) | Absolute | max_len × d | Impossible (no row) | BERT, GPT-2 |
+| [Relative bias](/transformers/position/relative-position-bias/) (Shaw) | Relative | per clipped distance | Clipped | Early seq2seq |
+| T5 bucketed bias | Relative | 32 buckets × heads per model | Moderate | T5 family |
+| [ALiBi](/transformers/position/alibi/) | Relative, fixed bias | 0 | Good on perplexity | BLOOM, MPT |
+| [RoPE](/transformers/position/rope/) | Rotation of Q, K | 0 | Degrades past training length | LLaMA, Mistral, Qwen, Gemma |
+| [RoPE extensions](/transformers/position/rope-extensions/) | Rescaled RoPE | 0 | Designed for it | LLaMA-3.1, Qwen2.5, Phi-3 |
+
+## A worked example
+
+<Added>
+Run single-head attention on five random tokens, then on the same tokens shuffled:
+
+- without a mask, `attn(P @ X)` equals `P @ attn(X)` exactly, and the mean-pooled vectors are identical;
+- with a **causal mask**, the equality fails.
+
+The causal mask already depends on position: token 1 can attend only to itself, token 5 to five tokens. That is enough for a decoder to infer order, and decoder language models trained with **no positional encoding at all** (NoPE) still learn positional information and reach competitive perplexity (Haviv et al. 2022), sometimes generalising to longer inputs better than explicit encodings (Kazemnejad et al. 2023). The code is in the Practice section below.
+</Added>
+
+<Callout variant="corrected" title="'Useless without positional encoding' is too strong" source="Haviv et al. (2022); Kazemnejad et al. (2023)">
+My lesson's interview answer says a Transformer without positional encodings "would be completely permutation-invariant … useless for any order-sensitive task". That is true for bidirectional encoders. It is not true for causal decoders, whose mask breaks the symmetry. All production models still use an explicit encoding, because it makes position easier to use.
+</Callout>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Attention is a meeting where everyone can hear everyone but nobody knows the seating plan. Absolute encoding hands out seat numbers at the door. Relative encoding whispers "that speaker is three seats to your left" every time someone speaks.
+</TabItem>
+<TabItem label="📐 Math">
+Equivariance follows because $\mathrm{softmax}(PQK^\top P^\top)PV=P\,\mathrm{softmax}(QK^\top)V$: row-wise softmax commutes with permuting rows and columns. Absolute PE breaks it by making $X$ itself position-dependent; relative PE by making the score a function of $(x_i,x_j,i-j)$.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Absolute vs relative?"** Absolute adds a position vector to the input once; relative modifies scores in each layer using $i-j$. Relative methods generalise better to unseen lengths and dominate modern LLMs (RoPE). **"What if you remove PE?"** Encoder: bag of tokens. Decoder: still learns position from the causal mask (NoPE), but worse in practice.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Mixing up equivariance and invariance">
+Equivariance: outputs permute with inputs. Invariance: outputs do not change at all. Self-attention per token is equivariant; a pooled readout on top of it is invariant. Interviewers listen for the difference.
+</Callout>
+
+<Callout variant="gotcha" title="Position information fading with depth">
+Absolute encodings are added only once; deep models must carry them through every residual layer. This is one motivation for injecting position in every layer instead.
+</Callout>

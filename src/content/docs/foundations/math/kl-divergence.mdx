@@ -19,11 +19,11 @@ tldr:
   - "In practice KL is **estimated** from sampled tokens, $\\sum_t \\log\\frac{\\pi_\\theta(y_t)}{\\pi_{ref}(y_t)}$. Individual terms can be negative; only the average is a KL."
 key_formulas:
   - label: KL divergence
-    tex: D_{KL}(P\Vert Q)=\sum_x P(x)\log\frac{P(x)}{Q(x)}
+    tex: 'D_{KL}(P\Vert Q)=\sum_x P(x)\log\frac{P(x)}{Q(x)}'
   - label: KL = cross-entropy − entropy
-    tex: D_{KL}(P\Vert Q)=H(P,Q)-H(P)
+    tex: 'D_{KL}(P\Vert Q)=H(P,Q)-H(P)'
   - label: KL-regularised RLHF objective
-    tex: \max_{\pi_\theta}\ \mathbb{E}_{x,\,y\sim\pi_\theta}\big[r(x,y)\big]-\beta\,D_{KL}\big(\pi_\theta(\cdot|x)\,\Vert\,\pi_{ref}(\cdot|x)\big)
+    tex: '\max_{\pi_\theta}\ \mathbb{E}_{x,\,y\sim\pi_\theta}\big[r(x,y)\big]-\beta\,D_{KL}\big(\pi_\theta(\cdot|x)\,\Vert\,\pi_{ref}(\cdot|x)\big)'
 quick_gotchas:
   - "KL(P‖Q) ≠ KL(Q‖P). Always say which direction you mean."
   - "The per-token log-ratio is a sample estimate; a single token's term can be negative."

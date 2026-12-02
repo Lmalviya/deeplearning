@@ -1,0 +1,221 @@
+---
+title: Fine-Tuning Hyperparameters
+description: Choosing learning rate, schedule, epochs, batch size and LoRA settings for fine-tuning — why full fine-tuning uses 10–100× lower LRs than pretraining but LoRA does not, epochs governed by validation, batch-size noise on small datasets, direct search with successive halving, and how to defend the choices in an interview.
+tags: [fine-tuning, hyperparameters, training]
+level: intermediate
+prerequisites: [pretraining/hyperparameters/pretraining-hyperparameters, fine-tuning/peft/lora]
+related: [pretraining/hyperparameters/hyperparameter-search, foundations/optimization/learning-rate-schedules, foundations/regularization/early-stopping, fine-tuning/diagnostics/fine-tuning-triage, pretraining/systems/gradient-accumulation]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "**Full fine-tuning:** LR ~10–100× below pretraining peak (e.g. 3e-4 → 3e-6–3e-5): small, targeted changes to an already-good model; higher LRs cause forgetting."
+  - "**LoRA is different:** typical LRs are 1e-4–3e-4, about **10× the full-FT LR**, because adapters start at zero and are scaled by α/r. DPO/RLHF use even lower LRs (~5e-7–5e-6)."
+  - "Short warmup (a few % of steps or tens of steps), cosine or linear decay; schedule choice matters less than in pretraining."
+  - "**Epochs:** 1–5 because datasets are small; let validation (and, ideally, generation-quality evals) decide; keep the best checkpoint."
+  - "Runs are cheap for LoRA, so search directly (random search + successive halving/ASHA) over LR and rank; for very large full fine-tunes, use reference recipes or a smaller same-family proxy."
+key_formulas:
+  - label: Full fine-tuning LR from pretraining peak
+    tex: '\eta_{\text{FT}}\approx\eta_{\text{pre}}/k,\quad k\in[10,100]'
+  - label: Optimizer steps
+    tex: '\text{steps}=\frac{\text{epochs}\times N_{\text{examples}}}{\text{micro-batch}\times\text{accum}\times\text{GPUs}}'
+quick_gotchas:
+  - "Copying a full-FT LR (1e-5) into a LoRA run makes LoRA look 'weak'; it is just barely moving."
+  - "With 2,000 examples and an effective batch of 64, three epochs is only ~94 optimizer steps; a 500-step warmup would never finish."
+coverage:
+  covered: [definition, motivation, tradeoffs, interview, failure-modes]
+  added: [math, code, cost]
+  thin: [visual, production]
+sources:
+  - LLM_Training/Chapter_08/lesson_02.md (all)
+  - LLM_Training/Chapter_08/lesson_03.md (all)
+  - LLM_Training/Chapter_08/lesson_04.md (all)
+  - LLM_Training/Chapter_08/lesson_07.md (interview lab)
+references:
+  - title: Hu et al. (2021). LoRA (hyperparameters in Appendix D)
+    url: https://arxiv.org/abs/2106.09685
+  - title: Dettmers et al. (2023). QLoRA (Appendix B hyperparameters)
+    url: https://arxiv.org/abs/2305.14314
+  - title: Zhou et al. (2023). LIMA (validation perplexity vs generation quality)
+    url: https://arxiv.org/abs/2305.11206
+  - title: Li et al. (2020). A System for Massively Parallel Hyperparameter Tuning (ASHA)
+    url: https://arxiv.org/abs/1810.05934
+practice:
+  recall:
+    - q: Why are full fine-tuning LRs 10–100× smaller than pretraining LRs?
+      a: "Pretraining builds representations from random weights and needs large steps. Fine-tuning starts from a good checkpoint and needs a small targeted change; pretraining-sized steps overwrite distributed representations (forgetting) and overfit the small dataset."
+    - q: Why do LoRA runs use higher learning rates than full fine-tuning?
+      a: "B starts at zero and the update is multiplied by α/r, so early changes to the effective weights are small and the adapters must move far relative to their size. In practice, LoRA LRs of 1e-4–3e-4 (Hu et al. 2e-4; QLoRA 2e-4 for 7–13B, 1e-4 for 33–65B) are roughly 10× typical full-FT LRs. Forgetting risk is lower because the update is low-rank."
+    - q: How do you choose the number of epochs?
+      a: "Start at a convention (≈3 for a few thousand examples), evaluate every epoch (or more often), and keep the checkpoint before validation stops improving; extend if it is still improving. Small datasets need multiple passes, but every pass increases memorisation."
+  grill:
+    - q: "\"For LoRA on a 7B model I'd use 1e-5–3e-5, the 10–100× reduction from pretraining.\" Critique."
+      a: "That transfers the full-fine-tuning rule to LoRA. Typical LoRA LRs are 1e-4–3e-4; at 1e-5 the adapters barely move and LoRA looks underpowered. LoRA's lower forgetting risk is a reason it tolerates these higher LRs, not a reason to sit at the top of a full-FT range."
+    - q: Validation loss rises after epoch 1, but human-rated answers keep improving through epoch 3. Which do you trust?
+      a: "Investigate before trusting either. LIMA saw validation perplexity worsen with more training while generation quality improved; token-level loss on reference answers penalises valid alternative phrasings. Use a generation-quality eval (task metrics, LLM judge, human sample) to choose the checkpoint, and watch for genuine overfitting signs (verbatim copying of training answers)."
+    - q: When would you use a proxy model to tune fine-tuning hyperparameters?
+      a: "When each run is expensive: full fine-tuning of a very large model. Then tune on a smaller model of the same family and data, or start from published recipes. For LoRA/QLoRA, runs are cheap enough to search directly."
+  runit:
+    - prompt: "Toy low-rank fine-tune with Adam, 100 steps: what is the smallest LR at which LoRA reaches loss < 1e-3, as a multiple of full fine-tuning's?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d, r, N, steps = 64, 4, 512, 100
+        X = rng.standard_normal((N, d))
+        W0 = rng.standard_normal((d, d)) / np.sqrt(d)
+        dW = 0.5 * rng.standard_normal((d, r)) @ rng.standard_normal((r, d)) / d
+        Y = X @ (W0 + dW).T
+        def adam_run(params, grad_fn, lr, steps):
+            m = [np.zeros_like(p) for p in params]; v = [np.zeros_like(p) for p in params]
+            for t in range(1, steps + 1):
+                for i, (p, g) in enumerate(zip(params, grad_fn(params))):
+                    m[i] = 0.9*m[i] + 0.1*g; v[i] = 0.999*v[i] + 0.001*g*g
+                    p -= lr * (m[i]/(1-0.9**t)) / (np.sqrt(v[i]/(1-0.999**t)) + 1e-8)
+            return params
+        loss = lambda W: float(np.mean((X @ W.T - Y) ** 2))
+        def full(lr):
+            def g(ps): E = X @ ps[0].T - Y; return [2 * E.T @ X / N / d]
+            W, = adam_run([W0.copy()], g, lr, steps); return loss(W)
+        def lora(lr, alpha=2*r):
+            s = alpha / r
+            A = rng.uniform(-1, 1, (r, d)) / np.sqrt(d); B = np.zeros((d, r))
+            def g(ps):
+                A, B = ps; E = X @ (W0 + s * B @ A).T - Y; G = 2 * E.T @ X / N / d
+                return [s * B.T @ G, s * G @ A.T]
+            A, B = adam_run([A, B], g, lr, steps); return loss(W0 + s * B @ A)
+        lrs = [3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2]
+        for lr in lrs: print(f"{lr:7.0e}  full {full(lr):.4f}  LoRA {lora(lr):.4f}")
+        need = lambda fn: min(lr for lr in lrs if fn(lr) < 1e-3)
+        print(round(need(lora) / need(full)))
+      answer: 3
+      tolerance: 0
+      explain: "Full fine-tuning reaches the target at 1e-3, LoRA needs 3e-3: at equal LR, the zero-initialised, scaled adapter moves the effective weights more slowly. Real recipes put LoRA LRs about 10× above full-FT ones. (A toy problem: no forgetting or overfitting is modelled here.)"
+  explain:
+    prompt: Walk me through tuning a LoRA rank-16 fine-tune of a 7B model for structured output.
+    script: |
+      I'd start from reasoned defaults, then let a small search and the validation curves decide. Learning rate: for LoRA, around 2e-4 with a short warmup and cosine decay; that is roughly ten times what I'd use for full fine-tuning, because the adapters start at zero. Alpha stays at twice the rank, or I'd switch on rsLoRA if I sweep rank, so that changing rank doesn't secretly change the learning rate.
+
+      Epochs: with a few thousand curated examples I'd plan about three, evaluate every epoch on a validation split and on a structured-output eval that checks format validity and field correctness, and keep the best checkpoint rather than the last one.
+
+      Search: LoRA runs are cheap, so I'd run ten to fifteen random configurations over learning rate and rank with successive halving, cutting the clearly bad ones after a fraction of an epoch but not too aggressively in the first round. If more search stops beating the defaults, I stop searching and spend the time on data.
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 8 lessons 2, 3, 4 and 7; corrected the LoRA LR range (1e-4–3e-4, not 1e-5–3e-5) in the lesson and the interview lab; added LIMA's loss-vs-quality caveat, the step-count calculator and a numpy LR Run-it.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Fine-tuning reuses pretraining's knobs, but the situation is different: a good starting model, a dataset thousands of times smaller, runs of minutes to hours, and two very different update types (full vs LoRA). Copying pretraining values, or copying full-FT values into LoRA, silently gives bad runs.
+
+## The key idea
+
+Reason from what fine-tuning is: a **small, targeted change**, on **little data**, with **cheap runs**. That sets the LR relative to the update type, makes epochs a validation-driven decision, and makes direct search affordable.
+
+## How it works
+
+### Learning rate
+
+| Stage | Typical peak LR (7–13B) | Why |
+| --- | --- | --- |
+| Pretraining | 1e-4 – 1e-3 (e.g. 3e-4) | Build representations from scratch |
+| [Continued pretraining](/fine-tuning/objectives/domain-adaptation/) | Between pretraining and FT; re-warmed | Add substantial knowledge, limit forgetting |
+| **Full fine-tuning** | ~1e-6 – 3e-5 (10–100× below pretraining) | Small changes to all weights; forgetting risk |
+| **LoRA / QLoRA** | ~1e-4 – 3e-4 | Zero-initialised, scaled adapters must move far |
+| DPO / RLHF | ~5e-7 – 5e-6 | Preference objectives are sensitive; stay near the reference |
+
+**From a pretraining reference (full fine-tuning):** with $\eta_{\text{pre}}=3\times10^{-4}$: conservative $3\times10^{-6}$ (÷100), moderate $1\times10^{-5}$ (÷30), aggressive $3\times10^{-5}$ (÷10).
+
+<Callout variant="corrected" title="LoRA does not follow the 10–100× rule" source="Hu et al. (2021); Dettmers et al. (2023); my LoRA page">
+My lesson places LoRA at "the more aggressive end" of the full-FT range (~3e-5), and my interview lab answers "1e-5 to 3e-5" for a LoRA rank-16 fine-tune of a 7B model. Published LoRA recipes use much higher LRs: Hu et al. 2e-4 (GPT-3), QLoRA 2e-4 for 7–13B and 1e-4 for 33–65B. B starts at zero and the update is scaled by α/r, so at full-FT LRs the adapters barely move (see Practice). Lower forgetting risk is why LoRA *tolerates* these LRs.
+</Callout>
+
+**Warmup and decay.** Keep warmup short (a few percent of steps or tens of steps; short low-LR runs sometimes skip it). Cosine or linear decay; with few steps the difference is small.
+
+<Calculator
+	client:visible
+	title="How many optimizer steps does a fine-tune actually take?"
+	inputs={[
+		{ id: 'n', label: 'Training examples', min: 100, max: 1000000, value: 2000, log: true },
+		{ id: 'e', label: 'Epochs', min: 1, max: 10, value: 3 },
+		{ id: 'b', label: 'Effective batch size (micro × accum × GPUs)', min: 1, max: 1024, value: 64, log: true },
+		{ id: 'w', label: 'Warmup share (%)', min: 0, max: 20, value: 3 },
+	]}
+	outputs={[
+		{ label: 'Optimizer steps', expr: 'ceil(n/b)*e', format: 'int', main: true },
+		{ label: 'Warmup steps', expr: 'ceil(ceil(n/b)*e*w/100)', format: 'int' },
+	]}
+	caption="2,000 examples, batch 64, 3 epochs: only 96 steps. A pretraining-style warmup of hundreds of steps would never finish."
+/>
+
+### Epochs
+
+Fine-tuning datasets are small, so 1–5 epochs are normal (more for very small, high-quality sets). Each pass is another chance to memorise. Let **validation** decide: evaluate every epoch or more often, keep the best checkpoint ([early stopping](/foundations/regularization/early-stopping/)), extend if still improving.
+
+<Added>
+**Loss is not quality.** LIMA (Zhou et al., 2023) observed validation perplexity rising with more training while human-judged generation quality kept improving: token-level loss on one reference answer penalises good alternative phrasings. Choose checkpoints with a generation-quality eval (task metric, LLM judge, small human sample), and treat rising validation loss as a prompt to check for real overfitting (verbatim regurgitation of training answers), not an automatic stop.
+</Added>
+
+### Batch size
+
+Effective batches are small in absolute terms (tens to a few hundred examples) because datasets are small; a batch that is a large fraction of the dataset gives few optimizer steps per epoch. With few total steps, each noisy gradient is a bigger fraction of the learning signal, so very small batches can be unstable. [Gradient accumulation](/pretraining/systems/gradient-accumulation/) reaches the target effective batch on small GPUs.
+
+### Search
+
+<Mermaid
+	client:visible
+	caption="From my chapter-8 lesson: most real fine-tunes land in the cheap, direct-search branch."
+	chart={`flowchart TD
+    A["Tune fine-tuning hyperparameters"] --> Q1{"LoRA / QLoRA?"}
+    Q1 -->|Yes| D["Direct search: random + successive halving (ASHA)<br/>over LR, rank (α tied or rsLoRA), epochs"]
+    Q1 -->|"No, full FT"| Q2{"Each run expensive?<br/>(very large model)"}
+    Q2 -->|No| D
+    Q2 -->|Yes| P["Published recipes, or tune on a<br/>smaller same-family model, then confirm"]`}
+/>
+
+```python
+configs = sample_random(n=16, lr=loguniform(5e-5, 5e-4), rank=[8, 16, 32])
+r1 = train_and_rank(configs, steps=50,  keep=0.5)   # not too aggressive in round 1
+r2 = train_and_rank(r1,      steps=200, keep=0.33)
+best = train_and_rank(r2,    steps="full", keep=1)[0]
+```
+
+**Stop searching** when a modest random search no longer beats the reference defaults; spend the time on data instead.
+
+## A worked example: 2,000 tool-use examples
+
+1. Start at 3 epochs; effective batch 32 → ~190 steps; warmup ~10 steps.
+2. LoRA r = 16, α = 32, LR 2e-4, cosine decay.
+3. Evaluate each epoch on a validation split **and** a tool-use eval.
+4. Validation still improving at epoch 3 → try 4–5. Diverging at epoch 2 → keep the epoch-1/2 checkpoint, don't finish the plan.
+
+## Symptoms
+
+| Symptom | Fine-tuning reading |
+| --- | --- |
+| Loss barely moves from the start | LR far too low (common: full-FT LR used for LoRA) |
+| Loss collapses to near zero in a few steps | LR too high or data too easy/duplicated → memorisation risk |
+| Task improves, regression suite drops | [Forgetting](/fine-tuning/foundations/catastrophic-forgetting/): lower LR, fewer steps, replay, or LoRA |
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Retouching a finished painting: fine brush and light strokes for the whole canvas (full FT); for a small overlay sheet (LoRA) you can paint more boldly, because the original is untouched underneath.
+</TabItem>
+<TabItem label="🎤 Interview">
+Give numbers with reasons: full-FT LR ÷10–100 from pretraining, LoRA ~2e-4, short warmup, validation-driven epochs with best checkpoint, direct search with successive halving, α tied to r (or rsLoRA).
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Early triage kills late bloomers">
+Successive halving can discard a configuration that starts slowly (e.g. a lower LR) but would end best. Keep a generous survival fraction in the first round and use at least a few dozen steps before judging.
+</Callout>

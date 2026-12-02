@@ -1,0 +1,193 @@
+---
+title: Catastrophic Forgetting
+description: Why fine-tuning on a narrow task degrades unrelated abilities, how to detect it with a regression suite, what increases and decreases the risk, and the mitigations — replay, low LR and early stopping, PEFT, regularising towards the base model, and weight interpolation.
+tags: [fine-tuning, evaluation, debugging]
+level: intermediate
+prerequisites: [fine-tuning/foundations/full-fine-tuning]
+related: [fine-tuning/peft/lora, foundations/regularization/early-stopping, fine-tuning/diagnostics/fine-tuning-triage, foundations/math/kl-divergence]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Fine-tuning optimises only the new objective; shared weights that also served other skills drift, so the model improves on the new task and gets worse at things it was not trained on."
+  - "It is **silent**: the target metric looks great. Detect it only by re-running a **regression suite** of prior capabilities (and general benchmarks) on the base and fine-tuned checkpoints."
+  - "Risk rises with higher LR, more epochs, narrower and smaller data; falls with lower LR, early stopping, replay of general data, PEFT and regularisation towards the base."
+  - "PEFT reduces forgetting but does not remove it: the combined model's behaviour still changes. LoRA 'learns less and forgets less' (Biderman et al. 2024)."
+  - "Other tools: KL or L2 penalties to the base (EWC, L2-SP), and interpolating fine-tuned with base weights (WiSE-FT, model merging)."
+key_formulas:
+  - label: Replay (mixed objective)
+    tex: '\mathcal L=(1-\rho)\,\mathcal L_{\text{new}}+\rho\,\mathcal L_{\text{general}}'
+  - label: Regularising towards the base
+    tex: '\mathcal L=\mathcal L_{\text{new}}+\lambda\,\|\theta-\theta_0\|^2\quad\text{or}\quad+\beta\,\mathrm{KL}\big(p_\theta\,\|\,p_{\theta_0}\big)'
+  - label: Weight interpolation (WiSE-FT)
+    tex: '\theta_\alpha=(1-\alpha)\,\theta_0+\alpha\,\theta_{\text{ft}}'
+quick_gotchas:
+  - "Always evaluate the base checkpoint and the fine-tune on the same regression suite, same prompts and decoding."
+  - "Format forgetting counts too, e.g. the model now answers every prompt in the fine-tune's JSON format."
+coverage:
+  covered: [definition, motivation, failure-modes, tradeoffs, interview]
+  added: [math, visual, code, production]
+  thin: [cost]
+sources:
+  - Fine_Tuning/3_PEFT_Methods/Lesson_3_1.md § The Second Problem — Catastrophic Forgetting
+  - LLM_Training/Chapter_07/lesson_02.md § 3–4
+  - Fine_Tuning/8_Model_Evaluation/Lesson_8_5 § Failure mode 2 — Catastrophic forgetting
+  - Issues_and_Debugging/04_regularization.md § D5 Catastrophic forgetting
+  - Issues_and_Debugging/08_debugging.md § Scenario 4
+references:
+  - title: Kirkpatrick et al. (2017). Overcoming Catastrophic Forgetting in Neural Networks (EWC)
+    url: https://arxiv.org/abs/1612.00796
+  - title: Wortsman et al. (2022). Robust Fine-Tuning of Zero-Shot Models (WiSE-FT)
+    url: https://arxiv.org/abs/2109.01903
+  - title: Luo et al. (2023). An Empirical Study of Catastrophic Forgetting in Large Language Models During Continual Fine-tuning
+    url: https://arxiv.org/abs/2308.08747
+  - title: Biderman et al. (2024). LoRA Learns Less and Forgets Less
+    url: https://arxiv.org/abs/2405.09673
+practice:
+  recall:
+    - q: Why does catastrophic forgetting happen?
+      a: "Transformers store skills in distributed, shared weights; there is no separate slot per capability. Gradients from a narrow objective move shared weights in whatever direction helps the new task, incidentally degrading behaviours that relied on their old values, because nothing in the loss rewards keeping those behaviours."
+    - q: How do you confirm forgetting?
+      a: "Run the same regression suite (original task evals, general benchmarks like MMLU/HumanEval/HellaSwag, format checks) on the pre-fine-tune checkpoint and the fine-tuned checkpoint, with identical prompts and decoding. A clear, measured regression confirms it; anecdotes do not."
+    - q: Name three risk factors and three mitigations.
+      a: "Risks: high learning rate, many epochs, narrow and small fine-tuning data. Mitigations: lower LR + early stopping on a general-capability check; replay a share of general/original data; PEFT; regularise towards the base (KL/L2/EWC); interpolate fine-tuned and base weights."
+  grill:
+    - q: "True or false: LoRA freezes the base weights, so it cannot forget."
+      a: "No. The base weights are unchanged, but the model you run is base + LoRA update, and that update changes behaviour on every input, including unrelated ones. LoRA forgets less than full fine-tuning (lower-rank, smaller changes), but high LR, high rank or long training on narrow data still erode general skills; evaluate it the same way."
+    - q: After a support-chat fine-tune the model writes worse code. What do you do?
+      a: "Confirm with the code eval suite on base vs fine-tune. Then check how aggressive training was (LR, epochs) relative to the narrow data, and retrain with a lighter touch: lower LR, fewer steps with early stopping on a code/general check, and some code/general data mixed in; or use LoRA. Add the regression suite to the release process so this is caught before users report it."
+  runit:
+    - prompt: "A linear model fits task A perfectly. Fine-tuning by gradient descent on task B only, how large does the task-A mean squared error become? (1 decimal)"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d = 20
+        XA, XB = rng.standard_normal((200, d)), rng.standard_normal((200, d)) + 1.0
+        wA, wB = rng.standard_normal(d), rng.standard_normal(d)
+        yA, yB = XA @ wA, XB @ wB
+        w = np.linalg.lstsq(XA, yA, rcond=None)[0]                     # 'pretrained' on task A
+        mse = lambda X, y, w: float(np.mean((X @ w - y) ** 2))
+        def finetune(w, replay, steps=300, lr=0.01):
+            w = w.copy()
+            for _ in range(steps):
+                g = 2 * XB.T @ (XB @ w - yB) / len(yB)
+                if replay:
+                    g = (1 - replay) * g + replay * 2 * XA.T @ (XA @ w - yA) / len(yA)
+                w -= lr * g
+            return w
+        print(f"before: task A {mse(XA, yA, w):.3f}")
+        for r in (0.0, 0.2, 0.5):
+            w2 = finetune(w, r)
+            print(f"replay {r:.0%}: task A {mse(XA, yA, w2):7.2f}   task B {mse(XB, yB, w2):6.2f}")
+        print(round(mse(XA, yA, finetune(w, 0.0)), 1))
+      answer: 23.8
+      tolerance: 0.05
+      explain: "Task A error goes from 0 to 23.8: nothing in task B's loss protects A. Replaying 20% task-A gradients cuts it to 14.2 at a small cost on B; 50% to 5.5 with B at 5.8. This tiny model cannot fit both tasks, so replay trades between them; large models have spare capacity and usually keep most of both."
+changelog:
+  - date: 2026-12-02
+    summary: Merged five sources (PEFT lesson, LT lesson 2 §3–4, FT failure modes, debugging D5 and Scenario 4); corrected 'frozen base weights cannot forget'; flagged the unsourced 30–50% replay figure; added regularisation and interpolation methods, a numpy forgetting demo and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+You fine-tune a model on customer-support conversations. It gets clearly better at support. Weeks later, users report it now writes worse code, though nothing in your data touched code. Pretraining taught the model an enormous range of skills; fine-tuning optimised only one, and nothing protected the rest.
+
+## The key idea
+
+Skills are stored in **shared, distributed weights**, not in separate slots. A narrow fine-tuning objective moves those shared weights wherever it helps the new task; behaviours that depended on the old values degrade as a side effect. Because the target metric improves, the damage is **silent** unless you measure the old abilities too.
+
+## How it works
+
+### Detecting it
+
+<Mermaid
+	client:visible
+	caption="Diagnosis from my debugging notes: always compare against the pre-fine-tune checkpoint."
+	chart={`flowchart TD
+    A["Fine-tuned model seems worse<br/>at something it used to do"] --> B["Run the ORIGINAL evals on<br/>base and fine-tuned checkpoints<br/>(same prompts, same decoding)"]
+    B --> C{"Clear regression?"}
+    C -- Yes --> D["Catastrophic forgetting confirmed"]
+    D --> E["Lighter touch: lower LR, fewer steps,<br/>early stop on general evals"]
+    D --> F["Replay general / original data"]
+    D --> G["PEFT, KL/L2 to base, weight interpolation"]
+    C -- No --> H["Look elsewhere: prompts, decoding, data drift"]`}
+/>
+
+**Symptoms:** general benchmark scores (MMLU, HumanEval, HellaSwag) drop; adjacent tasks fail; responses outside the domain get worse; the model applies the fine-tune's format everywhere. **Trap:** teams evaluate only the new task's metric, which looks great.
+
+### What makes it worse or better
+
+| Increases forgetting | Decreases forgetting |
+| --- | --- |
+| Higher learning rate | Lower LR (typically 10–100× below pretraining) |
+| More steps/epochs | Fewer epochs + early stopping on a **general** check |
+| Narrow, homogeneous data | Mixing in general/original data (**replay**) |
+| Small data relative to model (more epochs needed) | PEFT (fewer, lower-rank changes) |
+| Full fine-tuning | Regularising towards the base; weight interpolation |
+
+### Mitigations
+
+**Replay.** Mix general or original-task data into training: $\mathcal L=(1-\rho)\mathcal L_{\text{new}}+\rho\,\mathcal L_{\text{general}}$. Gradients then keep reinforcing old behaviour.
+
+<Callout variant="verify" title="How much general data to mix in">
+My evaluation notes recommend including "a large fraction (30–50%)" of general text when doing full fine-tuning. I could not find a source for that range; published recipes vary widely (a few percent to about half), depending on how narrow the new data is and how much forgetting is tolerable. Treat the ratio as a hyperparameter: track the regression suite and the new-task metric as you vary it.
+</Callout>
+
+**Lighter training.** Lower LR, fewer steps, early stopping triggered by the general-capability check rather than only the task validation loss.
+
+**PEFT.** [LoRA](/fine-tuning/peft/lora/) and friends change far fewer degrees of freedom.
+
+<Callout variant="corrected" title="PEFT reduces forgetting; it does not prevent it" source="Biderman et al. (2024); my debugging notes">
+My evaluation notes say that with PEFT "frozen base weights cannot forget … you are adding knowledge, not overwriting it". The base weights are untouched, but the deployed model is base + adapter, and the adapter changes the output on every input, including inputs unrelated to the task. Biderman et al. found LoRA forgets **less** than full fine-tuning, not nothing, and high LR, high rank or long training on narrow data still causes forgetting. The PEFT model needs the same regression suite.
+</Callout>
+
+<Added>
+**Regularise towards the base.** Penalise distance from the starting weights ($\lambda\|\theta-\theta_0\|^2$, L2-SP), weight it by each parameter's importance to old tasks (EWC, using the Fisher information), or penalise divergence of the output distribution from the base model's, $\beta\,\mathrm{KL}(p_\theta\|p_{\theta_0})$ — the same idea as the KL penalty in RLHF.
+
+**Interpolate weights.** WiSE-FT averages base and fine-tuned weights, $\theta_\alpha=(1-\alpha)\theta_0+\alpha\theta_{\text{ft}}$; intermediate $\alpha$ often keeps most of the new skill and much of the old robustness. Model-merging methods generalise this to several fine-tunes.
+</Added>
+
+## A worked example
+
+A toy version (Practice section): a linear model fits task A exactly. Gradient descent on task B only raises task-A error from 0 to **23.8**. With 20% task-A replay, task-A error is 14.2 and task B pays a little (1.1); with 50% replay, 5.5 and 5.8. In a model this small the two tasks compete for the same few weights, so replay is a dial between them; large models have spare capacity, so modest replay usually keeps most of both.
+
+<FunctionPlot
+	client:visible
+	title="Illustrative trade-off as the replay share grows"
+	x={[0, 0.8]}
+	y={[0, 25]}
+	xLabel="replay share ρ"
+	yLabel="error"
+	curves={[
+		{ label: 'old task (forgetting)', expr: '23.8 * pow(1 - x, 2.2)' },
+		{ label: 'new task', expr: '22 * pow(x, 1.9)' },
+	]}
+	caption="Shape fitted loosely to the toy runs (0%, 20%, 50%): more replay protects the old task and slows the new one. Real models usually sit far below these curves on both axes."
+/>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Practising only free throws for a month: your free throws improve, and your three-pointers quietly get worse, because the same muscles were retrained for one motion.
+</TabItem>
+<TabItem label="🏭 Production">
+Keep a standing regression suite (general benchmarks, safety checks, formats, key product behaviours) and run it on every candidate against the current production model. Treat a regression like a failing test.
+</TabItem>
+<TabItem label="🎤 Interview">
+Explain the mechanism (shared distributed weights, objective blind to old skills), the detection (base vs fine-tune on the old evals), the risk factors, and the mitigations, and correct the "LoRA cannot forget" myth.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Different eval conditions">
+Comparing a base model evaluated with one prompt template against a fine-tune evaluated with another (or different decoding) can fake or hide regressions. Fix the harness, then compare.
+</Callout>

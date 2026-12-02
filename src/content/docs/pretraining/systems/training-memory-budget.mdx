@@ -1,0 +1,195 @@
+---
+title: Training Memory Budget (the 16-Bytes-per-Parameter Rule)
+description: Where GPU memory goes when training with Adam — weights, master weights, gradients, two optimizer moments, and activations — with exact per-parameter accounting, activation formulas, and the levers that shrink each part.
+tags: [pretraining, systems, memory]
+level: intermediate
+prerequisites: [foundations/optimization/adam, foundations/numerics/mixed-precision-training]
+related: [pretraining/systems/zero-fsdp, pretraining/systems/gradient-checkpointing, pretraining/systems/distributed-training, transformers/efficient-attention/kv-cache]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Inference needs the weights (2 bytes/param in BF16). Training with Adam needs **weights + gradients + two moments**, plus master weights in mixed precision."
+  - "Standard mixed-precision accounting: BF16 weights 2 + BF16 grads 2 + FP32 master 4 + FP32 m 4 + FP32 v 4 = **16 bytes/param** → 7B ≈ 112 GB; with FP32 gradients 18 bytes → 126 GB."
+  - "Activations come on top and scale with batch × sequence × width × layers: LLaMA-7B at 4K tokens ≈ 18 GB per sequence with FlashAttention, ≈ 104 GB without."
+  - "Levers: shard states (ZeRO/FSDP), recompute activations (checkpointing), smaller micro-batches + accumulation, 8-bit optimizers, offloading, or train fewer parameters (LoRA)."
+  - "A 70B model needs ≈ 1.1 TB of state: training it is a memory-capacity problem before it is a speed problem."
+key_formulas:
+  - label: Model state, mixed precision + Adam
+    tex: 'M_{\text{state}}=\underbrace{2}_{\text{bf16 W}}+\underbrace{2}_{\text{bf16 grad}}+\underbrace{4+4+4}_{\text{fp32 master},\,m,\,v}=16\ \text{bytes}\times N'
+  - label: Activations per layer (Korthikanti et al., 16-bit)
+    tex: 'M_{\text{act}}\approx s\,b\,h\left(34+\frac{5as}{h}\right)\ \text{bytes}'
+quick_gotchas:
+  - "Mixed precision does not reduce weight/optimizer memory; it saves activations and time."
+  - "Activation memory scales with batch and sequence length; weight/optimizer memory does not."
+  - "Framework overhead, fragmentation and temporary buffers add 10–20% beyond the formulas."
+coverage:
+  covered: [definition, motivation, math, interview]
+  added: [visual, code, cost, tradeoffs, production, failure-modes]
+  thin: []
+sources:
+  - Fine_Tuning/3_PEFT_Methods/Lesson_3_1.md § The Memory Math of Full Fine-Tuning
+  - LLM_Training/Chapter_03/lesson_03.md § 1 The memory problem, quantified first
+  - Fine_Tuning/Supplemental/Supp_Floating_Point_Formats.md § Memory implications
+references:
+  - title: Rajbhandari et al. (2020). ZeRO — Memory Optimizations Toward Training Trillion Parameter Models (16 bytes/param)
+    url: https://arxiv.org/abs/1910.02054
+  - title: Korthikanti et al. (2022). Reducing Activation Recomputation in Large Transformer Models
+    url: https://arxiv.org/abs/2205.05198
+  - title: Dettmers et al. (2022). 8-bit Optimizers via Block-wise Quantization
+    url: https://arxiv.org/abs/2110.02861
+  - title: EleutherAI. Transformer Math 101
+    url: https://blog.eleuther.ai/transformer-math/
+practice:
+  recall:
+    - q: List what must be stored per parameter for mixed-precision Adam training.
+      a: "BF16 working weights (2 bytes), gradients (2 bytes in BF16, or 4 in FP32), FP32 master weights (4), FP32 Adam first moment m (4) and second moment v (4): 16 bytes (18 with FP32 gradients), before activations."
+    - q: Why keep an FP32 master copy?
+      a: "Adam's per-step updates are often far smaller than BF16's spacing near the weight's value (BF16 has ~3 significant digits), so adding them to a BF16 weight would round them away. Accumulating them into FP32 master weights preserves them; the BF16 copy is re-cast each step for fast matmuls."
+    - q: What determines activation memory?
+      a: "Micro-batch size b, sequence length s, hidden size h, number of layers L and (without FlashAttention) the number of heads a times s for the attention matrices: ≈ s·b·h·(34 + 5as/h) bytes per layer in 16-bit. It does not depend on the optimizer."
+  grill:
+    - q: Why can't you full-fine-tune a 7B model on one 80 GB GPU with plain Adam?
+      a: "Model state alone is ≈ 16 bytes × 7B ≈ 112 GB (126 GB with FP32 gradients), before activations. Options: shard across GPUs (FSDP/ZeRO), offload optimizer state to CPU, use an 8-bit optimizer (~10 bytes/param ≈ 70 GB, still tight), or train only adapters (LoRA)."
+    - q: What dominates memory for a 1B model at 32K tokens?
+      a: "Activations. State is 16 GB, but activations scale with s (and s² without FlashAttention): at 32K tokens even one sequence's activations exceed the state. Use FlashAttention, activation checkpointing and context parallelism."
+  breakit:
+    - title: OOM only on long documents
+      symptoms: "Fine-tuning a 7B model with FSDP on 8 × 80 GB runs fine on 2K-token batches but runs out of memory as soon as a batch contains 16K-token documents, even with micro-batch 1."
+      postmortem: "Sharding divides model state by 8 (≈ 14 GB per GPU), but activations are not sharded and grow with sequence length: ~70 GB per 16K-token sequence with FlashAttention (34·s·h·L bytes), more without it. Fix: enable activation checkpointing (~2·s·h·L bytes), ensure FlashAttention/SDPA is actually used, and consider sequence/context parallelism or length-bucketed batching."
+      root_cause: Activation memory scaling with sequence length, unaffected by state sharding.
+  runit:
+    - prompt: "Model-state memory (GB) for full training of LLaMA-2-7B (6.74B parameters) with mixed-precision Adam at 16 bytes per parameter?"
+      code: |
+        P = 6.74e9
+        recipes = {"fp32 everything (4+4+4+4)": 16, "mixed, bf16 grads (2+2+4+4+4)": 16,
+                   "mixed, fp32 grads (2+4+4+4+4)": 18, "mixed + 8-bit Adam (2+2+4+1+1)": 10,
+                   "inference, bf16 weights only": 2}
+        for name, b in recipes.items():
+            print(f"{name:34s} {b:2d} B/param  {P*b/1e9:6.1f} GB")
+        print(round(P * 16 / 1e9, 1))
+      answer: 107.8
+      tolerance: 0.5
+      explain: "6.74 × 10⁹ × 16 B ≈ 108 GB (≈ 112 GB for a round 7B), 8× the 13.5 GB of BF16 weights. Pure FP32 training also needs 16 B/param: mixed precision saves activations and time, not state."
+changelog:
+  - date: 2026-12-02
+    summary: New page (core missing concept) merging the FT memory-math section, LT distributed lesson §1 and the floating-point supplement; corrected the 18-byte/112 GB arithmetic and the '70 GB mixed precision' figure; added activation formulas, a calculator and Break-it.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A 7B model is 14 GB in BF16 and runs inference on a single GPU. Training it needs about eight times that. Why, and where exactly does the memory go?
+
+## The key idea
+
+Training memory = **model state** (fixed per parameter, independent of batch) + **activations** (grow with batch, sequence length and depth) + overhead. Count each separately; each has its own levers.
+
+## How it works
+
+### Model state
+
+| Item | Precision | Bytes/param | 7B model |
+| --- | --- | --- | --- |
+| Working weights (forward/backward) | BF16 | 2 | 14 GB |
+| Gradients | BF16 (or FP32) | 2 (4) | 14 GB (28 GB) |
+| Master weights | FP32 | 4 | 28 GB |
+| Adam first moment $m$ | FP32 | 4 | 28 GB |
+| Adam second moment $v$ | FP32 | 4 | 28 GB |
+| **Total** | | **16 (18)** | **112 GB (126 GB)** |
+
+The training loop: forward and backward in BF16; gradients feed Adam, which updates the **FP32 master** weights (small updates survive there, see [mixed precision](/foundations/numerics/mixed-precision-training/)); the master is cast back to BF16 for the next step. [Adam](/foundations/optimization/adam/) keeps two moments per parameter, so it alone costs 8 bytes/param; SGD with momentum would need 4, but trains Transformers worse.
+
+<Callout variant="corrected" title="18 bytes is 126 GB, not 112 GB" source="Arithmetic; Rajbhandari et al. (2020)">
+My PEFT lesson's table lists BF16 weights (2) + FP32 master (4) + FP32 gradients (4) + $m$ (4) + $v$ (4) = **18 bytes**, then gives the total as 112 GB. 18 × 7B = **126 GB**. The commonly quoted 112 GB corresponds to **16 bytes** (ZeRO's accounting, with BF16/FP16 gradients). My floating-point supplement's "mixed precision ≈ 70 GB" adds up its own rows wrongly; the rows sum to 112 GB. Both conclusions ("~8× the weights", "doesn't fit on one 80 GB GPU") stand.
+</Callout>
+
+### Activations
+
+The backward pass needs intermediate values from the forward pass. For a Transformer layer in 16-bit (Korthikanti et al. 2022):
+
+$$
+M_{\text{act}}\approx s\,b\,h\left(34+\frac{5as}{h}\right)\ \text{bytes per layer}
+$$
+
+($s$ sequence length, $b$ micro-batch, $h$ hidden size, $a$ heads). The $5as/h$ term is the stored attention matrices; [FlashAttention](/transformers/efficient-attention/flash-attention/) removes it.
+
+<Added>
+For LLaMA-7B ($h=4{,}096$, 32 layers, 32 heads), one 4,096-token sequence:
+
+- without FlashAttention: ≈ **104 GB**;
+- with FlashAttention: ≈ **18 GB**;
+- with full activation checkpointing (keep only each layer's input, $2sbh$ bytes): ≈ **1.1 GB** (plus one layer's working set during recomputation).
+</Added>
+
+<Calculator
+	client:visible
+	title="Training memory estimate (single GPU, no sharding)"
+	inputs={[
+		{ id: 'P', label: 'Parameters (billions)', min: 0.1, max: 400, value: 7, log: true },
+		{ id: 'B', label: 'Bytes per parameter of state', min: 2, max: 20, value: 16 },
+		{ id: 's', label: 'Sequence length', min: 256, max: 131072, value: 4096, log: true },
+		{ id: 'b', label: 'Micro-batch size', min: 1, max: 64, value: 1, log: true },
+		{ id: 'h', label: 'Hidden size', min: 512, max: 16384, value: 4096, log: true },
+		{ id: 'L', label: 'Layers', min: 1, max: 128, value: 32 },
+	]}
+	outputs={[
+		{ label: 'Model state', expr: 'P*1e9*B', format: 'bytes' },
+		{ label: 'Activations (FlashAttention, 34·s·b·h·L)', expr: '34*s*b*h*L', format: 'bytes' },
+		{ label: 'Activations with full checkpointing (2·s·b·h·L)', expr: '2*s*b*h*L', format: 'bytes' },
+		{ label: 'Total without checkpointing', expr: 'P*1e9*B + 34*s*b*h*L', format: 'bytes', main: true },
+	]}
+	caption="Add 10–20% for framework buffers and fragmentation. Divide model state by the number of GPUs for ZeRO-3/FSDP; activations are not divided by data-parallel sharding."
+/>
+
+## A worked example: does it fit?
+
+Full fine-tuning of a 7B model, 4K tokens, micro-batch 1, FlashAttention:
+
+1. State 112 GB + activations 18 GB ≈ 130 GB → does not fit on one 80 GB GPU.
+2. FSDP over 2 GPUs: state 56 GB + activations 18 GB ≈ 74 GB each → just fits, with no headroom.
+3. FSDP over 8 GPUs + activation checkpointing: 14 GB + ~2 GB → comfortable, so raise the micro-batch.
+4. LoRA instead: frozen BF16 weights 14 GB, adapters and their optimizer state well under 1 GB, plus activations → one GPU.
+
+A 70B model needs ≈ 1.1 TB of state at 16 bytes/param: at least 14 × 80 GB GPUs before activations, which is why [distributed training](/pretraining/systems/distributed-training/) is a memory problem first.
+
+## Levers
+
+| Lever | Shrinks | Cost |
+| --- | --- | --- |
+| [ZeRO / FSDP](/pretraining/systems/zero-fsdp/) | State ÷ #GPUs | Communication |
+| [Activation checkpointing](/pretraining/systems/gradient-checkpointing/) | Activations | ~20–33% more compute (less if selective) |
+| Smaller micro-batch + [gradient accumulation](/pretraining/systems/gradient-accumulation/) | Activations | More sequential steps |
+| 8-bit Adam | $m,v$: 8 → 2 bytes | Small quality risk |
+| CPU/NVMe offload | State on GPU | PCIe bandwidth, slower steps |
+| LoRA / QLoRA | Trainable state | Fine-tuning only, capacity limits |
+| FlashAttention | Attention activations | None (faster too) |
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+The model is a book. Inference needs one copy. Training needs the book, a high-precision master copy, a sheet of corrections per page (gradients), and two running notebooks per page (Adam's moments): five copies' worth, plus scratch paper (activations) proportional to how much text you are reading at once.
+</TabItem>
+<TabItem label="🏭 Production">
+Measure, do not guess: `torch.cuda.max_memory_allocated()` after a few steps, at the longest sequence length you will see. Profile once with the memory snapshot tool when an OOM is unexpected.
+</TabItem>
+<TabItem label="🎤 Interview">
+"Why is fine-tuning expensive?" Not "the model is big": weights 14 GB, but Adam training stores ~16 bytes/param (master weights, gradients, two moments) ≈ 112 GB for 7B, plus activations that scale with batch × length. Then name the levers.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Sharding does not shrink activations">
+ZeRO/FSDP divide model state by the number of GPUs, but each GPU still holds the activations of its own micro-batch. Long-sequence OOMs need checkpointing or sequence parallelism, not more data-parallel GPUs.
+</Callout>
+
+<Callout variant="gotcha" title="Peak vs steady state">
+The peak occurs during the backward pass (activations + gradients + temporary buffers) or at the optimizer step (all states touched). Size for the peak.
+</Callout>

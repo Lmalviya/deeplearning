@@ -19,13 +19,13 @@ concepts:
     path: transformers/attention/scaled-dot-product-attention
     level: intermediate
     definition: Each token builds its output as a softmax-weighted average of value vectors, weighted by query–key similarity.
-    aliases: [attention mechanism, self-attention, attention weights, scaled dot-product, SDPA]
+    aliases: [attention mechanism, self-attention, attention weights, attention scores, scaled dot-product, SDPA, query, queries, key-value, additive attention, Bahdanau attention]
   - id: transformer
     title: Transformer
     path: transformers/architecture/transformer
     level: intermediate
     definition: A sequence model built from attention and feed-forward blocks with residual connections and normalization.
-    aliases: [Transformers, transformer block, decoder block]
+    aliases: [Transformers, transformer block, decoder block, encoder block, residual stream, LM head, pre-LN block, forward pass]
   - id: distance-and-similarity
     title: Distance and Similarity Metrics
     path: foundations/math/distance-and-similarity
@@ -98,6 +98,636 @@ concepts:
     level: beginner
     definition: The chain rule applied backward from the loss to every parameter; autograd does it automatically.
     aliases: [backpropagation, backprop, backward pass, autograd, automatic differentiation, chain rule]
+  - id: cross-entropy
+    title: Cross-Entropy and Negative Log-Likelihood
+    path: foundations/losses/cross-entropy
+    level: beginner
+    definition: The negative log-probability of the correct answer; maximum likelihood for categorical and Bernoulli outcomes.
+    aliases: [cross-entropy, cross entropy, cross-entropy loss, negative log-likelihood, NLL, binary cross-entropy, BCE, categorical cross-entropy, entropy, maximum likelihood, MLE, CrossEntropyLoss, BCEWithLogitsLoss]
+  - id: regression-losses
+    title: Regression Losses (MSE, MAE, Huber)
+    path: foundations/losses/regression-losses
+    level: beginner
+    definition: Squared, absolute and Huber loss; what each assumes about the noise and how each treats outliers.
+    aliases: [MSE, mean squared error, MAE, mean absolute error, Huber loss, smooth L1, RMSE, L1 loss, L2 loss, subgradient]
+  - id: label-smoothing
+    title: Label Smoothing
+    path: foundations/losses/label-smoothing
+    level: beginner
+    definition: Mix one-hot targets with a uniform distribution so the loss has a finite optimum and the model is less overconfident.
+    aliases: [label smoothing, smoothed labels]
+  - id: class-imbalance
+    title: Class Imbalance (Weighted and Focal Loss)
+    path: foundations/losses/class-imbalance
+    level: intermediate
+    definition: How to detect and fix models that ignore rare classes, with class weights, resampling, focal loss and better metrics.
+    aliases: [class imbalance, imbalanced classes, focal loss, class weights, weighted loss, weighted cross-entropy, pos_weight, oversampling, undersampling, SMOTE]
+  - id: dice-iou-loss
+    title: Dice and IoU Loss
+    path: foundations/losses/dice-iou-loss
+    level: intermediate
+    definition: Overlap-based losses for segmentation and boxes that handle tiny foregrounds implicitly.
+    aliases: [Dice loss, IoU loss, Dice coefficient, Jaccard index, GIoU]
+  - id: sgd-and-momentum
+    title: SGD and Momentum
+    path: foundations/optimization/sgd-and-momentum
+    level: beginner
+    definition: Mini-batch gradient descent plus a running velocity that damps zig-zags and speeds up consistent directions.
+    aliases: [SGD, stochastic gradient descent, mini-batch gradient descent, momentum, Nesterov momentum, Nesterov, heavy-ball]
+  - id: adagrad-rmsprop
+    title: AdaGrad and RMSProp
+    path: foundations/optimization/adagrad-rmsprop
+    level: intermediate
+    definition: Per-parameter learning rates from squared-gradient history; AdaGrad's sum dies out, RMSProp's moving average does not.
+    aliases: [AdaGrad, RMSProp, adaptive learning rate, diagonal preconditioner]
+  - id: adam
+    title: Adam
+    path: foundations/optimization/adam
+    level: intermediate
+    definition: Momentum plus per-parameter scaling with bias correction; its two FP32 moment buffers cost 8 bytes per parameter.
+    aliases: [Adam optimizer, Adam, optimizer states, optimizer state, Adam states, bias correction, 8-bit Adam, Adafactor, first moment, second moment]
+  - id: adamw
+    title: AdamW and Decoupled Weight Decay
+    path: foundations/optimization/adamw
+    level: intermediate
+    definition: Adam with weight decay applied directly to the weights, outside the adaptive scaling; the Transformer default.
+    aliases: [AdamW, decoupled weight decay, weight decay]
+  - id: learning-rate-schedules
+    title: Learning-Rate Schedules (Warmup, Cosine, WSD)
+    path: foundations/optimization/learning-rate-schedules
+    level: intermediate
+    definition: Warmup for early stability, decay for precise convergence; cosine, linear and warmup-stable-decay shapes.
+    aliases: [learning rate schedule, learning-rate schedule, LR schedule, warmup, learning rate warmup, cosine decay, cosine schedule, WSD, warmup-stable-decay, LR range test]
+  - id: batch-size-scaling
+    title: Batch Size, Tokens per Step and LR Scaling
+    path: foundations/optimization/batch-size-scaling
+    level: intermediate
+    definition: Batch size sets gradient noise; bigger batches allow bigger learning rates until the critical batch size.
+    aliases: [batch size, linear scaling rule, square-root scaling rule, critical batch size, tokens per step, tokens-per-step, effective batch size, gradient noise scale, sharp minima, flat minima]
+  - id: vanishing-exploding-gradients
+    title: Vanishing and Exploding Gradients
+    path: foundations/optimization/vanishing-exploding-gradients
+    level: intermediate
+    definition: Backprop multiplies per-layer factors; below 1 the gradient vanishes, above 1 it explodes.
+    aliases: [vanishing gradients, vanishing gradient, exploding gradients, exploding gradient, gradient clipping, clip_grad_norm, long-range dependency]
+  - id: weight-initialization
+    title: Weight Initialization
+    path: foundations/optimization/weight-initialization
+    level: intermediate
+    definition: Starting weight scales that keep activation and gradient variance constant across layers (Xavier, He, depth-scaled).
+    aliases: [weight initialization, weight initialisation, initialization, initialisation, Xavier initialization, Glorot, He initialization, Kaiming, Xavier]
+  - id: loss-landscape
+    title: Loss Landscape Pathologies
+    path: foundations/optimization/loss-landscape
+    level: intermediate
+    definition: Saddle points, plateaus and ill-conditioned ravines that slow optimisation regardless of learning rate.
+    aliases: [loss landscape, saddle point, saddle points, ill-conditioning, ill-conditioned, condition number, plateau]
+  - id: batch-norm
+    title: Batch Normalization
+    path: foundations/normalization/batch-norm
+    level: intermediate
+    definition: Normalise each feature across the batch, with running statistics for inference; the CNN default.
+    aliases: [BatchNorm, batch normalization, batch normalisation, batch norm, running statistics, internal covariate shift, SyncBatchNorm]
+  - id: layer-norm
+    title: Layer Normalization
+    path: foundations/normalization/layer-norm
+    level: intermediate
+    definition: Normalise each token across its own features; no batch dependence, same in training and inference.
+    aliases: [LayerNorm, layer normalization, layer normalisation, layer norm]
+  - id: rmsnorm
+    title: RMSNorm
+    path: foundations/normalization/rmsnorm
+    level: intermediate
+    definition: LayerNorm without mean subtraction or shift; divides by the root-mean-square and applies a learned gain.
+    aliases: [RMSNorm, RMS normalization, RMS norm, root mean square normalization, pRMSNorm]
+  - id: group-instance-norm
+    title: Group and Instance Normalization
+    path: foundations/normalization/group-instance-norm
+    level: intermediate
+    definition: Per-sample normalizations for vision; InstanceNorm per channel (style, AdaIN), GroupNorm per channel group (small batches).
+    aliases: [GroupNorm, group normalization, InstanceNorm, instance normalization, AdaIN]
+  - id: pre-ln-vs-post-ln
+    title: Pre-LN vs Post-LN
+    path: foundations/normalization/pre-ln-vs-post-ln
+    level: intermediate
+    definition: Normalising before each sub-layer keeps a clean residual gradient path; normalising after the residual add is fragile at depth.
+    aliases: [Pre-LN, Post-LN, pre-norm, post-norm, Pre-RMSNorm, DeepNorm, sandwich norm, QK-norm]
+  - id: bias-variance
+    title: Bias–Variance Trade-off
+    path: foundations/regularization/bias-variance
+    level: beginner
+    definition: Expected error = bias² + variance + noise; regularization adds a little bias to remove more variance.
+    aliases: [bias-variance trade-off, bias-variance tradeoff, bias–variance, bias variance, double descent, interpolation threshold]
+  - id: l1-l2-elastic-net
+    title: L1, L2 and Elastic Net Regularization
+    path: foundations/regularization/l1-l2-elastic-net
+    level: beginner
+    definition: Weight-size penalties; L2 shrinks smoothly (weight decay), L1 zeroes small weights (sparsity), elastic net mixes both.
+    aliases: [L1 regularization, L2 regularization, L1 regularisation, L2 regularisation, L2 penalty, L1 penalty, Lasso, ridge regression, Ridge, elastic net, sparsity]
+  - id: dropout
+    title: Dropout
+    path: foundations/regularization/dropout
+    level: beginner
+    definition: Randomly zero activations in training so units cannot co-adapt; inverted dropout keeps inference unchanged.
+    aliases: [dropout, inverted dropout, lora_dropout, attention dropout, co-adaptation]
+  - id: early-stopping
+    title: Early Stopping
+    path: foundations/regularization/early-stopping
+    level: beginner
+    definition: Stop when validation stops improving and keep the best checkpoint; a free regulariser.
+    aliases: [early stopping, early-stopping, patience, best checkpoint]
+  - id: overfitting-underfitting
+    title: Overfitting and Underfitting
+    path: foundations/regularization/overfitting-underfitting
+    level: beginner
+    definition: Telling memorisation, under-training and capacity limits apart from the shape of the loss curves.
+    aliases: [overfitting, overfit, underfitting, underfit, under-training, generalization gap, generalisation gap, memorization, memorisation, model capacity]
+  - id: bow-tfidf
+    title: One-Hot, Bag of Words and TF-IDF
+    path: nlp/text-representation/bow-tfidf
+    level: beginner
+    definition: Sparse text representations — one-hot words, word-count documents and TF-IDF weighting — and why they miss meaning.
+    aliases: [TF-IDF, tf-idf, bag of words, bag-of-words, BoW, one-hot encoding, one-hot, document-term matrix, BM25, IDF, inverse document frequency, distributional hypothesis]
+  - id: word2vec
+    title: Word2Vec (Skip-gram, CBOW, Negative Sampling)
+    path: nlp/text-representation/word2vec
+    level: intermediate
+    definition: Dense word vectors learned by predicting neighbouring words, trained efficiently with negative sampling.
+    aliases: [Word2Vec, word2vec, skip-gram, skipgram, CBOW, negative sampling, word embeddings, word embedding, static embeddings]
+  - id: glove
+    title: GloVe
+    path: nlp/text-representation/glove
+    level: intermediate
+    definition: Word vectors fitted to the log of global co-occurrence counts with a weighted least-squares loss.
+    aliases: [GloVe, Global Vectors, co-occurrence matrix]
+  - id: fasttext
+    title: FastText
+    path: nlp/text-representation/fasttext
+    level: intermediate
+    definition: Word vectors as sums of character n-gram vectors, so unseen words and typos still get embeddings.
+    aliases: [FastText, fastText, character n-grams, subword embeddings]
+  - id: subword-tokenization
+    title: Subword Tokenization (BPE, WordPiece, Unigram)
+    path: nlp/tokenization/subword-tokenization
+    level: intermediate
+    definition: How text becomes token IDs with BPE, WordPiece or Unigram, and how tokenizer fertility taxes other languages and domains.
+    aliases: [tokenization, tokenisation, tokenizer, tokeniser, subword tokenization, BPE, byte-pair encoding, byte pair encoding, byte-level BPE, WordPiece, Unigram, SentencePiece, fertility, tokenizer fertility, tiktoken, vocabulary size, OOV, out-of-vocabulary]
+  - id: bert
+    title: BERT
+    path: nlp/encoder-models/bert
+    level: intermediate
+    definition: An encoder-only Transformer pretrained by predicting masked tokens from both sides, fine-tuned for understanding tasks.
+    aliases: [BERT, BERT-base, BERT-large, RoBERTa, encoder-only, "[CLS]", CLS token, bidirectional encoder, next-sentence prediction, NSP]
+  - id: sentence-bert
+    title: Sentence-BERT (Bi-Encoders and Contrastive Losses)
+    path: nlp/encoder-models/sentence-bert
+    level: intermediate
+    definition: BERT fine-tuned in a siamese setup with pooling and contrastive losses so each sentence gets one comparable vector.
+    aliases: [Sentence-BERT, SBERT, sentence embeddings, sentence embedding, sentence-transformers, bi-encoder, bi-encoders, cross-encoder, cross-encoders, siamese network, mean pooling, triplet loss, contrastive loss, multiple negatives ranking loss, MNR loss, in-batch negatives, InfoNCE, embedding model, embedding models]
+  - id: deberta
+    title: DeBERTa (Disentangled Attention)
+    path: nlp/encoder-models/deberta
+    level: advanced
+    definition: An encoder that scores attention from separate content and relative-position vectors and re-injects absolute position before decoding.
+    aliases: [DeBERTa, DeBERTa-v3, disentangled attention, Enhanced Mask Decoder, EMD]
+  - id: attention-masking
+    title: Attention Masking (Causal, Padding, Combined)
+    path: transformers/attention/attention-masking
+    level: intermediate
+    definition: Additive masks that block query–key pairs before the softmax — causal masks hide the future, padding masks hide [PAD] keys.
+    aliases: [causal mask, causal masking, attention mask, padding mask, look-ahead mask, causal attention, masked self-attention, prefix-LM mask]
+  - id: multi-head-attention
+    title: Multi-Head Attention
+    path: transformers/attention/multi-head-attention
+    level: intermediate
+    definition: Several attention heads with their own projections run in parallel, concatenated and mixed by an output projection.
+    aliases: [multi-head attention, MHA, attention heads, attention head, output projection]
+  - id: cross-attention
+    title: Cross-Attention
+    path: transformers/attention/cross-attention
+    level: intermediate
+    definition: Attention with queries from one sequence and keys and values from another, e.g. a decoder reading an encoder.
+    aliases: [cross-attention, encoder-decoder attention]
+  - id: attention-collapse
+    title: Attention Collapse
+    path: transformers/attention/attention-collapse
+    level: advanced
+    definition: Heads that stop conditioning on content — entropy collapse, uniform or redundant heads — and how to tell them from healthy sink heads.
+    aliases: [attention collapse, entropy collapse, attention entropy, QK-norm, QK norm, attention logit growth, head pruning]
+  - id: positional-encoding
+    title: Why Positional Encoding
+    path: transformers/position/positional-encoding
+    level: intermediate
+    definition: Self-attention is order-blind; positional encodings inject order either into the input (absolute) or into every attention score (relative).
+    aliases: [positional encoding, positional encodings, positional embedding, positional embeddings, position embeddings, permutation equivariance, permutation invariance, NoPE, absolute positional encoding, relative positional encoding]
+  - id: sinusoidal-pe
+    title: Sinusoidal Positional Encoding
+    path: transformers/position/sinusoidal-pe
+    level: intermediate
+    definition: Fixed sine and cosine position vectors at geometrically spaced frequencies, added to token embeddings; shifts become rotations.
+    aliases: [sinusoidal positional encoding, sinusoidal encoding, sinusoidal PE, sinusoidal embeddings]
+  - id: learned-pe
+    title: Learned Absolute Positional Embeddings
+    path: transformers/position/learned-pe
+    level: beginner
+    definition: A trainable table with one vector per position, as in BERT and GPT-2, which imposes a hard maximum length.
+    aliases: [learned positional embeddings, learned position embeddings, learned absolute positional embeddings, absolute position embeddings]
+  - id: relative-position-bias
+    title: Relative Position Bias (Shaw, T5)
+    path: transformers/position/relative-position-bias
+    level: intermediate
+    definition: Attention scores receive a learned term that depends only on the clipped or bucketed distance between query and key.
+    aliases: [relative position bias, relative positional bias, relative position representations, T5 bias, T5 relative position bias, relative attention]
+  - id: alibi
+    title: ALiBi (Attention with Linear Biases)
+    path: transformers/position/alibi
+    level: intermediate
+    definition: A fixed per-head linear penalty on query–key distance added to attention logits, with no position embeddings.
+    aliases: [ALiBi, attention with linear biases, linear biases]
+  - id: rope
+    title: RoPE (Rotary Position Embedding)
+    path: transformers/position/rope
+    level: intermediate
+    definition: Rotates query and key pairs by position-proportional angles so that attention scores depend only on relative distance.
+    aliases: [RoPE, rotary position embedding, rotary position embeddings, rotary embeddings, rotary positional embedding, RoFormer, rope theta]
+  - id: rope-extensions
+    title: RoPE Context Extension (PI, NTK, YaRN, LongRoPE, Base Scaling)
+    path: transformers/position/rope-extensions
+    level: advanced
+    definition: Rescaling RoPE's angles — position interpolation, NTK-aware base scaling, YaRN, LongRoPE, larger bases — to run beyond the training length.
+    aliases: [context extension, context window extension, position interpolation, NTK-aware scaling, NTK scaling, dynamic NTK, YaRN, LongRoPE, RoPE scaling, base frequency scaling, length extrapolation, context length extension]
+  - id: kv-cache
+    title: KV Cache
+    path: transformers/efficient-attention/kv-cache
+    level: intermediate
+    definition: Stored keys and values of past tokens that let a decoder generate each new token without recomputing the prefix; usually the binding memory cost of serving.
+    aliases: [KV cache, KV-cache, key-value cache, KV caching, prefill, decode phase, prefill and decode, KV cache quantization, H2O, heavy hitters]
+  - id: mqa-gqa
+    title: Multi-Query and Grouped-Query Attention (MQA, GQA)
+    path: transformers/efficient-attention/mqa-gqa
+    level: intermediate
+    definition: Several query heads share each key/value head — one in MQA, one per group in GQA — shrinking the KV cache.
+    aliases: [GQA, MQA, grouped-query attention, grouped query attention, multi-query attention, KV heads, uptraining]
+  - id: multi-head-latent-attention
+    title: Multi-Head Latent Attention (MLA)
+    path: transformers/efficient-attention/multi-head-latent-attention
+    level: advanced
+    definition: DeepSeek's attention that caches a small learned latent per token and absorbs the key/value up-projections into the query and output projections.
+    aliases: [MLA, multi-head latent attention, latent attention, decoupled RoPE, absorption trick, FlashMLA]
+  - id: flash-attention
+    title: FlashAttention (1, 2, 3) and Flash-Decoding
+    path: transformers/efficient-attention/flash-attention
+    level: advanced
+    definition: Exact attention computed in SRAM tiles with online softmax so the N×N score matrix is never written to GPU memory.
+    aliases: [FlashAttention, Flash Attention, FlashAttention-2, FlashAttention-3, FlashAttention 2, Flash-Decoding, flash decoding, online softmax, IO-aware attention, HBM, SRAM]
+  - id: sliding-window-attention
+    title: Sliding-Window Attention and the Rolling KV Cache
+    path: transformers/long-context-attention/sliding-window-attention
+    level: intermediate
+    definition: Each token attends only to the last W tokens, giving linear cost and a fixed-size rolling KV cache.
+    aliases: [sliding window attention, sliding-window attention, SWA, rolling buffer, rolling buffer cache, local attention, chunked prefill]
+  - id: sparse-attention
+    title: Sparse Attention Patterns and BigBird
+    path: transformers/long-context-attention/sparse-attention
+    level: intermediate
+    definition: Attention that computes only a chosen subset of query–key pairs — local, strided, global, random or content-based patterns.
+    aliases: [sparse attention, BigBird, Big Bird, Sparse Transformer, global tokens, random attention, strided attention, Reformer]
+  - id: longformer
+    title: Longformer
+    path: transformers/long-context-attention/longformer
+    level: intermediate
+    definition: A long-document encoder combining sliding, dilated and global attention at linear cost.
+    aliases: [Longformer, LED, dilated sliding window, global attention]
+  - id: deepseek-sparse-attention
+    title: DeepSeek Sparse Attention (NSA, DSA, Lightning Indexer)
+    path: transformers/long-context-attention/deepseek-sparse-attention
+    level: advanced
+    definition: Trainable content-aware sparse attention — NSA's three gated branches and DSA's FP8 lightning indexer with top-k selection.
+    aliases: [DSA, NSA, native sparse attention, DeepSeek sparse attention, lightning indexer, Hadamard transform, Hadamard rotation]
+  - id: attention-sinks
+    title: Attention Sinks and StreamingLLM
+    path: transformers/long-context-attention/attention-sinks
+    level: intermediate
+    definition: Initial tokens that absorb excess attention in causal LLMs; keeping them plus a recent window enables stable streaming.
+    aliases: [attention sink, attention sinks, StreamingLLM, sink tokens, sink token]
+  - id: linear-attention
+    title: Linear Attention (Kernel Trick and the RNN View)
+    path: transformers/long-context-attention/linear-attention
+    level: advanced
+    definition: Kernelised attention φ(q)·φ(k) that regroups to O(N) and, when causal, becomes an RNN with a fixed-size state.
+    aliases: [linear attention, linear transformer, kernelized attention, kernel trick, feature map, Gated DeltaNet, DeltaNet, Mamba-2, state space models]
+  - id: performer
+    title: Performer (FAVOR+)
+    path: transformers/long-context-attention/performer
+    level: advanced
+    definition: Linear attention whose positive orthogonal random features give an unbiased estimate of the softmax kernel.
+    aliases: [Performer, FAVOR+, random features, random Fourier features, positive random features]
+  - id: linformer
+    title: Linformer (Low-Rank Attention)
+    path: transformers/long-context-attention/linformer
+    level: advanced
+    definition: Projects keys and values along the sequence axis to k learned summaries, exploiting the low rank of attention.
+    aliases: [Linformer, low-rank attention]
+  - id: architecture-families
+    title: Architecture Families (Encoder, Decoder, Encoder–Decoder, Prefix-LM)
+    path: transformers/architecture/architecture-families
+    level: intermediate
+    definition: Encoder-only, prefix-LM, encoder–decoder and decoder-only Transformers as one masking spectrum, and how to choose among them.
+    aliases: [decoder-only, encoder-decoder, encoder–decoder, prefix-LM, prefix LM, seq2seq, encoder-only models, decoder-only models]
+  - id: llama-mistral
+    title: LLaMA and Mistral (What Changed Since 2017)
+    path: transformers/architecture/llama-mistral
+    level: intermediate
+    definition: The modern decoder-only recipe — pre-norm RMSNorm, SwiGLU, RoPE, GQA, no biases, sliding windows and MoE — in LLaMA, Mistral and Mixtral.
+    aliases: [LLaMA, Llama, LLaMA-2, LLaMA-3, Llama 2, Llama 3, Mistral, Mistral 7B, Mixtral, LLaMA-style]
+  - id: mixture-of-experts
+    title: Mixture of Experts (MoE)
+    path: transformers/architecture/mixture-of-experts
+    level: advanced
+    definition: Many expert FFNs with a router that sends each token to a few, separating total parameters from compute per token.
+    aliases: [MoE, mixture of experts, mixture-of-experts, experts, router, top-k routing, load balancing loss, auxiliary loss, expert capacity, capacity factor, token dropping, expert parallelism, active parameters, Switch Transformer]
+  - id: causal-language-modeling
+    title: Causal Language Modelling (Next-Token Prediction)
+    path: pretraining/objectives/causal-language-modeling
+    level: beginner
+    definition: Train a model to predict each token from all previous tokens, in parallel with teacher forcing and a shifted cross-entropy loss.
+    aliases: [causal language modeling, causal language modelling, causal LM, next-token prediction, next token prediction, teacher forcing, language modeling objective, sequence packing, z-loss, perplexity, fill-in-the-middle, FIM, multi-token prediction]
+  - id: exposure-bias
+    title: Exposure Bias
+    path: pretraining/objectives/exposure-bias
+    level: intermediate
+    definition: The mismatch between teacher-forced training on true prefixes and generation conditioned on the model's own outputs.
+    aliases: [exposure bias, scheduled sampling, compounding errors]
+  - id: masked-language-modeling
+    title: Masked Language Modelling (MLM, NSP and Successors)
+    path: pretraining/objectives/masked-language-modeling
+    level: beginner
+    definition: BERT-style pretraining that hides 15% of tokens (80/10/10) and predicts them from both sides.
+    aliases: [masked language modeling, masked language modelling, MLM, masked LM, next sentence prediction, sentence order prediction, ELECTRA, replaced token detection, whole word masking, dynamic masking, SpanBERT]
+  - id: span-corruption
+    title: Span Corruption (T5)
+    path: pretraining/objectives/span-corruption
+    level: intermediate
+    definition: T5's denoising objective — replace random spans with sentinels and have the decoder generate only the missing spans.
+    aliases: [span corruption, sentinel tokens, denoising objective, UL2, T5 objective]
+  - id: long-context-training
+    title: Long-Context Training
+    path: pretraining/scaling/long-context-training
+    level: advanced
+    definition: Extending a pretrained model to long inputs with position scaling, a long-document data mix, staged lengths and retrieval-style evaluation.
+    aliases: [long-context training, long-context pretraining, context-extension phase, lost in the middle, RULER, needle in a haystack, NIAH, length mismatch]
+  - id: scaling-laws
+    title: Scaling Laws (Kaplan, Chinchilla, Compute-Optimal Sizing)
+    path: pretraining/scaling/scaling-laws
+    level: intermediate
+    definition: Power laws relating loss to parameters, data and compute, and the compute-optimal ~20 tokens per parameter.
+    aliases: [scaling laws, scaling law, Chinchilla, compute-optimal, Chinchilla-optimal, Kaplan scaling laws, tokens per parameter, 6ND, over-training]
+  - id: training-memory-budget
+    title: Training Memory Budget (the 16-Bytes-per-Parameter Rule)
+    path: pretraining/systems/training-memory-budget
+    level: intermediate
+    definition: Where training memory goes — weights, gradients, master weights, Adam moments and activations — and the levers that shrink each.
+    aliases: [training memory, memory budget, 16 bytes per parameter, activation memory, optimizer states, optimizer state, master weights, model states]
+  - id: distributed-training
+    title: Distributed Training (Data, Tensor, Pipeline, Context Parallelism)
+    path: pretraining/systems/distributed-training
+    level: advanced
+    definition: Splitting training across GPUs by data, tensor, pipeline, sequence/context and expert parallelism, combined by interconnect speed.
+    aliases: [distributed training, data parallelism, data parallel, DDP, tensor parallelism, tensor parallel, pipeline parallelism, pipeline parallel, pipeline bubble, 3D parallelism, context parallelism, sequence parallelism, ring attention, all-reduce, MFU]
+  - id: zero-fsdp
+    title: ZeRO and FSDP (Sharded Data Parallelism)
+    path: pretraining/systems/zero-fsdp
+    level: advanced
+    definition: Sharding optimizer states, gradients and weights across data-parallel GPUs to remove redundant copies.
+    aliases: [ZeRO, ZeRO-1, ZeRO-2, ZeRO-3, FSDP, fully sharded data parallel, DeepSpeed, ZeRO-Offload, sharded data parallelism]
+  - id: gradient-accumulation
+    title: Gradient Accumulation
+    path: pretraining/systems/gradient-accumulation
+    level: beginner
+    definition: Summing gradients over several micro-batches before one optimizer step to reach a large effective batch.
+    aliases: [gradient accumulation, accumulation steps, micro-batch, micro-batches, effective batch size, global batch size]
+  - id: gradient-checkpointing
+    title: Gradient (Activation) Checkpointing
+    path: pretraining/systems/gradient-checkpointing
+    level: intermediate
+    definition: Storing only some activations and recomputing the rest during backward, trading compute for memory.
+    aliases: [gradient checkpointing, activation checkpointing, activation recomputation, selective recomputation, rematerialization]
+  - id: pretraining-hyperparameters
+    title: Pretraining Hyperparameters (What They Do, Typical Values by Scale)
+    path: pretraining/hyperparameters/pretraining-hyperparameters
+    level: intermediate
+    definition: Peak LR, warmup, schedule, weight decay, AdamW betas and epsilon, clipping, batch size and sequence length — what each does and published values by scale.
+    aliases: [hyperparameters, pretraining hyperparameters, peak learning rate, warmup steps, beta2, AdamW betas, gradient clipping, gradient clip, grad clip]
+  - id: hyperparameter-search
+    title: Hyperparameter Search (Grid, Random, Bayesian, Hyperband/ASHA, PBT)
+    path: pretraining/hyperparameters/hyperparameter-search
+    level: intermediate
+    definition: Grid, random, Bayesian optimisation, successive halving (Hyperband/ASHA) and population-based training for finding hyperparameters.
+    aliases: [hyperparameter search, hyperparameter optimization, HPO, grid search, random search, Bayesian optimization, Bayesian optimisation, Hyperband, ASHA, successive halving, population-based training, PBT, acquisition function, expected improvement]
+  - id: mu-p
+    title: μP and Hyperparameter Transfer
+    path: pretraining/hyperparameters/mu-p
+    level: advanced
+    definition: A parametrisation that keeps optimal hyperparameters stable across model width, enabling tuning on small proxies.
+    aliases: [μP, muP, mu-P, maximal update parametrization, μTransfer, muTransfer, hyperparameter transfer, MetaP, standard parametrization, proxy model]
+  - id: tuning-workflow
+    title: Hyperparameter Tuning Workflow (Shrink the Space, Then Search)
+    path: pretraining/hyperparameters/tuning-workflow
+    level: intermediate
+    definition: Fix defaults, derive constrained values, shrink the space with transfer and priors, then sweep the learning rate with a small grid.
+    aliases: [tuning workflow, hyperparameter tuning, layer-wise learning rate decay, layer-wise LR decay, LLRD, coordinate-wise search]
+  - id: loss-curves
+    title: Reading Loss Curves (Pretraining and Fine-Tuning)
+    path: pretraining/diagnostics/loss-curves
+    level: intermediate
+    definition: Diagnosing training from loss and gradient-norm curves against an expected baseline, by timing and correlated signals.
+    aliases: [loss curve, loss curves, learning curve, learning curves, gradient norm, grad norm, training curves, validation loss]
+  - id: training-instability
+    title: Training Instability and Loss Spikes (Playbook)
+    path: pretraining/diagnostics/training-instability
+    level: advanced
+    definition: An ordered playbook for loss spikes, divergence and NaNs, with causes at scale and standard remedies.
+    aliases: [loss spike, loss spikes, training instability, divergence, NaN loss, NaNs, restart and skip]
+  - id: full-fine-tuning
+    title: Full Fine-Tuning (When It Is Worth It)
+    path: fine-tuning/foundations/full-fine-tuning
+    level: intermediate
+    definition: Training all weights of a pretrained model on task or instruction data; powerful, memory-hungry and prone to forgetting.
+    aliases: [full fine-tuning, full fine-tune, full finetuning, full-parameter fine-tuning]
+  - id: catastrophic-forgetting
+    title: Catastrophic Forgetting
+    path: fine-tuning/foundations/catastrophic-forgetting
+    level: intermediate
+    definition: Loss of previously learned abilities when fine-tuning on a narrow new objective, detected with a regression suite.
+    aliases: [catastrophic forgetting, forgetting, replay, rehearsal, EWC, WiSE-FT, regression suite, regression eval]
+  - id: fine-tuning-decision-framework
+    title: Fine-Tuning Decision Framework (Symptom → Root Cause → Intervention)
+    path: fine-tuning/foundations/fine-tuning-decision-framework
+    level: intermediate
+    definition: Diagnose the symptom and root cause before choosing the cheapest effective intervention and training method.
+    aliases: [decision framework, intervention menu, when to fine-tune, fine-tuning decision]
+  - id: capability-gap-diagnosis
+    title: Capability-Gap Diagnosis (Knowledge, Vocabulary, Instruction Following, Formatting)
+    path: fine-tuning/foundations/capability-gap-diagnosis
+    level: intermediate
+    definition: Tests that separate vocabulary vs content mismatch and comprehension, instruction-following, knowledge, reasoning and formatting failures.
+    aliases: [capability gap, knowledge gap, instruction-following gap, content gap, vocabulary mismatch, distribution mismatch, fertility ratio]
+  - id: peft-overview
+    title: PEFT Overview and Method Selection
+    path: fine-tuning/peft/peft-overview
+    level: intermediate
+    definition: Freezing pretrained weights and training a small set of new parameters; the family of methods and how to choose among them.
+    aliases: [PEFT, parameter-efficient fine-tuning, parameter efficient fine-tuning, parameter-efficient]
+  - id: adapter-tuning
+    title: Adapter Tuning
+    path: fine-tuning/peft/adapter-tuning
+    level: intermediate
+    definition: Small bottleneck MLPs with residual connections inserted into each frozen transformer block.
+    aliases: [adapter tuning, adapters, adapter modules, bottleneck adapter, Houlsby adapter]
+  - id: prompt-tuning
+    title: Prompt Tuning (Soft Prompts)
+    path: fine-tuning/peft/prompt-tuning
+    level: intermediate
+    definition: Learning continuous embedding vectors prepended to the input of a frozen model.
+    aliases: [prompt tuning, soft prompt, soft prompts, soft-prompt]
+  - id: prefix-tuning
+    title: Prefix Tuning
+    path: fine-tuning/peft/prefix-tuning
+    level: intermediate
+    definition: Learning per-layer key/value vectors that every attention query can attend to in a frozen model.
+    aliases: [prefix tuning, prefix-tuning, P-tuning v2]
+  - id: lora
+    title: LoRA (Low-Rank Adaptation)
+    path: fine-tuning/peft/lora
+    level: intermediate
+    definition: Learning a low-rank weight update ΔW = BA alongside frozen weights; mergeable after training.
+    aliases: [LoRA, low-rank adaptation, LoRA adapter, LoRA adapters, rsLoRA, lora_alpha]
+  - id: qlora
+    title: QLoRA (4-bit Base + LoRA)
+    path: fine-tuning/peft/qlora
+    level: intermediate
+    definition: LoRA fine-tuning on a frozen 4-bit NF4 base with double quantisation and paged optimizers.
+    aliases: [QLoRA, NF4, NormalFloat4, double quantization, double quantisation, paged optimizer, paged optimizers, paged AdamW]
+  - id: dora
+    title: DoRA (Weight-Decomposed Low-Rank Adaptation)
+    path: fine-tuning/peft/dora
+    level: advanced
+    definition: LoRA variant that trains a per-output magnitude vector and adapts only the weight direction with LoRA.
+    aliases: [DoRA, weight-decomposed low-rank adaptation, use_dora]
+  - id: ia3
+    title: IA³ (Learned Activation Scaling)
+    path: fine-tuning/peft/ia3
+    level: intermediate
+    definition: PEFT method learning element-wise scaling vectors on keys, values and FFN activations.
+    aliases: [IA3, IA³, (IA)³, T-Few]
+  - id: loftq
+    title: LoftQ (Quantization-Aware LoRA Initialisation)
+    path: fine-tuning/peft/loftq
+    level: advanced
+    definition: Jointly initialising quantized weights and LoRA factors so Q + BA approximates the original weights.
+    aliases: [LoftQ]
+  - id: domain-adaptation
+    title: Domain Adaptation (Continued Pretraining, Tokenizer Extension, CPT → SFT)
+    path: fine-tuning/objectives/domain-adaptation
+    level: intermediate
+    definition: Adapting a model to a specialised domain with continued pretraining on domain text, optional tokenizer extension, then SFT.
+    aliases: [domain adaptation, continued pretraining, continued pre-training, DAPT, domain-adaptive pretraining, CPT, tokenizer extension, vocabulary extension]
+  - id: instruction-tuning
+    title: Instruction Tuning (SFT)
+    path: fine-tuning/objectives/instruction-tuning
+    level: intermediate
+    definition: Supervised fine-tuning on instruction–response pairs with response-only loss to make a base model follow requests.
+    aliases: [instruction tuning, instruction-tuning, SFT, supervised fine-tuning, loss masking, self-instruct, LIMA, Alpaca]
+  - id: sft-data-preparation
+    title: SFT Data Preparation Pipeline
+    path: fine-tuning/objectives/sft-data-preparation
+    level: intermediate
+    definition: Cleaning, deduplicating, masking, splitting and batching instruction data without silent bugs.
+    aliases: [SFT data preparation, sequence packing, packing, near-duplicate detection, MinHash, decontamination]
+  - id: chat-templates
+    title: Chat Templates and Special Tokens
+    path: fine-tuning/objectives/chat-templates
+    level: beginner
+    definition: The rule and special tokens that serialise a multi-role conversation into one token sequence.
+    aliases: [chat template, chat templates, ChatML, apply_chat_template, generation prompt, special tokens]
+  - id: tool-calling
+    title: Tool Use and Function Calling
+    path: fine-tuning/objectives/tool-calling
+    level: intermediate
+    definition: Training and diagnosing models that emit structured tool calls, use results, and decide when not to call.
+    aliases: [tool use, tool calling, function calling, tool calls, BFCL, parallel function calling]
+  - id: structured-output
+    title: Structured Output and Constrained Decoding
+    path: fine-tuning/objectives/structured-output
+    level: intermediate
+    definition: Producing schema-valid output; separating validity from content and using grammar-constrained decoding.
+    aliases: [structured output, constrained decoding, grammar-constrained decoding, JSON mode, guided decoding]
+  - id: code-models
+    title: Training Code Models
+    path: fine-tuning/objectives/code-models
+    level: intermediate
+    definition: Code-specific data, execution feedback (rejection sampling, RL) and repository context for training code LLMs.
+    aliases: [code models, code LLM, code generation, execution feedback, rejection sampling, OSS-Instruct, WizardCoder, The Stack]
+  - id: fill-in-the-middle
+    title: Fill-in-the-Middle (FIM)
+    path: fine-tuning/objectives/fill-in-the-middle
+    level: intermediate
+    definition: Rearranging documents into prefix-suffix-middle order so a causal model learns code infilling.
+    aliases: [fill-in-the-middle, FIM, infilling, PSM, SPM, FIM rate]
+  - id: reasoning-training
+    title: Reasoning Training (CoT Distillation, Thinking Tokens, the R1 Recipe)
+    path: fine-tuning/objectives/reasoning-training
+    level: advanced
+    definition: Training multi-step reasoning with chain-of-thought distillation, rejection sampling and RL with verifiable rewards.
+    aliases: [reasoning training, chain-of-thought, chain of thought, CoT, CoT distillation, thinking tokens, DeepSeek-R1, R1-Zero, perturbation test, RLVR]
+  - id: multilingual
+    title: Multilingual Capability (Diagnosis and Adaptation)
+    path: fine-tuning/objectives/multilingual
+    level: intermediate
+    definition: Diagnosing language gaps via tokenizer coverage, data volume and cross-lingual transfer, and choosing fixes by cost.
+    aliases: [multilingual, cross-lingual transfer, token tax, curse of multilinguality, language confusion]
+  - id: refusal-calibration
+    title: Safety and Refusal Calibration
+    path: fine-tuning/objectives/refusal-calibration
+    level: intermediate
+    definition: Measuring and balancing over-refusal and under-refusal, and fixing keyword-triggered refusals.
+    aliases: [refusal calibration, over-refusal, under-refusal, exaggerated safety, XSTest]
+  - id: slm-training
+    title: Small Language Model (SLM) Training
+    path: fine-tuning/objectives/slm-training
+    level: intermediate
+    definition: Data quality, synthetic data, distillation and capability focus as the levers for strong small models.
+    aliases: [SLM training, small language model, small language models, SLM, SLMs, Phi-3, textbooks are all you need, synthetic data, tied embeddings]
+  - id: knowledge-distillation
+    title: Knowledge Distillation
+    path: fine-tuning/objectives/knowledge-distillation
+    level: intermediate
+    definition: Training a small student on a large teacher's outputs or distributions, with temperature-softened KL.
+    aliases: [knowledge distillation, distillation, distil, distill, soft labels, teacher model, student model, logit distillation, response distillation]
+  - id: llm-vs-slm
+    title: LLM vs SLM (Choosing Model Size)
+    path: fine-tuning/objectives/llm-vs-slm
+    level: intermediate
+    definition: Where large models genuinely beat small ones and vice versa, and how to choose or route between them.
+    aliases: [LLM vs SLM, model size choice, model routing, LLM routing]
+  - id: fine-tuning-hyperparameters
+    title: Fine-Tuning Hyperparameters
+    path: fine-tuning/hyperparameters/fine-tuning-hyperparameters
+    level: intermediate
+    definition: Learning rate, schedule, epochs, batch size and search strategy for full and LoRA fine-tuning.
+    aliases: [fine-tuning hyperparameters, fine-tuning learning rate, LoRA learning rate, number of epochs, ASHA]
+  - id: fine-tuning-triage
+    title: Fine-Tuning Triage (Underfit, Overfit, Forgetting, Data Problems)
+    path: fine-tuning/diagnostics/fine-tuning-triage
+    level: intermediate
+    definition: Diagnosing an underperforming fine-tune from train/val curves, capability evals and output inspection.
+    aliases: [fine-tuning triage, overfitting, underfitting, data problem, data quality issues]
+  - id: rag-vs-fine-tuning
+    title: RAG vs Fine-Tuning
+    path: fine-tuning/foundations/rag-vs-fine-tuning
+    level: intermediate
+    definition: Choosing between retrieval at query time (knowledge) and weight updates (behaviour), and combining them.
+    aliases: [RAG, retrieval-augmented generation, retrieval augmented generation, RAG vs fine-tuning, RAFT]
 missing:
   - term: Lion optimizer
     aliases: [Lion]

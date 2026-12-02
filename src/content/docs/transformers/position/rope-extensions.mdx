@@ -1,0 +1,296 @@
+---
+title: RoPE Context Extension (PI, NTK, YaRN, LongRoPE, Base Scaling)
+description: How to make a RoPE model work beyond the length it was trained on — position interpolation, NTK-aware base scaling, YaRN's per-frequency ramp and temperature, LongRoPE's searched factors, base-frequency changes — and why the data and evaluation matter as much as the formula.
+tags: [transformers, positional-encoding, long-context]
+level: advanced
+prerequisites: [transformers/position/rope]
+related: [transformers/position/alibi, transformers/efficient-attention/kv-cache, transformers/long-context-attention/sliding-window-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 7
+tldr:
+  - "Past the training length $L$, RoPE's **slow** pairs (wavelength > $L$) produce unseen angles. Every method changes the angle $m\\theta_i$ so that positions up to $L'=sL$ look familiar."
+  - "**PI:** $m\\to m/s$ for all pairs. Simple, but squeezes local resolution by $s$; ~1,000 steps of fine-tuning recover it."
+  - "**NTK-aware:** raise the base, $b'=b\\,s^{d/(d-2)}$: fast pairs barely change, slow pairs are interpolated by $s$. Works zero-shot for small $s$."
+  - "**YaRN:** leave pairs that rotate > 32 times in $L$ alone, fully interpolate pairs with wavelength > $L$, ramp in between; sharpen logits by $(0.1\\ln s+1)^2$. The current default (Qwen, DeepSeek-V2/V3); LLaMA-3.1 uses a close variant."
+  - "**LongRoPE:** search per-pair factors (and leave the first tokens unscaled); Phi-3-128K. **Base scaling** during training: LLaMA-3 base 500K, CodeLlama 1M. Always fine-tune on genuinely long data and evaluate with retrieval tests."
+key_formulas:
+  - label: Position interpolation
+    tex: '\theta_i''=\theta_i/s,\qquad s=L''/L'
+  - label: NTK-aware base
+    tex: 'b''=b\cdot s^{\,d/(d-2)}'
+  - label: YaRN (NTK-by-parts), r_i = L/λ_i
+    tex: '\theta_i''=\big(1-\gamma(r_i)\big)\frac{\theta_i}{s}+\gamma(r_i)\,\theta_i,\quad \gamma(r)=\mathrm{clip}\!\left(\tfrac{r-\alpha}{\beta-\alpha},0,1\right),\ \alpha=1,\ \beta=32'
+  - label: YaRN attention temperature
+    tex: '\mathrm{logits}\times\big(0.1\ln s+1\big)^2'
+quick_gotchas:
+  - "Perplexity at long length can look fine while retrieval from the middle fails; evaluate with needle-in-a-haystack / RULER."
+  - "Fine-tuning on short documents packed to a long length teaches nothing about long-range use."
+  - "Changing RoPE scaling changes every cached key; caches from the old setting are invalid."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, failure-modes, interview]
+  added: [visual, code, production, cost]
+  thin: []
+sources:
+  - re/Attention_and_Position/positional_encodings/Lesson_7.md (all)
+  - llm_basic/04_positional_embedding.ipynb § RoPE Extensions
+  - LLM_Training/01_PreTraining/lesson_05.md § 3–7, Key Takeaways, Self-check
+  - Issues_and_Debugging/03_architecture.md § C3 Positional encoding & length extrapolation
+references:
+  - title: Chen et al. (2023). Extending Context Window of Large Language Models via Positional Interpolation
+    url: https://arxiv.org/abs/2306.15595
+  - title: bloc97 (2023). NTK-Aware Scaled RoPE (Reddit r/LocalLLaMA post) and NTK-by-parts
+    url: https://www.reddit.com/r/LocalLLaMA/comments/14lz7j5/ntkaware_scaled_rope_allows_llama_models_to_have/
+  - title: Peng, Quesnelle, Fan & Shippole (2023). YaRN — Efficient Context Window Extension of Large Language Models
+    url: https://arxiv.org/abs/2309.00071
+  - title: Ding et al. (2024). LongRoPE — Extending LLM Context Window Beyond 2 Million Tokens
+    url: https://arxiv.org/abs/2402.13753
+  - title: Xiong et al. (2023). Effective Long-Context Scaling of Foundation Models (adjusted base frequency)
+    url: https://arxiv.org/abs/2309.16039
+  - title: Meta (2024). The Llama 3 Herd of Models (base 500,000; 128K via continued pretraining)
+    url: https://arxiv.org/abs/2407.21783
+  - title: Hsieh et al. (2024). RULER — What's the Real Context Size of Your Long-Context Language Models?
+    url: https://arxiv.org/abs/2404.06654
+practice:
+  recall:
+    - q: What does Position Interpolation do, and what does it cost?
+      a: "It divides every position by s = L'/L, so all angles stay inside the trained range (position 8,192 at s = 2 is rotated like 4,096). Adjacent tokens now differ by θ_i/s, so local resolution shrinks by s; about 1,000 steps of fine-tuning at the new length recovers it."
+    - q: What is NTK-aware scaling?
+      a: "Raise the RoPE base to b' = b·s^(d/(d−2)). The fastest pair is unchanged, the slowest is interpolated by exactly s, and pairs in between are scaled smoothly. Because local resolution is preserved, it often works without fine-tuning for moderate s."
+    - q: Describe YaRN.
+      a: "Per-pair interpolation by how many rotations the pair makes within the training length, r = L/λ: pairs with r > 32 are left alone, pairs with r < 1 (wavelength > L) are interpolated by s, a linear ramp in between. Plus a temperature: multiply logits by (0.1 ln s + 1)² (≈ 1.30 for s = 4) because longer contexts flatten attention. Needs ~10× fewer tokens of fine-tuning than PI."
+    - q: What does LongRoPE add?
+      a: "An evolutionary search for per-pair rescaling factors (minimising long-document perplexity), no interpolation for the first n̂ positions, and progressive extension (fine-tune at 256K, then search again to reach 2M). Used for Phi-3's 128K models."
+  grill:
+    - q: A model extended with NTK scaling and no fine-tuning has fine perplexity at 32K but fails to find a fact in the middle. Why?
+      a: "Perplexity is dominated by tokens that depend on nearby context, so it barely tests long-range use. The model may not attend effectively far back (no training on long dependencies; attention diluted over many tokens; lost-in-the-middle). Check with needle-in-a-haystack/RULER at several depths, then fine-tune on data with genuine long-range structure (books, repositories, multi-document tasks)."
+    - q: Is raising the base the same as YaRN?
+      a: "Both interpolate slow pairs more than fast ones, but a base change scales every pair by (b/b')^(2i/d), touching even the fast ones slightly and following a fixed curve; YaRN leaves fast pairs exactly unchanged, uses a ramp tied to the training length, and adds the temperature. A base change is cleanest when you can (continue to) pretrain with it, as LLaMA-3 (500K) and CodeLlama (1M) did."
+    - q: Performance collapses exactly at 4,096 tokens. What does that tell you?
+      a: "A sharp cliff at the documented training length points to the positional encoding's extrapolation limit, not a gradual data-length mismatch. Fix with a RoPE extension plus long-context fine-tuning, or include long examples in training."
+  breakit:
+    - title: 128K context on paper, 16K in practice
+      symptoms: "A 7B model was extended from 8K to 128K with YaRN (s = 16) and fine-tuned for 400 steps on web text packed into 128K-token rows. Perplexity on long books looks good, but needle-in-a-haystack accuracy is near 100% up to ~16K and drops below 40% beyond 64K."
+      postmortem: "The scaling was fine; the data was not. Packed short documents contain no dependencies longer than a few thousand tokens (and cross-document attention adds noise), so the model never learned to retrieve from far away. Fix: fine-tune on genuinely long documents and synthetic long-range tasks (retrieval, multi-hop over long inputs), use document masking for packed rows, and track RULER/NIAH at multiple depths during training."
+      root_cause: Long-context fine-tuning data without long-range dependencies.
+  runit:
+    - prompt: "YaRN on LLaMA-2 (d = 128, base 10⁴, L = 4,096) with s = 4: how many of the 64 frequency pairs are left completely unchanged (they rotate more than 32 times within L)?"
+      code: |
+        import numpy as np
+        d, base, L, s = 128, 1e4, 4096, 4
+        theta = base ** (-np.arange(0, d, 2) / d)
+        lam = 2 * np.pi / theta
+        r = L / lam                                   # rotations within the training length
+        gamma = np.clip((r - 1) / (32 - 1), 0, 1)     # 1 = keep, 0 = interpolate by s
+        scale = (1 - gamma) / s + gamma
+        print("unchanged:", (gamma == 1).sum(), "| fully interpolated:", (gamma == 0).sum(),
+              "| ramp:", ((gamma > 0) & (gamma < 1)).sum())
+        print("logit temperature factor:", round((0.1 * np.log(s) + 1) ** 2, 3))
+        print((gamma == 1).sum())
+      answer: 21
+      tolerance: 0.001
+      explain: "Pairs 0–20 (wavelength < 128 tokens) are untouched, 18 slow pairs (wavelength > 4,096) are divided by 4, and 25 in between are blended. Logits are multiplied by about 1.30."
+changelog:
+  - date: 2026-12-02
+    summary: Merged lesson 7, the notebook's extension section, LT lesson 5 (§3–7) and debugging C3; corrected the root-cause dimension, YaRN zone boundaries, ramp formula and temperature direction, LLaMA-3/Mistral context facts; added computed scale curves and the data/evaluation side.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A [RoPE](/transformers/position/rope/) model trained on sequences of length $L$ rotates pair $i$ of position $m$ by $m\theta_i$. Past $L$, performance does not decay gently: it **collapses**, usually right at the training length. My debugging notes give the diagnostic: a sharp cliff at exactly the documented training length points to the positional encoding; a smooth decline over a range of lengths points to a more general train/eval length mismatch.
+
+Which angles are new beyond $L$? Not the fast pairs: a pair with a wavelength of 6 tokens has already gone round the circle hundreds of times during training. It is the **slow** pairs whose wavelength $\lambda_i=2\pi/\theta_i$ exceeds $L$. They never completed a turn, so at positions beyond $L$ they reach angles never seen. For LLaMA-2 ($d=128$, base $10^4$, $L=4{,}096$) that is 18 of the 64 pairs.
+
+<Callout variant="conflict" title="High-frequency or low-frequency dimensions?">
+My lesson's section "Why high-frequency dimensions are the root cause" says the problem "is concentrated in high-frequency (small $i$) dimensions" and that "low-frequency dimensions have no aliasing issues"; a few paragraphs later, in the YaRN section, it says the slowest dimension "needs rescaling … it's the one that aliases". The notebook makes the same two statements. The second is right, and it is the premise of YaRN: fast pairs have seen every angle; slow pairs with $\lambda_i>L$ meet unseen angles past $L$. Fast pairs should be left alone because that is where local resolution lives.
+</Callout>
+
+## The key idea
+
+Every method rewrites the angle $m\cdot\theta_i$ so that positions up to the new length $L'=sL$ produce angles (and angle combinations) the model saw in training, while damaging local resolution as little as possible:
+
+```
+Original RoPE:          angle = m        × θᵢ
+Position Interpolation: angle = (m / s)  × θᵢ             same squeeze for every pair
+NTK-aware:              angle = m        × (b')^(−2i/d)   bigger base: fast pairs ≈ same, slow pairs ÷ s
+YaRN / NTK-by-parts:    angle = m        × θᵢ · scaleᵢ    keep fast, squeeze slow, ramp between
+LongRoPE:               angle = m        × θᵢ / λᵢ        searched factor per pair
+Base change (training): angle = m        × (B')^(−2i/d)   train with a larger base
+```
+
+The tension: long-range coverage wants slow angles; local sensitivity wants fast ones. The methods differ in how they split that trade-off across pairs.
+
+<FunctionPlot
+	client:visible
+	title="Per-pair scale factor θ′ᵢ / θᵢ (LLaMA-2 shape: d = 128, base 10⁴)"
+	x={[0, 63]}
+	y={[0, 1.05]}
+	xLabel="frequency pair i (fast → slow)"
+	yLabel="scale factor"
+	params={[
+		{ id: 's', label: 'extension factor s', min: 1, max: 32, step: 1, value: 4 },
+		{ id: 'L', label: 'training length L', min: 512, max: 16384, step: 512, value: 4096 },
+	]}
+	curves={[
+		{ label: 'PI', expr: '1 / s' },
+		{ label: 'NTK-aware', expr: 'pow(s, -2 * x / 126)' },
+		{ label: 'YaRN', expr: '(() => { const th = pow(10000, -2 * x / 128); const r = L * th / 6.283185307; const g = min(max((r - 1) / 31, 0), 1); return (1 - g) / s + g; })()' },
+	]}
+	caption="PI squeezes every pair by s. NTK keeps the fastest pair, squeezes the slowest by exactly s, and curves in between. YaRN keeps every pair that rotates more than 32 times within L, fully interpolates pairs whose wavelength exceeds L, and ramps in between."
+/>
+
+## How it works
+
+### Position Interpolation (Chen et al. 2023)
+
+Divide every position by $s$: $m'=m/s$. With $L=4{,}096$ and $L'=8{,}192$, position 8,192 is rotated as if it were 4,096, position 1 as 0.5 (between trained positions). Every angle is inside the trained range, so the model **interpolates** instead of extrapolating.
+
+The cost: adjacent tokens now differ by $\theta_i/s$ instead of $\theta_i$, so at $s=2$ neighbours look twice as similar in every pair, including the fast ones that never needed help. PI is therefore not a pure inference trick: the paper fine-tuned for about 1,000 steps at the new length, which was enough to extend LLaMA models to 32K.
+
+### NTK-aware scaling (bloc97, 2023)
+
+Instead of positions, change the base:
+
+$$
+b'=b\cdot s^{d/(d-2)}
+$$
+
+With this choice the fastest pair is unchanged and the slowest is interpolated by exactly $s$; the factor for pair $i$ is $s^{-2i/(d-2)}$. For LLaMA-2 and $s=4$ the base becomes about 40,890. Because local resolution is mostly preserved, NTK scaling works reasonably **without fine-tuning** for moderate $s$, which made it popular for quick extensions. **Dynamic NTK** recomputes $s$ from the current sequence length at inference, so short inputs are not affected at all.
+
+### YaRN (Peng et al. 2023)
+
+YaRN combines "NTK-by-parts" interpolation with an attention temperature.
+
+**Per-pair interpolation.** For each pair compute how many full rotations it makes within the training length, $r_i=L/\lambda_i$, then
+
+$$
+\theta_i'=\big(1-\gamma(r_i)\big)\frac{\theta_i}{s}+\gamma(r_i)\,\theta_i,\qquad\gamma(r)=\begin{cases}0&r<\alpha\\1&r>\beta\\\dfrac{r-\alpha}{\beta-\alpha}&\text{otherwise}\end{cases}
+$$
+
+with $\alpha=1$, $\beta=32$ for LLaMA:
+
+- $r>32$ (wavelength under $L/32$, 128 tokens at $L=4{,}096$): **unchanged**;
+- $r<1$ (wavelength over $L$): **fully interpolated** by $s$, as in PI;
+- in between: a linear blend.
+
+<Callout variant="corrected" title="YaRN's zone boundaries and ramp" source="Peng et al. (2023), §3.2–3.3; Hugging Face _compute_yarn_parameters">
+My lesson and notebook put the boundaries at $\lambda_i<L$ (unchanged) and $\lambda_i>L'$ (full interpolation), with the target length $L'$ as the upper boundary, and the notebook's ramp formula does not match the paper. In YaRN the boundaries depend only on the **training** length: pairs with wavelength below $L/\beta=L/32$ are untouched and pairs with wavelength above $L$ are fully interpolated, with a linear ramp in $r=L/\lambda$ between. For LLaMA-2 at $s=4$: 21 pairs unchanged, 18 fully interpolated, 25 blended.
+</Callout>
+
+**Temperature.** Stretching the context spreads attention over more tokens and flattens the softmax. YaRN multiplies $q$ and $k$ each by $\sqrt{1/t}=0.1\ln s+1$, so the logits are multiplied by $(0.1\ln s+1)^2$: about **1.30** for $s=4$ and 1.46 for $s=8$. This **sharpens** attention back towards its original behaviour, and it costs nothing at runtime (it can be folded into the RoPE cos/sin tables).
+
+<Callout variant="corrected" title="Temperature sharpens, it does not soften" source="Peng et al. (2023), §3.4">
+My lesson writes the factor as $\sqrt{1/t}$ with "$t>1$ (around 1.1–1.3)", which would *shrink* the logits and flatten attention further, the opposite of the stated goal; the notebook says "$t$ … 0.1 to 0.3 log units above 1". In the paper, $\sqrt{1/t}=0.1\ln s+1>1$, i.e. $t<1$, and the logits grow by $(0.1\ln s+1)^2$. The 1.1–1.3 range in my notes matches $\sqrt{1/t}$ for $s$ between about 2.7 and 20.
+</Callout>
+
+YaRN reaches good long-context quality with about 10× fewer training tokens and 2.5× fewer steps than PI in the paper, and with no fine-tuning at small $s$. Qwen2/2.5 and DeepSeek-V2/V3 use it to reach 128K; LLaMA-3.1's "llama3" scaling is the same idea (keep fast, divide slow by 8, ramp between, with boundaries at wavelengths of 2K and 8K tokens).
+
+### LongRoPE (Ding et al. 2024)
+
+YaRN's ramp is a hand-designed heuristic. LongRoPE **searches** for one rescaling factor per pair, $\theta_i'=\theta_i/\lambda_i$, with an evolutionary algorithm that minimises perplexity on long documents, so the factors are specific to a model. Two further findings:
+
+- **Leave the first tokens alone.** The first $\hat n$ positions receive a lot of attention (sinks); not interpolating them helps.
+- **Extend progressively.** Fine-tune at 256K with searched factors, then search again (without further fine-tuning) to reach 2M, then re-tune the factors so short inputs keep their quality.
+
+Microsoft's Phi-3 128K models use LongRoPE (with separate short and long factor sets).
+
+### Base frequency during training
+
+If you can (continue to) pretrain, the simplest option is a larger base from the start, which lengthens every wavelength:
+
+$$
+\theta_i'=\theta_i\cdot\left(\frac{b}{B'}\right)^{2i/d}
+$$
+
+LLaMA-3 used base 500,000 from pretraining (slowest wavelength ≈ 2.6M tokens for $d=128$); CodeLlama used 1,000,000 while training at 16K and handled inputs up to about 100K. Xiong et al. (2023) showed that increasing the base plus continued pretraining on long data is an effective recipe.
+
+<Callout variant="corrected" title="Which LLaMA has 128K, and how" source="Meta (2024), Llama 3 Herd §3.4; model configs">
+My lesson's table lists "LLaMA-3: 8,192 (base), 128K (instruct with extensions)" and says LLaMA-3 "trained from scratch with base=500,000 … rather than applying extensions post-hoc". LLaMA-3 (April 2024) had an 8K context. The 128K models are **LLaMA-3.1** (July 2024), reached by **continued pretraining** in stages up to 128K **plus** a RoPE scaling rule ("llama3": factor 8, YaRN-like by-parts). Base scaling and post-hoc scaling were combined, not alternatives.
+</Callout>
+
+<Callout variant="corrected" title="Mistral's long-context variant" source="Mistral-7B-v0.2 / Instruct-v0.2 configs">
+My lesson lists "Mistral 7B Long: RoPE + NTK-scaling, 32,768". Mistral-7B-v0.2 reached 32K by raising the RoPE base to $10^6$ and **removing** the sliding window of v0.1, not by NTK scaling at inference.
+</Callout>
+
+### The data side
+
+My training notes make the point no formula can replace: position scaling only makes long inputs *possible*. A typical pipeline:
+
+<Mermaid
+	client:visible
+	caption="Long-context extension in practice (from my LLM training notes, lesson 5 §7)."
+	chart={`flowchart LR
+    A["Pretrain at the short length<br/>(most compute-efficient)"] --> B["Context-extension phase:<br/>apply RoPE scaling / raise base"]
+    B --> C["Continue training on a long-heavy mix:<br/>books, repositories, related documents"]
+    C --> D["Evaluate with long-context tests:<br/>needle-in-a-haystack, RULER — not only perplexity"]`}
+/>
+
+Training on short documents padded or packed to a long length teaches nothing about long-range dependencies, and perplexity can look fine while retrieval from the middle quietly fails, because most tokens depend only on nearby context.
+
+## A worked example
+
+Extend LLaMA-2-7B from 4K to 16K ($s=4$), head dimension 128:
+
+| Pair | Wavelength | PI | NTK-aware | YaRN |
+| --- | --- | --- | --- | --- |
+| 0 | 6 | 0.25 | 1.00 | 1.00 |
+| 10 | 26 | 0.25 | 0.80 | 1.00 |
+| 20 | 112 | 0.25 | 0.64 | 1.00 |
+| 30 | 471 | 0.25 | 0.52 | 0.44 |
+| 40 | 1,987 | 0.25 | 0.42 | 0.28 |
+| 46 | 4,712 | 0.25 | 0.36 | 0.25 |
+| 63 | 54,410 | 0.25 | 0.25 | 0.25 |
+
+PI quarters even the 6-token pair that locates the previous word; NTK keeps it but still squeezes mid-range pairs; YaRN keeps all pairs faster than 128 tokens exactly, interpolates the 18 slow pairs fully, and multiplies the logits by 1.30.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A set of clocks calibrated for a 4-hour day. To cover 16 hours you could run every clock at quarter speed (PI: even the seconds hand gets sluggish), or leave the seconds and minutes hands alone and slow down only the hour hand that would otherwise point somewhere it has never pointed (YaRN).
+</TabItem>
+<TabItem label="💾 Cost">
+All methods only change the cos/sin tables: zero runtime cost. The real costs are the long-context fine-tuning (attention is quadratic, so 128K training steps are expensive) and the KV cache at the new length. LongRoPE adds a search over factors.
+</TabItem>
+<TabItem label="🏭 Production">
+- In Hugging Face, `rope_scaling` in the config selects `linear` (PI), `dynamic` (dynamic NTK), `yarn`, `longrope` or `llama3`; vLLM and llama.cpp read the same fields.
+- Do not stack your own scaling on a model that already has one (e.g. LLaMA-3.1); you would scale twice.
+- Measure effective context with RULER or NIAH at several depths; many "128K" models are reliable only to a fraction of that.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"How do you extend a model's context?"** Apply a RoPE scaling (PI, NTK, YaRN, or a base increase), fine-tune on genuinely long data at the new length, evaluate with retrieval tasks. **"Why YaRN over PI?"** It leaves fast pairs untouched, preserving local resolution, interpolates only slow ones, adds a temperature, and needs far less fine-tuning.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| Method | What changes | Local resolution | Fine-tuning | Used in |
+| --- | --- | --- | --- | --- |
+| PI | Positions ÷ s | Squeezed by s | ~1,000 steps | Early LLaMA extensions |
+| NTK-aware / dynamic NTK | Base × s^(d/(d−2)) | Mostly kept | Optional for small s | Community extensions |
+| YaRN | Per-pair ramp + temperature | Kept exactly for fast pairs | Little | Qwen2/2.5, DeepSeek-V2/V3; LLaMA-3.1 variant |
+| LongRoPE | Searched per-pair factors, first tokens kept | Kept | Little + search | Phi-3 128K |
+| Larger base in (continued) pretraining | Base | Learned to compensate | Part of training | LLaMA-3 (500K), CodeLlama (1M), Mistral v0.2 (1M) |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Perplexity is not long-context ability">
+My training notes' self-check: a model extended with zero fine-tuning reads long documents with good perplexity but fails to find a fact buried in the middle. Perplexity is dominated by local predictions; test retrieval at several depths before claiming a context length.
+</Callout>
+
+<Callout variant="gotcha" title="Short inputs get worse">
+Static PI or YaRN also changes the angles for short inputs, which can cost a little quality there. Dynamic scaling, or LongRoPE's separate short and long factors, avoid it.
+</Callout>
+
+<Callout variant="gotcha" title="Diagnosing the cliff">
+If quality falls off a cliff at exactly the training length, suspect the position encoding. If it declines gradually with length, suspect data (too few long training examples) instead; see [overfitting vs data mismatch](/foundations/regularization/overfitting-underfitting/).
+</Callout>

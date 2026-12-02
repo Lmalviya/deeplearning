@@ -1,0 +1,180 @@
+---
+title: Weight Initialization
+description: Choose the starting weight scale so activations and gradients keep the same size through every layer — Xavier/Glorot for tanh, He/Kaiming for ReLU, depth-scaled init for Transformers.
+tags: [optimization, training, architecture]
+level: intermediate
+prerequisites: [foundations/optimization/vanishing-exploding-gradients]
+related: [foundations/building-blocks/activation-functions, foundations/normalization/layer-norm, pretraining/hyperparameters/mu-p]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 8
+tldr:
+  - "Initialisation sets the activation and gradient scale before any learning. Too large → saturation or explosion; too small → the signal dies within a few layers."
+  - "Goal: keep the **variance** of activations (forward) and gradients (backward) roughly constant across layers."
+  - "**Xavier/Glorot** (tanh/sigmoid): Var(W) = 2/(fan_in + fan_out). **He/Kaiming** (ReLU/GELU): Var(W) = 2/fan_in, the 2 compensating for ReLU zeroing half the inputs."
+  - "Transformers: small normal init (std ≈ 0.02) plus scaling the residual-output projections by $1/\\sqrt{2N}$ for N layers, so the residual stream does not grow with depth."
+  - "Diagnose at **step 0**: forward a batch through the untrained model and log activation mean/std per layer."
+key_formulas:
+  - label: Xavier / Glorot and He / Kaiming variances
+    tex: '\mathrm{Var}(W)_{\text{Xavier}}=\frac{2}{n_{in}+n_{out}},\qquad \mathrm{Var}(W)_{\text{He}}=\frac{2}{n_{in}}'
+quick_gotchas:
+  - "Matching init to the activation matters; Xavier on a deep ReLU net halves the signal every layer."
+  - "Bad init shows at step 0; vanishing gradients is a propagation problem that can exist even with good init."
+coverage:
+  covered: [definition, intuition, failure-modes, tradeoffs]
+  added: [motivation, math, visual, code, production, interview]
+  thin: []
+sources:
+  - Issues_and_Debugging/01_optimization.md § A5 Poor weight initialization
+references:
+  - title: Glorot & Bengio (2010). Understanding the difficulty of training deep feedforward neural networks
+    url: https://proceedings.mlr.press/v9/glorot10a.html
+  - title: He et al. (2015). Delving Deep into Rectifiers (Kaiming initialisation)
+    url: https://arxiv.org/abs/1502.01852
+  - title: Radford et al. (2019). Language Models are Unsupervised Multitask Learners (GPT-2 residual scaling 1/√N)
+    url: https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf
+practice:
+  recall:
+    - q: What is the goal of a good initialisation scheme?
+      a: "Keep the variance of activations in the forward pass and of gradients in the backward pass roughly constant from layer to layer, so the signal neither dies nor explodes before training starts."
+    - q: Give Xavier and He initialisation and when to use each.
+      a: "Xavier: Var(W) = 2/(fan_in + fan_out), for tanh/sigmoid (roughly linear near 0). He: Var(W) = 2/fan_in, for ReLU-family activations, because ReLU zeroes about half its inputs and halves the variance."
+    - q: How do you confirm bad initialisation?
+      a: "Before any training step, forward a batch and log the activation mean and std at every layer. Collapsing or exploding std across depth at step 0 isolates the cause from learning rate and data."
+  grill:
+    - q: Why do GPT-style models scale the init of the output projections in each block?
+      a: "Each block adds its output to the residual stream. With N blocks, about 2N sub-layer outputs are summed, so the stream's variance grows linearly with depth. Scaling those projections' init by 1/√(2N) keeps the total variance roughly constant at initialisation (GPT-2)."
+  runit:
+    - prompt: "20 ReLU layers of width 256, unit-variance inputs, He initialisation. Roughly what is the activation std after the last layer? (Predict, then check; the run uses a fixed seed.)"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((512, 256))
+        for name, std in (("std 0.01", 0.01), ("Xavier", (1 / 256) ** 0.5), ("He", (2 / 256) ** 0.5)):
+            h = x
+            for _ in range(20):
+                h = np.maximum(h @ (rng.standard_normal((256, 256)) * std), 0)
+            print(name, h.std())
+        print(round(h.std(), 2))
+      answer: 0.67
+      tolerance: 0.25
+      explain: "He init keeps the scale near its starting value (about 0.67 in this NumPy run, 0.79 in the PyTorch run in the table below: the exact value depends on the random draws, and ReLU outputs have std below 1 even when the second moment is preserved). Xavier halves the variance at each ReLU layer, leaving ≈ 1e−3; std 0.01 leaves ≈ 1e−19, effectively zero."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from debugging section A5, with Xavier/He derivation, Transformer residual scaling, a verified depth experiment and practice added.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Before training does anything, the starting weights already decide how big the activations are in every layer, and therefore how big the gradients are. My debugging notes describe the failure: too large an initial scale and activations saturate or blow up immediately; too small and the signal is too weak to propagate through depth, so the network starts "deaf" in its own forward pass, before training has a chance to fix anything.
+
+## The key idea
+
+Pick the weight variance so that each layer **preserves the variance** of what flows through it, forwards (activations) and backwards (gradients). Then a 100-layer network starts with signals of the same size at the top and bottom, and the per-layer factors in the [vanishing/exploding product](/foundations/optimization/vanishing-exploding-gradients/) start near 1.
+
+## How it works
+
+<Added>
+For a linear layer $y=Wx$ with $n_{in}$ inputs, independent zero-mean weights and inputs:
+
+$$
+\mathrm{Var}(y_j)=n_{in}\,\mathrm{Var}(W)\,\mathrm{Var}(x)
+$$
+
+To keep $\mathrm{Var}(y)=\mathrm{Var}(x)$ you need $\mathrm{Var}(W)=1/n_{in}$. The backward pass gives the same condition with $n_{out}$. The activation function changes the answer:
+
+- **Xavier / Glorot** (tanh, sigmoid, approximately linear near 0): compromise between forward and backward, $\mathrm{Var}(W)=\dfrac{2}{n_{in}+n_{out}}$.
+- **He / Kaiming** (ReLU, GELU, SiLU): ReLU sets about half its inputs to zero, halving the second moment, so double it: $\mathrm{Var}(W)=\dfrac{2}{n_{in}}$.
+
+Using Xavier on a deep ReLU network loses half the variance per layer, $2^{-20}$ after 20 layers.
+
+**Transformers.** GPT-style models initialise weights from $\mathcal N(0,\,0.02^2)$ (≈ $1/\sqrt{d}$ for $d\approx2{,}500$) and scale the output projection of every attention and MLP block by $1/\sqrt{2N}$ for $N$ layers. Each block *adds* to the residual stream, so without this the stream's variance would grow linearly with depth (GPT-2). μP goes further and prescribes how init and learning rate should scale with width so hyperparameters transfer across model sizes ([μP](/pretraining/hyperparameters/mu-p/)).
+</Added>
+
+<Calculator
+	client:visible
+	title="Activation variance after L layers (each layer multiplies variance by n·Var(W)·gain)"
+	inputs={[
+		{ id: 'n', label: 'Width (fan-in)', min: 16, max: 8192, value: 256, log: true },
+		{ id: 's', label: 'Weight std × √fan-in (1 = Xavier-like, 1.41 = He)', min: 0.1, max: 2, step: 0.01, value: 1.41 },
+		{ id: 'r', label: 'Activation gain (0.5 = ReLU, 1 = linear/tanh near 0)', min: 0.5, max: 1, step: 0.5, value: 0.5 },
+		{ id: 'L', label: 'Layers', min: 1, max: 100, value: 20 },
+	]}
+	outputs={[
+		{ label: 'Per-layer variance factor', expr: 's*s*r', digits: 3 },
+		{ label: 'Variance after L layers', expr: 'pow(s*s*r, L)', format: 'sci', main: true },
+	]}
+	caption="He init (1.41) with ReLU (0.5) gives factor ≈ 1.0: preserved. Xavier-like (1.0) with ReLU gives 0.5 per layer: 2⁻²⁰ ≈ 10⁻⁶ after 20 layers."
+/>
+
+### Diagnosing bad initialisation
+
+**Symptoms.** Loss does not move for many steps, then suddenly starts learning once weights wander into a better-conditioned region (an oddly delayed "kick-in"), or never moves. Activation statistics at step 0 are already saturated or vary wildly across layers.
+
+**Confirming experiment.** Forward a batch through the freshly initialised model and log activation mean/std at every layer, before any update. Compare with a known-good scheme on the same architecture. Because nothing has been trained, this isolates initialisation from learning rate and data.
+
+<Callout variant="gotcha" title="Confusing bad init with vanishing gradients">
+The surface symptom (early layers not learning) looks the same. Bad init is visible **at step 0** in the forward pass; vanishing gradients is a propagation problem in the backward pass that can exist even with perfect init in very deep or long-sequence models.
+</Callout>
+
+## A worked example
+
+Width 256, 20 ReLU layers, unit-variance inputs, fixed seed:
+
+| Init | Activation std after 20 layers |
+| --- | --- |
+| $\mathcal N(0,\,0.01^2)$ | ≈ $9\times10^{-20}$ |
+| Xavier-like $\mathcal N(0,\,1/256)$ | ≈ $4\times10^{-4}$ |
+| He $\mathcal N(0,\,2/256)$ | ≈ 0.79 |
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Each layer is an amplifier. Set every amplifier's gain slightly too low and after 20 stages you hear nothing; slightly too high and you get feedback screech. Good initialisation sets every gain to "unity" before you start tuning.
+</TabItem>
+<TabItem label="🏭 Production">
+- PyTorch `nn.Linear` defaults to a Kaiming-uniform variant suited to leaky ReLU; most LLM codebases override it with normal(0, 0.02) plus residual scaling.
+- Normalisation layers (LayerNorm/RMSNorm) make networks much less sensitive to init, but not immune, especially for the residual stream.
+- When copying an architecture, copy its init scheme too.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why He init for ReLU?"** To keep activation variance constant, Var(W) must be 1/fan_in for a linear layer. ReLU zeroes about half the inputs, halving the second moment, so He doubles it to 2/fan_in. Xavier would halve the variance every layer in a ReLU network.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch.nn as nn
+
+def init_transformer_weights(module, n_layers, std=0.02):
+    if isinstance(module, (nn.Linear, nn.Embedding)):
+        nn.init.normal_(module.weight, mean=0.0, std=std)
+        if getattr(module, "bias", None) is not None:
+            nn.init.zeros_(module.bias)
+    # Residual-output projections ("o_proj", "down_proj") additionally get std / sqrt(2 * n_layers)
+
+layer = nn.Linear(256, 256)
+nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")   # He init for a ReLU layer
+print(round(layer.weight.std().item(), 3), round((2 / 256) ** 0.5, 3))
+```
+
+Expected output: two numbers close to `0.088`: the measured and the target He standard deviation.
+
+## Trade-offs and comparisons
+
+| Scheme | Variance | Best with |
+| --- | --- | --- |
+| Xavier / Glorot | 2/(fan_in + fan_out) | tanh, sigmoid, linear |
+| He / Kaiming | 2/fan_in | ReLU, GELU, SiLU |
+| GPT-style | std 0.02, residual outputs ÷ √(2N) | Pre-LN Transformers |
+| μP | Width-dependent per layer type | Transferring hyperparameters across widths |

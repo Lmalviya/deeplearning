@@ -1,0 +1,279 @@
+---
+title: Multi-Head Latent Attention (MLA)
+description: DeepSeek's attention that caches one small learned latent per token instead of per-head keys and values — low-rank compression, the absorption trick, why RoPE breaks it, and decoupled RoPE.
+tags: [transformers, attention, inference, memory, deepseek]
+level: advanced
+prerequisites: [transformers/efficient-attention/mqa-gqa, transformers/position/rope, foundations/math/svd-low-rank]
+related: [transformers/efficient-attention/kv-cache, transformers/long-context-attention/deepseek-sparse-attention, transformers/architecture/mixture-of-experts]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 3
+tldr:
+  - "GQA shrinks the cache by a **fixed** sharing pattern. MLA **learns** a compression: cache a latent $c^{KV}_t=x_tW^{DKV}$ ($d_c=512$) and reconstruct every head's K and V with up-projections."
+  - "**Absorption:** $q\\cdot k=q\\cdot(W^{UK}c)=(W^{UK\\top}q)\\cdot c$, so $W^{UK}$ folds into the query and $W^{UV}$ into the output projection; K and V are never materialised at inference."
+  - "RoPE puts a position-dependent rotation between $W^{UK}$ and $c$, breaking absorption. **Decoupled RoPE** adds a small separate RoPE part: per-head $q^R$ and one **shared** $k^R$ (64 dims)."
+  - "Cached per token per layer: 512 + 64 = **576** numbers vs 32,768 for MHA (57× less). DeepSeek-V3, 32K tokens: ≈ 2.3 GB instead of ≈ 131 GB."
+  - "Absorbed MLA decodes like MQA with 576-dim keys: far fewer bytes, more FLOPs per head. Needs custom kernels (FlashMLA) and is normally trained in from scratch."
+key_formulas:
+  - label: Latent and reconstruction
+    tex: 'c^{KV}_t=W^{DKV}h_t,\qquad k^C_{t,i}=W^{UK}_i\,c^{KV}_t,\qquad v_{t,i}=W^{UV}_i\,c^{KV}_t'
+  - label: Absorption
+    tex: 'q_{t,i}^\top k^C_{s,i}=\big(W^{UK\top}_i q_{t,i}\big)^\top c^{KV}_s'
+  - label: Score with decoupled RoPE
+    tex: '\mathrm{score}_{t,s,i}=\frac{q^{C\top}_{t,i}k^C_{s,i}+q^{R\top}_{t,i}k^R_s}{\sqrt{d_h+d_h^R}}'
+quick_gotchas:
+  - "The RoPE key k^R is shared by all heads (MQA-style); the RoPE query q^R is per head."
+  - "Without absorption, MLA would reconstruct full K, V for every cached token at every step."
+  - "Absorbed attention runs in the latent dimension, so standard FlashAttention kernels do not apply directly."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, failure-modes, interview]
+  added: [visual, code, cost, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_3_1.md (all)
+  - llm_basic/04_attention.ipynb § Multi-Head Latent Attention (MLA), § Extending MLA, § Eliminating Extra Computation, § Limitation of MLA — RoPE, § Decoupled RoPE
+references:
+  - title: DeepSeek-AI (2024). DeepSeek-V2 — A Strong, Economical, and Efficient Mixture-of-Experts Language Model (§2.1 MLA)
+    url: https://arxiv.org/abs/2405.04434
+  - title: DeepSeek-AI (2024). DeepSeek-V3 Technical Report
+    url: https://arxiv.org/abs/2412.19437
+  - title: DeepSeek (2025). FlashMLA — efficient MLA decoding kernels
+    url: https://github.com/deepseek-ai/FlashMLA
+  - title: Meng et al. (2025). TransMLA — Multi-Head Latent Attention Is All You Need (GQA → MLA conversion)
+    url: https://arxiv.org/abs/2502.07864
+practice:
+  recall:
+    - q: What does MLA cache, and how big is it in DeepSeek-V2/V3?
+      a: "Per token per layer: the KV latent c^KV (d_c = 512) and one RoPE key k^R shared by all heads (d_R = 64): 576 numbers, versus 2 × 128 heads × 128 = 32,768 for MHA, about 57× less."
+    - q: Explain the absorption trick.
+      a: "Because k = W^UK c is a fixed linear map, qᵀk = (W^UKᵀ q)ᵀ c: fold W^UK into the query projection and score directly against the cached latent. Likewise W^UV folds into W^O, since the attention-weighted sum of latents can be multiplied by W^UV·W^O at once. K and V for all heads are never materialised."
+    - q: Why does RoPE break absorption, and how does decoupled RoPE fix it?
+      a: "RoPE multiplies each key by a position-dependent rotation R_s after W^UK, so qᵀR_tᵀR_s W^UK c cannot be folded into one static matrix. Decoupled RoPE leaves the content part unrotated (absorbable) and adds a separate small positional part: a per-head q^R and one shared k^R, both RoPE-rotated; the score is the sum of the two dot products."
+  grill:
+    - q: Is MLA free at inference after absorption?
+      a: "No. The absorbed query lives in the 512-dim latent space, so per head and per cached token the score uses 576 dims and the value sum 512 dims (vs 128 + 128 for MHA): about 4× more multiply-adds per head-token. Because all 128 heads share the same latent, decoding behaves like MQA with very wide heads: the cache read per step is tiny and the arithmetic intensity is high, which suits bandwidth-bound decoding but needs dedicated kernels."
+    - q: The DeepSeek-V2 paper reports a 93.3% KV-cache reduction. Is that MLA vs MHA?
+      a: "No: it compares DeepSeek-V2 with the earlier dense DeepSeek 67B model. Against an MHA layout with the same 128 heads of 128 dims, MLA's 576 numbers vs 32,768 is a 98.2% reduction (57×)."
+    - q: How does MLA relate to GQA?
+      a: "Both factor the key/value projection as X·W_down·W_up. GQA's W_up is a fixed replication of g heads; MLA's W_down and W_up are learned, so every head gets distinct keys and values from a shared latent. MLA caches fewer numbers (576 vs 2·g·128 = 2,048 for g = 8) with reported quality at or above MHA."
+  runit:
+    - prompt: "DeepSeek-V3 (61 layers, BF16) caches 512 + 64 numbers per token per layer with MLA. How many GB for one 32,768-token sequence?"
+      code: |
+        L, S, b = 61, 32_768, 2
+        mla = (512 + 64) * L * S * b
+        mha = 2 * 128 * 128 * L * S * b
+        print(f"MLA {mla/1e9:.2f} GB  vs  MHA-equivalent {mha/1e9:.1f} GB  ({mha/mla:.0f}x)")
+        print(round(mla / 1e9, 2))
+      answer: 2.3
+      tolerance: 0.02
+      explain: "576 × 61 × 32,768 × 2 bytes = 2.30 GB, versus about 131 GB if the same model cached full multi-head K and V."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the MLA lesson and five notebook sections; resolved d_c = 512 vs 576; corrected the 93.3% baseline, the k^R size, the W^QR shape and the 'zero extra cost' claim; verified absorption numerically; added FlashMLA and conversion work.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+The [KV cache](/transformers/efficient-attention/kv-cache/) is not the weights $W_K, W_V$ (those are fixed); it is the **computed** vectors $k_t, v_t$ for every past token, in every layer. For a model with 128 heads of size 128 that is $2\times128\times128=32{,}768$ numbers per token per layer, about 131 GB for one 32K-token sequence of a 61-layer model.
+
+[GQA](/transformers/efficient-attention/mqa-gqa/) shrinks this by letting groups of heads share K/V. But the sharing is a **fixed** pattern (heads 1–4 always share), and it still stores full key and value vectors, just fewer of them. Could the model instead learn a compact representation from which every head's key and value can be rebuilt?
+
+## The key idea
+
+Cache one small **latent** vector per token and reconstruct keys and values from it:
+
+$$
+c^{KV}_t=W^{DKV}h_t\in\mathbb R^{d_c},\qquad k^C_{t,i}=W^{UK}_i\,c^{KV}_t,\qquad v_{t,i}=W^{UV}_i\,c^{KV}_t
+$$
+
+with $d_c=512$ in DeepSeek-V2/V3, against $h\cdot d_h=16{,}384$ for each of K and V. This is GQA's low-rank view ($X\,W_\downarrow W_\uparrow$) with **both** factors learned: each head gets its own keys and values, decoded from a shared compressed memory.
+
+Then avoid the reconstruction entirely with matrix associativity.
+
+## How it works
+
+### The projections
+
+| Matrix | Shape (DeepSeek-V2/V3) | Role |
+| --- | --- | --- |
+| $W^{DKV}$ | $d\to d_c=512$ | Down-project to the KV latent (**cached**) |
+| $W^{UK}$ | $d_c\to n_h d_h=128\times128$ | Latent → content keys (absorbed into the query) |
+| $W^{UV}$ | $d_c\to n_h d_h$ | Latent → values (absorbed into $W^O$) |
+| $W^{KR}$ | $d\to d_h^R=64$ | RoPE key, **one shared by all heads** (**cached**) |
+| $W^{DQ}$ | $d\to d_c'=1{,}536$ | Down-project the query |
+| $W^{UQ}$ | $d_c'\to n_h d_h$ | Query latent → content queries |
+| $W^{QR}$ | $d_c'\to n_h d_h^R$ | Query latent → per-head RoPE queries |
+| $W^O$ | $n_h d_h\to d$ | Output projection |
+
+The query compression ($W^{DQ}$, $W^{UQ}$) does not affect the cache (queries are never cached); it reduces activation memory during training.
+
+<Callout variant="corrected" title="Shape of the RoPE query projection" source="DeepSeek-V2, Eq. 14–15">
+My lesson's matrix table lists $W^{QR}$ as $(d_r\times d_{model})$, applied to the token. In the paper, $q^R_t=\mathrm{RoPE}(W^{QR}c^Q_t)$: it acts on the **compressed query** $c^Q_t$ and produces a separate $d_h^R$-dim RoPE query **for each head** ($n_h d_h^R$ in total), while the RoPE key $k^R_t=\mathrm{RoPE}(W^{KR}h_t)$ is a single $d_h^R$-dim vector shared by all heads.
+</Callout>
+
+### The absorption trick
+
+At decode time, reconstructing $k^C_{s,i}$ for every cached token $s$ and head $i$ would undo the saving. But $W^{UK}_i$ is the **same** matrix for every token, so
+
+$$
+q_{t,i}^\top k^C_{s,i}=q_{t,i}^\top W^{UK}_i\,c^{KV}_s=\big(W^{UK\top}_i q_{t,i}\big)^\top c^{KV}_s
+$$
+
+Project the query into latent space once per step (or fold $W^{UK}$ into $W^{UQ}$ ahead of time) and score it directly against the cached latents. The same works on the value side: the head output $\sum_s\alpha_s W^{UV}_ic_s=W^{UV}_i\sum_s\alpha_sc_s$, and $W^{UV}_i$ merges into $W^O$. Keys and values are never materialised.
+
+### Why RoPE breaks it
+
+[RoPE](/transformers/position/rope/) rotates each key by its own position after projection: $k_s=R_sW^{UK}c_s$. The score becomes $q_t^\top R_t^\top R_sW^{UK}c_s$, and the rotation sits **between** the query side and $W^{UK}$. Because $R_s$ is different for every cached token, there is no single matrix to absorb; you would have to reconstruct and rotate every cached key at every step.
+
+### Decoupled RoPE
+
+Split each query and key into a **content** part (no RoPE, absorbable) and a small **position** part (RoPE, computed separately):
+
+$$
+\mathrm{score}_{t,s,i}=\frac{q^{C\top}_{t,i}k^C_{s,i}+q^{R\top}_{t,i}k^R_s}{\sqrt{d_h+d_h^R}}
+$$
+
+- $q^R_{t,i}=\mathrm{RoPE}(W^{QR}_ic^Q_t)$ is per head; $k^R_s=\mathrm{RoPE}(W^{KR}h_s)$ is **shared** by all heads and cached alongside the latent.
+- The content term uses absorption; the position term is an ordinary RoPE dot product over 64 dims.
+
+<Mermaid
+	client:visible
+	caption="What is cached (green) and what is computed per step in absorbed MLA with decoupled RoPE."
+	chart={`flowchart LR
+    H["h_t"] --> DKV["W^DKV"] --> C["c^KV (512) — cached"]
+    H --> KR["W^KR + RoPE"] --> KRc["k^R (64) — cached, shared by heads"]
+    H --> DQ["W^DQ"] --> CQ["c^Q (1536)"]
+    CQ --> UQabs["W^UQ · W^UKᵀ (absorbed)"] --> QL["query in latent space (512 per head)"]
+    CQ --> QR["W^QR + RoPE"] --> QRh["q^R (64 per head)"]
+    QL --> S["score = q_latent·c + q^R·k^R"]
+    C --> S
+    QRh --> S
+    KRc --> S
+    S --> A["softmax → Σ α·c"] --> O["× (W^UV·W^O) absorbed"]
+    style C fill:#2e7d32,color:#fff
+    style KRc fill:#2e7d32,color:#fff`}
+/>
+
+<Added>
+Checked numerically with small random matrices: scoring the cached latents with the absorbed query plus the shared RoPE key gives exactly the same scores as reconstructing every head's keys, rotating, and taking dot products.
+</Added>
+
+### What is cached
+
+| Per token per layer | MHA | GQA ($g=16$) | GQA ($g=8$) | MLA |
+| --- | --- | --- | --- | --- |
+| Numbers | $2\cdot128\cdot128=32{,}768$ | 4,096 | 2,048 | $512+64=$ **576** |
+| vs MHA | 1× | 8× smaller | 16× smaller | **57× smaller** |
+
+<Callout variant="conflict" title="Is the cached size 512 or 576?">
+My lesson's first memory table caches "512 dims" (64× smaller than MHA); its later section and my notebook say 576. Both are right about different things: the latent $c^{KV}$ is 512-dim, and decoupled RoPE adds a 64-dim shared key, so **576** numbers are cached per token per layer: 57× smaller than MHA. The notebook calls 576 "$d_c$", which mixes the two.
+</Callout>
+
+<Callout variant="corrected" title="What the 93.3% figure compares" source="DeepSeek-V2 abstract">
+My lesson says DeepSeek-V2's reported 93.3% KV-cache reduction "is consistent with" 576 vs 32,768 (98%). The paper's 93.3% compares DeepSeek-V2 with the earlier **dense DeepSeek 67B model**, a different baseline, not with an MHA version of V2. Against MHA with the same heads, the reduction is 98.2%.
+</Callout>
+
+<Callout variant="corrected" title="The RoPE key is not per head" source="DeepSeek-V2, Eq. 17; my lesson's own cache section">
+My lesson's limitations list says the RoPE key "(d_r × h dims per position)" must be cached. Its own cache section (correctly) calls $k^R$ the "decoupled **shared** key": one 64-dim vector per token per layer, not 64 × 128.
+</Callout>
+
+<Calculator
+	client:visible
+	title="MLA vs MHA vs GQA cache"
+	inputs={[
+		{ id: 'L', label: 'Layers', min: 1, max: 128, value: 61 },
+		{ id: 'h', label: 'Heads', min: 1, max: 256, value: 128 },
+		{ id: 'dh', label: 'Head dim', min: 32, max: 256, step: 32, value: 128 },
+		{ id: 'dc', label: 'Latent d_c + RoPE key d_R', min: 64, max: 2048, step: 64, value: 576 },
+		{ id: 'S', label: 'Tokens', min: 1024, max: 1048576, value: 32768, log: true },
+	]}
+	outputs={[
+		{ label: 'MHA cache (BF16)', expr: '2*h*dh*L*S*2', format: 'bytes' },
+		{ label: 'GQA-8 cache (BF16)', expr: '2*8*dh*L*S*2', format: 'bytes' },
+		{ label: 'MLA cache (BF16)', expr: 'dc*L*S*2', format: 'bytes', main: true },
+		{ label: 'MLA saving vs MHA', expr: '2*h*dh/dc', format: 'x' },
+	]}
+	caption="DeepSeek-V3 defaults: about 131 GB (MHA), 8.2 GB (GQA-8) and 2.3 GB (MLA) for one 32K-token sequence."
+/>
+
+## A worked example
+
+DeepSeek-V3: 61 layers, 128 heads, head size 128, $d_c=512$, $d_h^R=64$.
+
+1. MHA-equivalent cache per token: $2\times128\times128\times61\times2$ bytes ≈ 3.9 MB; for 32K tokens ≈ **131 GB**.
+2. MLA cache per token: $576\times61\times2$ bytes ≈ 68.6 KB; for 32K tokens ≈ **2.3 GB**.
+3. Each decode step therefore reads 57× fewer cache bytes, so far more sequences fit in a batch.
+4. The price: after absorption, every head scores with a 576-dim query against the shared latents and sums 512-dim values, about 1,088 multiply-adds per head per cached token instead of 256 for MHA.
+
+<Callout variant="corrected" title="Absorption is not 'zero extra cost'" source="Operation counts; FlashMLA design notes">
+My lesson says absorption gives "zero extra cost at inference time compared to standard attention". It removes the reconstruction of K and V, but the remaining attention runs in the latent dimension: per head and cached token, ~4× the multiply-adds of a 128-dim MHA head. Absorbed MLA behaves like **MQA with very wide heads**: tiny cache reads, high arithmetic intensity. That is a good trade for bandwidth-bound decoding, but it is a trade, and it is why dedicated kernels (FlashMLA) exist. During prefill, implementations usually reconstruct K and V and run ordinary attention instead.
+</Callout>
+
+## Code
+
+A single-head view of absorbed MLA decoding, matching the check above:
+
+```python
+import numpy as np
+
+def mla_decode_scores(h_t, C, KR, t, W_DQ, W_UQ_i, W_UK_i, W_QR_i, rope):
+    """C: cached latents (S, d_c); KR: cached shared RoPE keys (S, d_R)."""
+    c_q = h_t @ W_DQ                       # compressed query
+    q_c = c_q @ W_UQ_i                     # content query for head i (d_h)
+    q_latent = W_UK_i @ q_c                # absorbed: (d_c,) — K is never built
+    q_r = rope(c_q @ W_QR_i, t)            # per-head RoPE query (d_R)
+    d = q_c.size + q_r.size
+    return (C @ q_latent + KR @ q_r) / np.sqrt(d)
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Instead of photocopying every page for every reader (MHA) or making groups of readers share photocopies (GQA), keep one compressed summary per page and give each reader a decoder ring ($W^{UK}_i$) that pulls out what they need. Better still, readers translate their question into summary-language once ($W^{UK\top}q$) and read the summaries directly.
+</TabItem>
+<TabItem label="📐 Math">
+MHA's stacked key projection $W_K\in\mathbb R^{d\times n_hd_h}$ is replaced by $W^{UK}W^{DKV}$ of rank ≤ $d_c$: a learned low-rank factorisation ([SVD view](/foundations/math/svd-low-rank/)). Associativity lets the low-rank factor move to the query side, $q^\top(W^{UK}c)=(W^{UK\top}q)^\top c$, as long as nothing position-dependent sits between them.
+</TabItem>
+<TabItem label="💾 Cost">
+Cache: 576 numbers per token per layer. Decode compute per head per token: ~4× MHA's, but all heads read the same latent, so bytes per FLOP drop sharply. Parameters: the low-rank projections are smaller than MHA's full $W_K, W_V$.
+</TabItem>
+<TabItem label="🏭 Production">
+- DeepSeek-V2, V3, R1 and V3.2 (with [sparse attention](/transformers/long-context-attention/deepseek-sparse-attention/) on top), plus Kimi K2, use MLA.
+- Serving: vLLM and SGLang implement absorbed MLA decoding; FlashMLA (DeepSeek, 2025) provides kernels for Hopper GPUs.
+- MLA is normally trained in from the start. Since 2025, conversion methods (e.g. TransMLA, MHA2MLA) report turning GQA/MHA checkpoints into MLA with modest fine-tuning.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What does MLA cache?"** A 512-dim latent plus a 64-dim shared RoPE key per token per layer. **"Absorption?"** Fold $W^{UK}$ into the query and $W^{UV}$ into $W^O$. **"Why decoupled RoPE?"** RoPE's per-position rotation sits between $W^{UK}$ and the latent, blocking absorption.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | MHA | GQA | MLA |
+| --- | --- | --- | --- |
+| What is cached | Full K, V per head | Full K, V per group | Latent + shared RoPE key |
+| Compression | None | Fixed replication | Learned low-rank |
+| RoPE | Direct | Direct | Decoupled part only |
+| Decode arithmetic | Low intensity | Low intensity | High intensity (MQA-like over a wide latent) |
+| Kernels | Standard | Standard (GQA flag) | Custom (FlashMLA) |
+| Retrofit an existing model | — | Mean-pool + uptrain | Possible since 2025, less mature |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Implementing MLA without absorption">
+A direct implementation that reconstructs K and V from the cached latents at every step saves memory but does a lot of extra work per token, and can be slower than GQA. The decode path needs absorbed projections (and usually a dedicated kernel).
+</Callout>
+
+<Callout variant="gotcha" title="Forgetting the RoPE scale">
+The score is divided by $\sqrt{d_h+d_h^R}$ ($\sqrt{192}$ in DeepSeek-V2/V3), not $\sqrt{d_h}$. Using the wrong scale shifts every softmax temperature.
+</Callout>

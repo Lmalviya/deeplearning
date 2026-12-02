@@ -1,0 +1,212 @@
+---
+title: Learned Absolute Positional Embeddings
+description: A trainable lookup table with one vector per position — what BERT, GPT-2/3 and ViT use, what the learned rows look like, and why it imposes a hard maximum length.
+tags: [transformers, positional-encoding]
+level: beginner
+prerequisites: [transformers/position/sinusoidal-pe]
+related: [nlp/encoder-models/bert, transformers/position/relative-position-bias, transformers/position/rope]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 3
+tldr:
+  - "Replace the sinusoid formula with a trainable table $P\\in\\mathbb R^{L_{max}\\times d}$: position $pos$ gets row $P[pos]$, added to the token embedding."
+  - "Within the training length it matches sinusoidal PE (Vaswani et al. found nearly identical results); the model shapes the rows to its data."
+  - "**Hard limit:** there is no row $L_{max}$+1. BERT stops at 512, GPT-2 at 1,024, GPT-3 at 2,048; a 600-token input to a 512-row model raises an error."
+  - "Cost $L_{max}\\times d$: 393K for BERT-base, but 524M for 128K × 4,096, one reason long-context LLMs moved to RoPE."
+  - "Extending it means initialising new rows (copying or interpolating old ones) and fine-tuning on long inputs."
+key_formulas:
+  - label: Learned absolute position
+    tex: 'x_{pos}=E[\text{token}_{pos}]+P[pos],\qquad P\in\mathbb R^{L_{max}\times d}'
+quick_gotchas:
+  - "Positions near L_max are trained on fewer examples if most training sequences are short."
+  - "Tokenizers truncate silently at max length; the input does not error, it just loses its end."
+coverage:
+  covered: [definition, motivation, code, cost, tradeoffs, failure-modes, interview]
+  added: [visual, production]
+  thin: [math]
+sources:
+  - re/Attention_and_Position/positional_encodings/Lesson_3.md (all)
+  - llm_basic/04_positional_embedding.ipynb § Learnable Positional Embeddings
+references:
+  - title: Devlin et al. (2019). BERT
+    url: https://arxiv.org/abs/1810.04805
+  - title: Radford et al. (2019). Language Models are Unsupervised Multitask Learners (GPT-2)
+    url: https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf
+  - title: Dosovitskiy et al. (2021). An Image is Worth 16x16 Words (ViT; interpolating position embeddings)
+    url: https://arxiv.org/abs/2010.11929
+  - title: Beltagy, Peters & Cohan (2020). Longformer (copying 512 position embeddings to reach 4,096)
+    url: https://arxiv.org/abs/2004.05150
+  - title: Wang & Chen (2020). What Do Position Embeddings Learn?
+    url: https://arxiv.org/abs/2010.04903
+practice:
+  recall:
+    - q: How do learned positional embeddings work?
+      a: "A trainable matrix P of shape (max_len, d), initialised randomly and trained with the model. Token at position pos gets P[pos] added to its token embedding: an nn.Embedding indexed by position."
+    - q: Why did BERT have a 512-token limit?
+      a: "Its position table has 512 rows. Position 513 has no embedding, so the model cannot represent it; the architecture is unable to process longer inputs without new rows."
+    - q: What is the parameter cost?
+      a: "max_len × d: BERT-base 512 × 768 = 393,216; a 128K × 4,096 table would be 524M parameters (about 7% of an 8B model)."
+  grill:
+    - q: How would you extend a BERT model to 4,096 tokens?
+      a: "Add rows 513–4,096 and initialise them sensibly: copy the 512 learned rows repeatedly (Longformer) or interpolate them (as ViT does for larger images), rather than random init; then continue pretraining or fine-tune on long inputs, usually with an efficient attention pattern. Or swap to a relative scheme (RoPE/ALiBi) and retrain."
+    - q: Learned vs sinusoidal — which is better?
+      a: "Within the training length they perform about the same (Vaswani et al. 2017, Table 3). Learned can adapt to data (e.g. a special position 0 in BERT) but cannot go beyond L_max and costs parameters; sinusoidal is free and defined everywhere, though it also degrades past the training length."
+  runit:
+    - prompt: "How many parameters does a learned position table need for 128K positions at d = 4,096? (millions)"
+      code: |
+        for name, L, d in [("BERT-base", 512, 768), ("GPT-2 small", 1024, 768),
+                           ("GPT-3 175B", 2048, 12288), ("hypothetical 128K", 131072, 4096)]:
+            print(f"{name:18s} {L*d/1e6:8.1f}M")
+        print(round(131072 * 4096 / 1e6, 1))
+      answer: 536.9
+      tolerance: 0.5
+      explain: "131,072 × 4,096 = 536.9M (or 524M with 128,000 rows). GPT-3's 2,048 × 12,288 table is 25.2M, tiny next to 175B, which is why the cost only mattered once contexts grew long."
+changelog:
+  - date: 2026-12-02
+    summary: Merged lesson 3 and the notebook's learnable-PE section; corrected the '500M ≈ a 3B model' comparison; added measurements of a real learned table, the actual out-of-range error, Longformer/ViT extension tricks.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Sinusoidal encoding](/transformers/position/sinusoidal-pe/) is hand-designed: fixed frequencies chosen for elegant properties. There is no reason the best positional representation for a task should follow a formula. The model learns everything else, so why not let it learn what positional information is useful?
+
+## The key idea
+
+Make positions trainable exactly like tokens: a lookup table with one learned vector per position.
+
+$$
+x_{pos}=E[\text{token}_{pos}]+P[pos],\qquad P\in\mathbb R^{L_{max}\times d}
+$$
+
+Each row starts random and is updated by backpropagation. In BERT the input becomes token + segment + position embedding.
+
+## How it works
+
+```python
+import torch, torch.nn as nn
+
+class LearnedPositionalEmbedding(nn.Module):
+    def __init__(self, max_len, d_model):
+        super().__init__()
+        self.pos = nn.Embedding(max_len, d_model)    # the table P
+
+    def forward(self, x):                            # x: (B, n, d), token embeddings
+        positions = torch.arange(x.size(1), device=x.device)
+        return x + self.pos(positions)               # row lookup, broadcast over the batch
+```
+
+| | Sinusoidal | Learned |
+| --- | --- | --- |
+| Computed by | Fixed formula | Row lookup in a trained table |
+| Adapts to data | No | Yes |
+| Positions beyond training | Vectors exist (quality drops) | **No vector** |
+| Parameters | 0 | $L_{max}\times d$ |
+| Type | Absolute | Absolute |
+
+Vaswani et al. compared both on translation and found nearly identical results, so for inputs within the training length the sinusoidal structure is not essential.
+
+### Who uses it
+
+| Model | Max positions |
+| --- | --- |
+| BERT base/large | 512 |
+| GPT-1 | 512 |
+| GPT-2 | 1,024 |
+| GPT-3 | 2,048 |
+| ViT | Fixed grid of image patches (e.g. 14 × 14 + 1) |
+| OPT | 2,048 |
+
+### What the rows learn
+
+<Added>
+Measured on the 512 × 384 position table of `all-MiniLM-L6-v2` (a BERT-family model), cosine similarity between rows:
+
+| Positions | Distance | Similarity |
+| --- | --- | --- |
+| 10, 11 | 1 | 0.89 |
+| 200, 201 | 1 | 0.85 |
+| 10, 20 | 10 | 0.38 |
+| 10, 110 | 100 | 0.27 |
+| 200, 300 | 100 | −0.34 |
+| **0, 1** | 1 | **0.28** |
+
+Neighbours are similar, as with sinusoids, but the decay is **not** a function of distance alone (distance 100 gives 0.27 at one place and −0.34 at another), and position 0, always `[CLS]` in BERT, is learned as a special case. The table adapts to the data, and the model has to work out relative distance from these irregular vectors.
+</Added>
+
+### The hard length limit
+
+The table has exactly $L_{max}$ rows. A 600-token input to a model with 512 rows has nothing to look up for positions 513–600. In Hugging Face, the BERT-family model above fails with:
+
+```
+RuntimeError: The expanded size of the tensor (600) must match the existing size (512) at non-singleton dimension 1.
+```
+
+That is a hard architectural limit, not a gradual degradation, which is why tokenizers truncate inputs to `model_max_length`.
+
+<Calculator
+	client:visible
+	title="Size of a learned position table"
+	inputs={[
+		{ id: 'L', label: 'Max positions', min: 128, max: 1048576, value: 131072, log: true },
+		{ id: 'd', label: 'Model width d', min: 128, max: 16384, value: 4096, log: true },
+		{ id: 'P', label: 'Rest of the model (billions)', min: 0.1, max: 400, value: 8, log: true },
+	]}
+	outputs={[
+		{ label: 'Table parameters L·d', expr: 'L*d', format: 'params', main: true },
+		{ label: 'Share of the model', expr: 'L*d/(L*d + P*1e9)', format: 'pct' },
+	]}
+	caption="BERT-base: 512 × 768 = 393K (0.4%). A 128K-context 8B model would need about 537M extra parameters (6%), most of them rarely trained because few training sequences are that long."
+/>
+
+<Callout variant="corrected" title="How big a 128K table really is" source="Arithmetic">
+My lesson says a 128K × 4,096 table "≈ 500M parameters — as large as a 3B parameter model". 128,000 × 4,096 = 524M (537M for 131,072 rows): about a sixth of a 3B model, or 6–7% of an 8B model. The argument still holds; the comparison was off.
+</Callout>
+
+## A worked example: extending a learned table
+
+You have BERT (512 rows) and need 4,096 tokens.
+
+1. **Random new rows + fine-tuning.** Rows 513–4,096 start with no structure; you need a lot of long-input training.
+2. **Copy the old rows** (Longformer): initialise rows 513–1,024 with rows 1–512, and so on. Local structure (neighbours similar) is preserved, so training converges much faster.
+3. **Interpolate** (ViT at higher resolution, or position interpolation for text): stretch the 512 rows over the new range, $P_{new}[p]=P[p\cdot512/4096]$ with linear interpolation between rows; the model sees familiar-looking vectors but at a finer granularity.
+4. **Replace the scheme** with RoPE or ALiBi and continue pretraining: what most long-context models do.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Assigned seats with name tags learned over time. Every seat develops its own tag, which works perfectly inside the room, but a latecomer arriving at seat 513 has no tag at all.
+</TabItem>
+<TabItem label="💾 Cost">
+$L_{max}\times d$ parameters and one lookup per token: negligible at 512 or 2,048 positions, significant at 128K, and the far rows get little training signal unless training includes many long sequences.
+</TabItem>
+<TabItem label="🏭 Production">
+- Encoders (BERT, RoBERTa, DeBERTa's EMD) and ViTs still use learned absolute positions; for long inputs, chunk with overlap or use a long-context encoder (ModernBERT uses RoPE).
+- When fine-tuning ViTs at a new resolution, interpolate the position grid (2D bicubic is standard in timm).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why 512 tokens for BERT?"** Learned position table with 512 rows. **"How to go longer?"** New rows initialised by copying or interpolating, then train on long inputs; or move to a relative scheme.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Silent truncation">
+Because the model cannot accept longer inputs, tokenizers truncate. With `truncation=True` (common in pipelines), long documents lose their end without any error; check `len(input_ids)` against `model_max_length`.
+</Callout>
+
+<Callout variant="gotcha" title="Undertrained far positions">
+If 95% of training sequences are under 200 tokens, rows 200–511 get few updates and the model behaves worse on long inputs even inside the limit. Pack or sample sequences so that all positions are trained.
+</Callout>
+
+<Callout variant="gotcha" title="Still absolute">
+Like sinusoidal PE, the model sees $P[3]$ and $P[7]$, never "4 apart". A pattern learned at positions (3, 7) must be relearned or generalised by the weights to apply at (203, 207). [Relative methods](/transformers/position/relative-position-bias/) give distance directly.
+</Callout>

@@ -1,0 +1,246 @@
+---
+title: SGD and Momentum
+description: Gradient descent on mini-batches, and momentum — a running average of gradients that damps zig-zags across steep directions and speeds up progress along shallow ones.
+tags: [optimization, training, basics]
+level: beginner
+prerequisites: [foundations/building-blocks/backpropagation]
+related: [foundations/optimization/adagrad-rmsprop, foundations/optimization/adam, foundations/optimization/batch-size-scaling, foundations/optimization/loss-landscape]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "Every optimizer is a variation of $\\theta\\leftarrow\\theta-\\eta\\,\\nabla_\\theta\\mathcal L$: they differ in *what* they subtract and *how much*."
+  - "**Batch GD** uses all data per step (exact, slow); **SGD** one example (fast, very noisy); **mini-batch** 32–4096 examples (what everyone actually means by 'SGD')."
+  - "Plain SGD zig-zags in ravines: one learning rate is too big for the steep direction and too small for the shallow one."
+  - "**Momentum** keeps a velocity $v\\leftarrow\\beta v+g$ (β ≈ 0.9). Opposite-sign gradients across the ravine cancel; consistent gradients along it add up, up to $1/(1-\\beta)=10\\times$."
+  - "**Nesterov** evaluates the gradient at the look-ahead point; a little more stable, same idea."
+  - "SGD + momentum + a good LR schedule still trains CNNs to the best accuracy; Transformers need adaptive methods (AdamW)."
+key_formulas:
+  - label: Heavy-ball momentum (PyTorch form)
+    tex: 'v_t=\beta v_{t-1}+g_t,\qquad \theta_t=\theta_{t-1}-\eta\,v_t'
+  - label: Nesterov momentum
+    tex: 'v_t=\beta v_{t-1}+\nabla\mathcal L(\theta_{t-1}-\eta\beta v_{t-1}),\qquad \theta_t=\theta_{t-1}-\eta v_t'
+quick_gotchas:
+  - "PyTorch's momentum is v = βv + g (no (1−β) factor), so its effective step is about η/(1−β) = 10η at β = 0.9. Formulas with (1−β) need a 10× larger η for the same behaviour."
+  - "A flat loss may be a saddle region, not convergence; a burst of momentum or a higher LR tells you which."
+coverage:
+  covered: [definition, motivation, intuition, math, tradeoffs, interview]
+  added: [visual, code, cost, failure-modes, production]
+  thin: []
+sources:
+  - re/Optimizer/Chapter_1.md § The core problem, § 1–3, § 10–11
+  - Issues_and_Debugging/01_optimization.md § A7 (momentum for saddle points)
+references:
+  - title: Polyak (1964). Some methods of speeding up the convergence of iteration methods (heavy-ball momentum)
+  - title: Nesterov (1983). A method for solving the convex programming problem with convergence rate O(1/k²)
+  - title: Sutskever et al. (2013). On the importance of initialization and momentum in deep learning
+    url: https://proceedings.mlr.press/v28/sutskever13.html
+  - title: Goh (2017). Why Momentum Really Works (Distill)
+    url: https://distill.pub/2017/momentum/
+  - title: PyTorch docs — torch.optim.SGD (momentum convention)
+    url: https://pytorch.org/docs/stable/generated/torch.optim.SGD.html
+practice:
+  recall:
+    - q: What is the difference between batch gradient descent, SGD and mini-batch SGD?
+      a: "Batch GD computes the gradient on the whole dataset (exact, one update per epoch, impractical at scale). SGD uses one example (fast but very noisy). Mini-batch uses a small batch (e.g. 32–4096), which is a decent estimate and runs efficiently on GPUs; it is what 'SGD' means in practice."
+    - q: Why does plain SGD zig-zag in a ravine?
+      a: "One learning rate serves all directions. Across the steep direction it overshoots, so the gradient flips sign every step; along the shallow direction it is too small, so progress is slow."
+    - q: How does momentum help in a ravine?
+      a: "The velocity is a running sum of gradients. Across the ravine the gradients alternate in sign and cancel, so oscillation is damped. Along the ravine they point the same way and add up, so the effective step grows (up to 1/(1−β), 10× for β = 0.9)."
+    - q: What does Nesterov momentum change?
+      a: "It evaluates the gradient at the look-ahead point θ − ηβv instead of the current θ, so it corrects course before overshooting. Slightly more stable; usually a small difference in practice."
+  grill:
+    - q: "You switch from a paper's formula v = βv + (1−β)g to PyTorch's SGD(momentum=0.9) with the same lr. What happens?"
+      a: "PyTorch uses v = βv + g, which is (1/(1−β)) = 10× larger in steady state. The effective step is 10× bigger, which may diverge. Divide the learning rate by 10 (or set dampening) to match."
+    - q: Why do CNNs often still use SGD + momentum while Transformers use AdamW?
+      a: "On image models, well-tuned SGD + momentum with a step or cosine schedule tends to reach equal or better final accuracy (Adam has been observed to generalise worse there). Transformers have very different gradient scales across embeddings, attention and output layers; a single global step size is a bad fit, and adaptive per-parameter scaling is close to necessary."
+  breakit:
+    - title: Loss flat for 20k steps, then sudden drop
+      symptoms: "A model's training loss stalls on a long plateau, gradient norm is small but not zero, and the team was about to stop the run as 'converged'. Another run with momentum 0.95 escaped after a few thousand steps."
+      postmortem: "A saddle region, not convergence: the loss is flat along most directions but there is a descent direction with tiny curvature. Plain gradient descent crawls; momentum accumulates the small consistent gradient and escapes. Test before concluding convergence: briefly raise momentum or the learning rate and see if the loss moves."
+      root_cause: Saddle point mistaken for convergence.
+  runit:
+    - prompt: "With PyTorch-style momentum v = βv + g and a constant gradient g = 1, what does the velocity approach for β = 0.9?"
+      code: |
+        beta, v = 0.9, 0.0
+        for t in range(200):
+            v = beta * v + 1.0
+        print("after 10 steps:", round(sum(beta**k for k in range(10)), 3))
+        print(round(v, 4))
+      answer: 10
+      tolerance: 0.01
+      explain: "It is a geometric series 1 + β + β² + … = 1/(1 − β) = 10. Consistent gradients are amplified 10× along a straight valley; alternating ones nearly cancel."
+  explain:
+    prompt: Explain SGD and momentum in two minutes.
+    script: |
+      Training repeatedly nudges the parameters against the gradient: theta minus learning rate times gradient. With mini-batch SGD the gradient is estimated on a small random batch, which is cheap and noisy, and the noise is not all bad.
+
+      The problem is shape. Real loss surfaces have ravines: steep across, shallow along. One learning rate is too big for the steep direction, so you bounce from wall to wall, and too small for the shallow direction, so you crawl.
+
+      Momentum fixes that by keeping a velocity, a running sum of recent gradients. The bouncing gradients across the ravine have alternating signs and cancel out. The gradients along the ravine all point the same way and add up, up to ten times for beta 0.9. So you get a smoother, faster path. Nesterov is a variant that looks ahead before computing the gradient. For image models, SGD with momentum and a good schedule is still a strong choice; for Transformers we use Adam-style methods because different layers need very different step sizes.
+changelog:
+  - date: 2026-12-01
+    summary: Page created from the optimizer chapter (GD variants, momentum, Nesterov) and the saddle-point debugging notes; added the optimizer race, momentum conventions and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import OptimizerRace from '../../../../components/viz/OptimizerRace';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+We want parameters $\theta$ that minimise a loss $\mathcal L(\theta)$. For deep networks there is no formula for the answer, so we search iteratively: compute the gradient, which points uphill, and take a small step the other way.
+
+$$
+\theta\leftarrow\theta-\eta\,\nabla_\theta\mathcal L
+$$
+
+My optimizer notes frame everything that follows well: **every optimizer is a variation of this one line**, changing *what* we subtract and *how much*. Two questions come first: which data do we compute the gradient on, and what goes wrong with this simple rule?
+
+## The key idea
+
+Compute the gradient on a **small random batch**: cheap, slightly noisy, good enough. Then, instead of following each noisy gradient on its own, follow a **running average** of recent gradients. Directions that keep flipping cancel out; directions that stay consistent build up speed. That running average is **momentum**.
+
+## How it works
+
+### Which data: batch, stochastic, mini-batch
+
+| Variant | Gradient computed on | Update | Trade-off |
+| --- | --- | --- | --- |
+| Batch GD | Whole dataset | $\theta-\eta\frac1N\sum_{i=1}^N\nabla\mathcal L_i$ | Exact, but one update per pass over the data; impossible at scale |
+| Stochastic GD | One example | $\theta-\eta\nabla\mathcal L_i$ | Very fast steps, very noisy direction |
+| Mini-batch GD | A batch of $B$ examples | $\theta-\eta\frac1B\sum_{i\in\text{batch}}\nabla\mathcal L_i$ | A decent estimate, efficient on GPUs: **the standard** |
+
+The noise of small batches is double-edged. It can help escape shallow minima and saddle points, and tends to find flatter minima, but too much noise makes progress erratic. How batch size interacts with the learning rate is covered on [batch size and scaling](/foundations/optimization/batch-size-scaling/).
+
+### What plain SGD cannot do
+
+**Ravines.** When the loss curves much more steeply in one direction than another, which is common, a single learning rate cannot suit both. In the steep direction the step overshoots and the gradient flips sign every step: a zig-zag. In the shallow direction the same step is tiny: slow progress.
+
+**One learning rate for everything.** Every parameter gets the same $\eta$. Rarely used parameters (embeddings of rare words) would like big steps when they do get a gradient; constantly used ones need small steps to stay stable. Momentum fixes the first problem. Per-parameter adaptive methods ([AdaGrad and RMSProp](/foundations/optimization/adagrad-rmsprop/), then [Adam](/foundations/optimization/adam/)) fix the second.
+
+### Momentum
+
+Keep a **velocity** that accumulates gradients:
+
+$$
+v_t=\beta v_{t-1}+g_t,\qquad \theta_t=\theta_{t-1}-\eta\,v_t
+$$
+
+with $\beta\approx0.9$. Unrolled, $v_t=g_t+\beta g_{t-1}+\beta^2g_{t-2}+\dots$, a sum of recent gradients that fades out the old ones.
+
+- **Across the ravine**, gradients alternate $+,-,+,-$. They cancel in the sum, so the velocity, and the oscillation, stay small.
+- **Along the ravine**, gradients keep pointing the same way. They add up, and for a constant gradient the velocity approaches $\frac{1}{1-\beta}g=10g$. Progress speeds up roughly tenfold.
+
+The physical picture: a heavy ball rolling down a hill does not stop and turn at every bump. Small bumps (noise) are smoothed out; a consistent slope builds speed.
+
+<OptimizerRace
+	client:visible
+	surface="ravine"
+	optimizers={['sgd', 'momentum', 'nesterov']}
+	caption="Drag the step slider. SGD (with the largest learning rate that does not diverge) zig-zags across the steep direction and crawls along the shallow one. Momentum and Nesterov overshoot a little at first, then race along the valley floor. Raise the learning-rate multiplier past about 1.05× and SGD diverges."
+/>
+
+<Callout variant="conflict" title="Two ways to write momentum">
+My notes write momentum as an exponential average, $v_t=\beta v_{t-1}+(1-\beta)g_t$, then the Nesterov formula without the $(1-\beta)$ factor. Both conventions exist:
+- **EMA form** $v=\beta v+(1-\beta)g$: the velocity is an average of gradients, the same scale as $g$.
+- **PyTorch / heavy-ball form** $v=\beta v+g$: the velocity is a *sum*, about $1/(1-\beta)$ times larger.
+
+They give the same trajectory if you scale the learning rate by $1/(1-\beta)$ (10× at β = 0.9). This page and the demo use the PyTorch form, since that is what `torch.optim.SGD(momentum=0.9)` does.
+</Callout>
+
+### Nesterov momentum
+
+Standard momentum computes the gradient where you are, then adds the velocity. **Nesterov** first jumps to where the velocity is about to take you, computes the gradient *there*, and corrects:
+
+$$
+v_t=\beta v_{t-1}+\nabla\mathcal L(\theta_{t-1}-\eta\beta v_{t-1}),\qquad\theta_t=\theta_{t-1}-\eta v_t
+$$
+
+If the look-ahead point is past the valley floor, its gradient already points back, so Nesterov brakes earlier. It has better theoretical guarantees for convex problems and is a little more stable; in deep learning the practical difference is usually small. In PyTorch: `SGD(..., momentum=0.9, nesterov=True)`.
+
+## A worked example
+
+One parameter on a straight slope with a constant gradient $g=1$, $\eta=0.1$, $\beta=0.9$ (PyTorch form):
+
+| Step | Velocity $v$ | Step size $\eta v$ |
+| --- | --- | --- |
+| 1 | 1.00 | 0.100 |
+| 2 | 1.90 | 0.190 |
+| 3 | 2.71 | 0.271 |
+| 10 | 6.51 | 0.651 |
+| ∞ | 10.00 | 1.000 |
+
+The step size grows towards $10\times$ plain SGD's. Now a gradient that alternates $+1,-1,+1,\dots$: the velocity alternates $1, -0.1, 0.91, -0.18, \dots$ and settles around $\pm0.53$, so oscillation is damped to about half the plain SGD step.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Convergence rates on a quadratic.** For $f(\theta)=\tfrac12\theta^\top A\theta$ with eigenvalues between $\mu$ and $L$ (condition number $\kappa=L/\mu$), gradient descent with the best step converges like $\big(\tfrac{\kappa-1}{\kappa+1}\big)^t$, roughly $(1-2/\kappa)^t$. Heavy-ball momentum with tuned $\eta,\beta$ converges like $\big(\tfrac{\sqrt\kappa-1}{\sqrt\kappa+1}\big)^t\approx(1-2/\sqrt\kappa)^t$. For $\kappa=100$, that is 0.98 vs 0.82 per step: momentum turns a dependence on $\kappa$ into one on $\sqrt\kappa$.
+
+**Stability.** Plain GD diverges once $\eta>2/L$. In the demo's ravine, $L=100$, so $\eta<0.02$; that is why SGD's learning rate cannot be raised to speed up the shallow direction.
+</TabItem>
+<TabItem label="🧠 Intuition">
+SGD is a hiker who looks at the slope under their feet at every step and walks straight downhill, even if that means bouncing between the walls of a gully. Momentum is a skier: they carry speed, so a sideways bump barely deflects them, but a long gentle slope makes them faster and faster.
+</TabItem>
+<TabItem label="💾 Cost">
+Plain SGD stores no state: just the parameters and gradients. Momentum adds one buffer the size of the parameters, **4 bytes per parameter** in FP32 (28 GB for a 7B model), half of what Adam needs. That smaller footprint is one reason SGD variants and momentum-free optimizers are revisited for very large models.
+</TabItem>
+<TabItem label="🏭 Production">
+- **Vision (CNNs, ResNets)**: SGD with momentum 0.9, weight decay ~1e-4, cosine or step schedule remains a strong recipe.
+- **Transformers / LLMs**: AdamW; plain SGD trains them poorly because gradient scales differ hugely between embeddings, attention and output layers (see my debugging notes on optimizer mismatch, on the [Adam](/foundations/optimization/adam/) page).
+- Always pair with a learning-rate schedule ([LR schedules](/foundations/optimization/learning-rate-schedules/)) and gradient clipping for stability.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why does momentum help?"** It averages gradients over time. Components that keep changing sign (oscillation across a ravine) cancel; components that are consistent add up, up to $1/(1-\beta)$. On ill-conditioned problems this changes the convergence rate from depending on $\kappa$ to $\sqrt\kappa$.
+
+**"SGD or Adam?"** CNNs from scratch: SGD + momentum with a schedule often generalises best. Transformers, fine-tuning, or when you cannot tune much: AdamW.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+model = torch.nn.Linear(10, 1)
+opt = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9, nesterov=True, weight_decay=1e-4)
+
+# What one momentum step does by hand (PyTorch convention):
+beta, lr, v, theta = 0.9, 0.1, 0.0, 0.0
+for g in [1.0, 1.0, 1.0]:
+    v = beta * v + g
+    theta -= lr * v
+    print(f"v={v:.2f}  theta={theta:.3f}")
+```
+
+Expected output: `v=1.00 theta=-0.100`, `v=1.90 theta=-0.290`, `v=2.71 theta=-0.561`.
+
+## Trade-offs and comparisons
+
+| | SGD | SGD + momentum | Nesterov | Adam/AdamW |
+| --- | --- | --- | --- | --- |
+| Per-parameter step size | No | No | No | Yes |
+| Damps oscillation | No | Yes | Yes, slightly better | Yes |
+| Extra memory | 0 | 4 B/param | 4 B/param | 8 B/param |
+| Sensitivity to LR | High | High | High | Lower |
+| Best for | Simple/convex problems | CNNs with tuning | CNNs | Transformers, default |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Copying a learning rate across momentum conventions">
+A learning rate tuned for the EMA form is about 10× too large in PyTorch's form at β = 0.9. Check the formula before reusing hyperparameters from a paper.
+</Callout>
+
+<Callout variant="gotcha" title="Reading a plateau as convergence">
+Near a saddle point the gradient is small but a way down exists. Before stopping, try a short burst of higher momentum or learning rate and see if the loss moves.
+</Callout>
+
+<Callout variant="gotcha" title="Plain SGD on a Transformer">
+Slow or unstable training with SGD on a Transformer is usually the optimizer, not the architecture. Swap in AdamW with the same LR search before redesigning the model.
+</Callout>

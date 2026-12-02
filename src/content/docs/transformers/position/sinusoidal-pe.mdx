@@ -1,0 +1,265 @@
+---
+title: Sinusoidal Positional Encoding
+description: The original Transformer's fixed position vectors — sines and cosines at geometrically spaced frequencies, why both sin and cos are needed (shifts become rotations), why the base is 10,000, and why it still fails past the training length.
+tags: [transformers, positional-encoding]
+level: intermediate
+prerequisites: [transformers/position/positional-encoding]
+related: [transformers/position/learned-pe, transformers/position/rope]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 2
+tldr:
+  - "$PE(pos,2i)=\\sin(pos\\,\\omega_i)$, $PE(pos,2i+1)=\\cos(pos\\,\\omega_i)$, $\\omega_i=10000^{-2i/d}$; added to token embeddings once; zero parameters."
+  - "Multiscale ruler: pair 0 repeats every 6.3 positions (local), the last pair every ≈ 58,470 (global) for $d=256$."
+  - "Sine **and** cosine make a shift by $k$ a fixed **rotation**: $PE(pos+k)=M_k\\,PE(pos)$ with $M_k$ independent of $pos$. Sine alone has no such $M_k$."
+  - "$PE(a)\\cdot PE(b)$ depends only on $a-b$. Base 10,000 gives a smooth similarity decay: 0.97 at distance 1, 0.46 at 100, 0.05 at 2,000."
+  - "Defined for any position, but models trained at length $L$ degrade beyond $L$: a valid vector is not a useful one."
+key_formulas:
+  - label: Sinusoidal encoding
+    tex: 'PE(pos,2i)=\sin(pos\,\omega_i),\quad PE(pos,2i+1)=\cos(pos\,\omega_i),\quad \omega_i=10000^{-2i/d}'
+  - label: Shift is a rotation
+    tex: '\begin{bmatrix}\sin((pos+k)\omega)\\\cos((pos+k)\omega)\end{bmatrix}=\begin{bmatrix}\cos k\omega&\sin k\omega\\-\sin k\omega&\cos k\omega\end{bmatrix}\begin{bmatrix}\sin(pos\,\omega)\\\cos(pos\,\omega)\end{bmatrix}'
+  - label: Similarity depends only on distance
+    tex: 'PE(a)\cdot PE(b)=\sum_i\cos\big((a-b)\,\omega_i\big)'
+quick_gotchas:
+  - "Implementations differ in interleaving (sin, cos, sin, cos) vs concatenating (all sins then all cosines); both work but are not interchangeable with pretrained weights."
+  - "Token embeddings are often scaled by √d before the PE is added (original Transformer) so the PE does not dominate."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual]
+  thin: [cost, production]
+sources:
+  - re/Attention_and_Position/positional_encodings/Lesson_2.md (all)
+  - llm_basic/04_positional_embedding.ipynb § Sinusoidal Positional Embedding, § Can Sinusoidal PE Handle Infinitely Long Sequences?
+references:
+  - title: Vaswani et al. (2017). Attention Is All You Need, §3.5
+    url: https://arxiv.org/abs/1706.03762
+  - title: Press, Smith & Lewis (2022). Train Short, Test Long (extrapolation of sinusoidal PE)
+    url: https://arxiv.org/abs/2108.12409
+  - title: Kazemnejad (2019). Transformer Architecture — The Positional Encoding (blog)
+    url: https://kazemnejad.com/blog/transformer_architecture_positional_encoding/
+practice:
+  recall:
+    - q: Write the sinusoidal positional encoding.
+      a: "PE(pos, 2i) = sin(pos·ω_i), PE(pos, 2i+1) = cos(pos·ω_i), with ω_i = 1 / 10000^(2i/d). Each pair i has its own frequency; the vector is added to the token embedding."
+    - q: Why use both sine and cosine?
+      a: "So that shifting the position by k is a fixed linear map. By the angle-addition formulas, (sin, cos) at pos + k equals a 2×2 rotation by kω applied to (sin, cos) at pos. With sine alone, sin((pos+k)ω) needs cos(pos·ω), which is not in the vector, so no position-independent M_k exists."
+    - q: What do low and high pair indices encode?
+      a: "Pair 0 has ω = 1 (period 2π ≈ 6.3 positions): a fine, local ruler. The last pair (d = 256) has ω ≈ 1.07e-4 (period ≈ 58,470): a coarse, global ruler. Together they form a multiscale code."
+    - q: Why base 10,000?
+      a: "It spreads the periods from ~6 to ~60,000 positions (for d = 256), giving a smooth similarity decay. Base 100 makes positions 50 apart look unrelated (0.04); base 1,000,000 keeps positions 5,000 apart fairly similar (0.30). It was a sensible heuristic, not a derived optimum."
+  grill:
+    - q: Can sinusoidal PE handle arbitrarily long sequences?
+      a: "The formula runs for any position, but (1) the model was never trained on those vectors, so attention patterns built on them break (Press et al. showed sinusoidal models' perplexity explodes a few hundred tokens past the training length), and (2) as positions grow, distinctions carried by the slow dimensions weaken. Formula: infinite; usefulness: bounded by training."
+    - q: If PE(pos + k) = M_k PE(pos), is sinusoidal PE relative?
+      a: "No, it is absolute: each token's vector depends only on its own position, and it is added once at the input. The rotation property only makes relative offsets learnable by linear maps; the score never directly receives i − j. RoPE moves this rotation into Q and K so that the score depends on i − j by construction."
+  runit:
+    - prompt: "With d = 256 and base 10,000, what is the cosine similarity between the positional encodings of positions 500 and 600?"
+      code: |
+        import numpy as np
+        def pe(pos, d=256, base=10_000.0):
+            w = 1 / base ** (np.arange(0, d, 2) / d)
+            v = np.empty(d); v[0::2] = np.sin(pos * w); v[1::2] = np.cos(pos * w)
+            return v
+        def sim(a, b, base=10_000.0):
+            x, y = pe(a, base=base), pe(b, base=base)
+            return x @ y / (np.linalg.norm(x) * np.linalg.norm(y))
+        for k in (1, 10, 100, 500, 2000):
+            print(k, round(sim(500, 500 + k), 3))
+        print(round(sim(500, 600), 3))
+      answer: 0.456
+      tolerance: 0.002
+      explain: "Similarity is the mean of cos(100·ω_i) over the 128 frequency pairs. The fast pairs average out; the slow pairs (ω < 0.01) still contribute ≈ 1, giving 0.456. The same value holds for any two positions 100 apart."
+changelog:
+  - date: 2026-12-02
+    summary: Merged sinusoidal lesson 2 and the notebook's two sinusoidal sections (all numbers re-verified); resolved the uniqueness wording; added the similarity-vs-distance plot and the dot-product identity.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import MaskGrid from '../../../../components/viz/MaskGrid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Self-attention needs position information](/transformers/position/positional-encoding/), but there is no obvious right design. Vaswani et al. wanted something that is unique per position, varies smoothly, needs no learned parameters (so there is no hard length limit), and ideally makes relative distance easy to detect.
+
+## The key idea
+
+Describe each position by the readings of many "clocks" ticking at different speeds. A fast clock tells adjacent positions apart; a slow one tells the beginning of a document from the middle. Each clock is a point on a circle, written as a (sine, cosine) pair.
+
+$$
+PE(pos,2i)=\sin(pos\,\omega_i),\qquad PE(pos,2i+1)=\cos(pos\,\omega_i),\qquad\omega_i=\frac{1}{10000^{2i/d}}
+$$
+
+The vector is added to the token embedding before the first layer and has no parameters.
+
+<MaskGrid
+	client:visible
+	title="A toy sinusoidal encoding (rows = positions, columns = dimensions)"
+	n={20}
+	maxN={24}
+	showW={false}
+	presets={[
+		{ label: 'PE(pos, dim), d = 20', expr: 'j % 2 == 0 ? sin(i / pow(10000, j / n)) : cos(i / pow(10000, (j - 1) / n))', note: 'Left columns flicker from row to row (fast clocks); right columns barely change (slow clocks). Every row is a different pattern.' },
+	]}
+	caption="Values between −1 and 1. With a real model width (512–4,096) there are hundreds of clocks, spread from a period of 6 positions to tens of thousands."
+/>
+
+## How it works
+
+### A multiscale ruler
+
+For $d=256$:
+
+| Pair $i$ | $2i/d$ | $\omega_i$ | Period $2\pi/\omega_i$ |
+| --- | --- | --- | --- |
+| 0 | 0.00 | 1.000000 | 6.3 positions (fastest) |
+| 32 | 0.25 | 0.100000 | 62.8 |
+| 64 | 0.50 | 0.010000 | 628 |
+| 96 | 0.75 | 0.001000 | 6,283 |
+| 127 | 0.992 | 0.000107 | ≈ 58,470 (slowest) |
+
+Early pairs change a lot between neighbours: is this token adjacent? Middle pairs: same sentence or paragraph? Late pairs: first or second half of the document?
+
+### Why sine and cosine: shifts become rotations
+
+We want moving $k$ positions to be the **same linear map** wherever you are:
+
+$$
+PE(pos+k)=M_k\,PE(pos)\quad\text{for all }pos
+$$
+
+If that holds, the model's $W_Q$ and $W_K$ can learn to detect "these tokens are $k$ apart" with linear weights.
+
+**Sine alone fails.** By angle addition,
+
+$$
+\sin((pos+k)\omega)=\sin(pos\,\omega)\cos(k\omega)+\cos(pos\,\omega)\sin(k\omega)
+$$
+
+The second term needs $\cos(pos\,\omega)$, which a sine-only vector does not contain, so no position-independent $M_k$ exists.
+
+**Adding cosine fixes it.** With both, the two angle-addition formulas form a $2\times2$ **rotation**:
+
+$$
+\begin{bmatrix}\sin((pos+k)\omega)\\\cos((pos+k)\omega)\end{bmatrix}=\underbrace{\begin{bmatrix}\cos k\omega&\sin k\omega\\-\sin k\omega&\cos k\omega\end{bmatrix}}_{R(k\omega)}\begin{bmatrix}\sin(pos\,\omega)\\\cos(pos\,\omega)\end{bmatrix}
+$$
+
+Stacking the pairs, $M_k=\mathrm{diag}\big(R(k\omega_0),\dots,R(k\omega_{d/2-1})\big)$, which depends only on $k$. Numerically, for $pos=17$, $k=5$, $d=8$, the largest difference between $M_k\,PE(17)$ and $PE(22)$ is $1.1\times10^{-16}$: rounding error. This rotation idea is exactly what [RoPE](/transformers/position/rope/) later moved inside attention.
+
+<Added>
+**Similarity depends only on distance.** Because each pair is a unit-circle point,
+
+$$
+PE(a)\cdot PE(b)=\sum_i\big[\sin a\omega_i\sin b\omega_i+\cos a\omega_i\cos b\omega_i\big]=\sum_i\cos\big((a-b)\,\omega_i\big)
+$$
+
+so positions 3 and 13 have exactly the same similarity as 900 and 910 (86.46 for $d=256$). The plot below is this sum, divided by $d/2$.
+</Added>
+
+### Why base 10,000
+
+The base sets how widely the periods are spread. Cosine similarity between position vectors ($d=256$, recomputed):
+
+| Distance | Base 100 | Base 10,000 | Base 1,000,000 |
+| --- | --- | --- | --- |
+| 1 | — | 0.972 | — |
+| 10 | 0.36 | 0.675 | 0.78 |
+| 50 | 0.04 | — | — |
+| 100 | −0.07 | 0.456 | 0.61 |
+| 500 | — | 0.269 | — |
+| 1,000 | — | — | 0.44 |
+| 2,000 | — | 0.048 | — |
+| 5,000 | — | — | 0.30 |
+
+- **Base 100:** every clock is fast; positions 50 apart already look unrelated, so there is no global structure.
+- **Base 1,000,000:** most clocks are slow; even positions 5,000 apart stay fairly similar, so local differences are weak.
+- **Base 10,000:** a smooth decay that supports both local and global reasoning. It was a heuristic choice, not a derived optimum.
+
+<FunctionPlot
+	client:visible
+	title="Cosine similarity of PE(a) and PE(a + k), d = 256"
+	x={[0, 3000]}
+	y={[-0.2, 1]}
+	xLabel="distance k (positions)"
+	yLabel="cosine similarity"
+	params={[{ id: 'e', label: 'log₁₀ base', min: 2, max: 7, step: 0.5, value: 4 }]}
+	curves={[{ label: 'similarity', expr: '(() => { let s = 0; for (let i = 0; i < 128; i++) s += cos(x * pow(10, -e * 2 * i / 256)); return s / 128; })()' }]}
+	caption="Base 10⁴ (the default): fast initial drop, long gentle tail. Lower the base and similarity collapses within tens of positions; raise it and it stays high for thousands. RoPE-based LLMs later raised their base to 500,000+ for long context."
+/>
+
+### How long can it go?
+
+- **The formula is unbounded:** $pos=1{,}000{,}000$ gives a valid vector.
+- **Distinctiveness weakens:** beyond the slowest period (≈ 58,470 for $d=256$) every clock has wrapped at least once, and the code relies on combinations of phases to tell positions apart.
+- **The model has never seen those vectors:** attention patterns were optimised for positions inside the training length. Press et al. (2022) found that sinusoidal models' perplexity rises sharply just a few hundred tokens past the training length.
+
+> A valid embedding is not the same as a useful one.
+
+<Callout variant="conflict" title="Is every position's vector unique?">
+My notebook says every position gets a distinct vector because the frequencies are "irrational" and repeats "essentially never occur"; my lesson says uniqueness is guaranteed only "up to roughly the longest period". Both are right about different things: exact repetition never happens (the periods are incommensurate), but beyond the longest period distant positions are distinguished only by fine phase combinations that a model cannot rely on. In practice the training length, not the period, is the binding limit.
+</Callout>
+
+### Still absolute
+
+The rotation $M_k$ exists, but the model must discover and use it through learned weights; the score never receives $i-j$ directly, and the position signal is added only once, at the input. [Relative methods](/transformers/position/relative-position-bias/) and [RoPE](/transformers/position/rope/) inject distance into every attention layer instead.
+
+## A worked example
+
+Position 500 vs 600 with $d=256$: the 128 terms $\cos(100\,\omega_i)$ average to **0.456**. The fast pairs (periods below 100) contribute roughly random values that cancel; the slow pairs ($\omega_i<0.01$, periods above 628) contribute nearly 1. The result would be the same for 0 vs 100 or 10,000 vs 10,100.
+
+## Code
+
+```python
+import torch
+
+def sinusoidal_pe(max_len, d_model, base=10_000.0):
+    pos = torch.arange(max_len).unsqueeze(1)                       # (N, 1)
+    freqs = base ** (-torch.arange(0, d_model, 2) / d_model)       # (d/2,)  ω_i
+    angles = pos * freqs                                           # (N, d/2)
+    pe = torch.zeros(max_len, d_model)
+    pe[:, 0::2] = torch.sin(angles)                                # even dims
+    pe[:, 1::2] = torch.cos(angles)                                # odd dims
+    return pe
+
+x = token_embedding(ids) * d_model ** 0.5 + sinusoidal_pe(ids.size(1), d_model)
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Like reading the time from a clock with second, minute, hour and day hands. The second hand distinguishes neighbouring moments; the day hand tells Monday from Friday. No hand alone identifies the moment; together they do.
+</TabItem>
+<TabItem label="📐 Math">
+Each pair is a point $e^{i\,pos\,\omega_j}$ on the unit circle. Shifting position multiplies each by $e^{ik\omega_j}$, a rotation; the inner product of two codes is the real part of $\sum_je^{i(a-b)\omega_j}$, a function of $a-b$ only.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why sin and cos?"** Shifts become rotations, a linear map independent of position. **"Why 10,000?"** Spreads periods from ~6 to tens of thousands of positions for smooth local-to-global decay. **"Beyond training length?"** Formula works; model does not.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Sinusoidal | [Learned](/transformers/position/learned-pe/) | [RoPE](/transformers/position/rope/) |
+| --- | --- | --- | --- |
+| Parameters | 0 | max_len × d | 0 |
+| Positions beyond training | Vectors exist, quality drops | No vector at all | Degrades; fixable with scaling |
+| Relative distance | Learnable via rotation, not given | Must be learned | Built into the score |
+| Where injected | Input, once | Input, once | Q and K, every layer |
+| Quality (in range) | ≈ learned (paper) | ≈ sinusoidal | Better for LLMs |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Interleaved vs concatenated layouts">
+The paper interleaves (sin, cos, sin, cos…); some codebases (e.g. tensor2tensor) concatenate all sines then all cosines. Both satisfy the same properties, but a model trained with one layout will not work with the other.
+</Callout>
+
+<Callout variant="gotcha" title="PE drowning the token embedding, or vice versa">
+PE entries are in [−1, 1]. If token embeddings are much smaller (small init), position dominates; if much larger, position is drowned. The original Transformer multiplies embeddings by $\sqrt{d_{model}}$ before adding the PE.
+</Callout>

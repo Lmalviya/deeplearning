@@ -1,0 +1,252 @@
+---
+title: RMSNorm
+description: LayerNorm without the mean — divide each token by its root-mean-square and apply a learned gain. The normalization in LLaMA, Mistral, Qwen, Gemma and DeepSeek.
+tags: [normalization, transformers, llm]
+level: intermediate
+prerequisites: [foundations/normalization/layer-norm]
+related: [foundations/normalization/pre-ln-vs-post-ln, transformers/architecture/llama-mistral, foundations/building-blocks/swiglu]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 3
+tldr:
+  - "$\\mathrm{RMSNorm}(x)_i=\\dfrac{x_i}{\\sqrt{\\frac1V\\sum_k x_k^2+\\epsilon}}\\,g_i$: no mean subtraction, no β, only a learned gain."
+  - "Hypothesis (Zhang & Sennrich, 2019): LayerNorm's benefit comes from **re-scaling** invariance, not re-centering. Keeps the first, drops the second."
+  - "When the token's mean is near 0 (common in deep nets), RMS ≈ standard deviation, so RMSNorm ≈ LayerNorm."
+  - "Matches LayerNorm quality with fewer operations; the paper measured 7–64% speed-ups in its models. In a modern LLM the norm is a small share of step time, so the gain is modest but free."
+  - "Output is **not** zero-mean: RMSNorm never subtracts the mean."
+key_formulas:
+  - label: RMSNorm
+    tex: '\mathrm{RMS}(x)=\sqrt{\tfrac1V\textstyle\sum_{k}x_k^2+\epsilon},\qquad y_i=\frac{x_i}{\mathrm{RMS}(x)}\,g_i'
+quick_gotchas:
+  - "RMSNorm outputs are not zero-mean; do not assume they are."
+  - "Gemma's RMSNorm multiplies by (1 + g) with g initialised at 0; porting weights with the wrong convention breaks the model."
+  - "Keep the norm computation in FP32 under BF16 autocast."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, interview, production]
+  added: [visual, intuition, failure-modes]
+  thin: []
+sources:
+  - re/Normalization/Chapter_1.md § 5 RMS Normalization, § 8 (RMSNorm interview questions)
+  - llm_basic/06_llm_architecture_comparision.ipynb § RMSNorm (Generation 3, pRMSNorm, re-scaling invariance, summary)
+references:
+  - title: Zhang & Sennrich (2019). Root Mean Square Layer Normalization
+    url: https://arxiv.org/abs/1910.07467
+  - title: Touvron et al. (2023). LLaMA — pre-normalisation with RMSNorm
+    url: https://arxiv.org/abs/2302.13971
+  - title: Raffel et al. (2020). T5 — simplified layer norm without bias or mean subtraction
+    url: https://arxiv.org/abs/1910.10683
+practice:
+  recall:
+    - q: Write RMSNorm and say what it drops compared with LayerNorm.
+      a: "$y_i = g_i\\,x_i/\\sqrt{\\frac1V\\sum_k x_k^2+\\epsilon}$. It drops the mean subtraction (re-centering) and the learned shift β; it keeps only a per-feature gain g."
+    - q: What hypothesis justifies RMSNorm?
+      a: "That LayerNorm's benefit comes from re-scaling invariance (controlling activation magnitude), and that re-centering is dispensable. Zhang & Sennrich (2019) found RMSNorm matches LayerNorm quality with less computation."
+    - q: When is RMS(x) close to the standard deviation?
+      a: "When the mean of x is close to 0: then (x_i − μ)² ≈ x_i², so σ ≈ RMS. In general RMS² = σ² + μ²."
+    - q: Is RMSNorm re-scaling invariant? Re-centering invariant?
+      a: "Re-scaling: yes, for positive scalars, RMS(αx) = |α|·RMS(x). Re-centering: no; adding a constant to every feature changes the RMS and the output."
+  grill:
+    - q: "An interview answer says 'RMSNorm outputs are always zero-mean, and downstream biases absorb any shift.' What is wrong?"
+      a: "RMSNorm never subtracts the mean, so its output has mean μ/RMS(x), which can be far from 0 (e.g. ≈0.85 for [1, 2, 3, 6]). And LLaMA-style models have no bias terms in their linear layers, so nothing 'absorbs' a shift in that sense. What actually makes dropping β fine is that the residual stream and the learned projections can represent whatever offsets are needed, and empirically quality is unchanged."
+    - q: Why did most new LLMs switch from LayerNorm to RMSNorm?
+      a: "Same quality, simpler computation (one statistic, no β), fewer parameters, slightly faster kernels; LLaMA popularised it and later families followed. The speed-up per norm is real but norms are a small share of total compute, so it is a modest, free win rather than a big one."
+  runit:
+    - prompt: "RMSNorm (g = 1, ε ≈ 0) on the token [1, 2, 3, 6]. What is the mean of the output? (LayerNorm's would be 0.)"
+      code: |
+        import numpy as np
+        x = np.array([1.0, 2.0, 3.0, 6.0])
+        rms = np.sqrt((x ** 2).mean())
+        y = x / rms
+        print("RMS:", round(rms, 4), " std:", round(x.std(), 4))
+        print("output:", y.round(3))
+        print(round(y.mean(), 4))
+      answer: 0.8485
+      tolerance: 0.01
+      explain: "RMS = √(50/4) = 3.536, output [0.283, 0.566, 0.849, 1.697], mean 0.849. RMSNorm keeps the token's offset; only its scale is normalised. Here RMS (3.54) differs a lot from σ (1.87) because the mean (3) is far from 0."
+  explain:
+    prompt: Explain RMSNorm and why LLMs use it, in one minute.
+    script: |
+      LayerNorm does two things to each token: subtracts its mean and divides by its standard deviation, then applies a learned scale and shift. RMSNorm keeps only the second part. It divides the token by its root-mean-square, the square root of the average squared value, and multiplies by a learned gain. No mean, no shift.
+
+      The bet, from Zhang and Sennrich, is that what stabilises training is controlling the scale of activations, not centering them. In deep networks the mean of a token's features is usually near zero anyway, so the RMS is almost the standard deviation. Empirically it matches LayerNorm with fewer operations and parameters, which is why LLaMA, Mistral, Qwen, Gemma and DeepSeek all use it, placed before each attention and feed-forward block. One thing to remember: its output is not zero-mean.
+changelog:
+  - date: 2026-12-02
+    summary: Merged the normalization chapter's RMSNorm section with the notebook's three-generation walkthrough; corrected the zero-mean claim, the bias-absorption argument, the dependency-chain argument and LLaMA-3's width; added examples, code and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import NormAxes from '../../../../components/viz/NormAxes';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[LayerNorm](/foundations/normalization/layer-norm/) runs twice in every Transformer block, for every token, at every training step. It computes two statistics per token (mean and variance) and stores two vectors of parameters (γ and β). At the scale of modern LLMs, any redundant work inside it is multiplied billions of times. The question Zhang & Sennrich (2019) asked: is all of it necessary?
+
+## The key idea
+
+LayerNorm provides two properties: **re-centering** invariance (subtracting the mean) and **re-scaling** invariance (dividing by the spread). Their hypothesis: the stabilising effect comes from controlling **scale**, and re-centering is dispensable. So drop the mean, normalise only by the token's **root mean square**, and keep a learned gain. Quality stays the same; the computation gets simpler.
+
+## How it works
+
+For one token $x\in\mathbb R^V$:
+
+$$
+\mathrm{RMS}(x)=\sqrt{\frac1V\sum_{k=1}^{V}x_k^2+\epsilon},\qquad y_i=\frac{x_i}{\mathrm{RMS}(x)}\;g_i
+$$
+
+- $\mathrm{RMS}(x)=\lVert x\rVert_2/\sqrt V$ is the typical size of the token's values.
+- $g$ is a learned gain per feature, initialised to 1. There is **no** shift β.
+- ε (typically 1e−6 or 1e−5) avoids division by zero.
+
+It normalises over the same axes as LayerNorm (each token across its features), so it inherits all of LayerNorm's advantages for sequences: no batch dependence, no running statistics, same behaviour in training and inference.
+
+<NormAxes client:visible mode="sequence" kinds={['layer', 'rms', 'batch']} initial="rms" caption="RMSNorm uses exactly LayerNorm's grouping (one token's features). The difference is what it computes, not where." />
+
+### Side by side
+
+| Step | LayerNorm | RMSNorm |
+| --- | --- | --- |
+| Mean | $\mu=\frac1V\sum x_k$ | skipped |
+| Centre | $x-\mu$ | skipped |
+| Scale statistic | $\sigma=\sqrt{\frac1V\sum(x_k-\mu)^2+\epsilon}$ | $\mathrm{RMS}=\sqrt{\frac1V\sum x_k^2+\epsilon}$ |
+| Normalise | $(x-\mu)/\sigma$ | $x/\mathrm{RMS}$ |
+| Learned scale | γ | g |
+| Learned shift | β | none |
+
+### Why dropping the mean works
+
+Since $\mathrm{RMS}^2=\sigma^2+\mu^2$, RMS equals the standard deviation exactly when the mean is zero, and is close to it whenever the mean is small compared with the spread. In deep networks with symmetric initialisation and a residual stream, per-token means are usually near zero, so LayerNorm's mean subtraction is close to a no-op. The original paper reported RMSNorm matching LayerNorm on several tasks, and LLaMA's success with it settled the matter in practice.
+
+What RMSNorm keeps is **re-scaling invariance**: for $\alpha>0$, $\mathrm{RMS}(\alpha x)=\alpha\,\mathrm{RMS}(x)$, so $\alpha x/\mathrm{RMS}(\alpha x)=x/\mathrm{RMS}(x)$. If weights drift in magnitude during training, the normalisation corrects for it. What it gives up is **re-centering invariance**: shifting every feature by a constant changes the output.
+
+<Callout variant="corrected" title="RMSNorm outputs are not zero-mean, and there are no biases to absorb shifts" source="Zhang & Sennrich (2019) definition; LLaMA architecture (no bias terms)">
+My normalization chapter's interview answer says "RMSNorm outputs are always zero-mean (since it only scales, never shifts)" and that "bias terms in the linear layers immediately after RMSNorm can absorb any needed shift". Both are wrong. Because the mean is never subtracted, the output mean is $\mu/\mathrm{RMS}(x)$; for $[1,2,3,6]$ it is 0.85. And LLaMA-style models have **no bias terms** in their linear layers. The real reason dropping β is harmless is empirical: the residual stream and learned projections can represent any offsets the model needs, and quality does not suffer.
+</Callout>
+
+### How much faster?
+
+LayerNorm needs the mean before it can compute the variance; RMSNorm needs only the sum of squares, plus it skips the subtraction and the β add. The paper measured **7–64% lower running time** for its models (larger gains in RNN-style models with many norm calls).
+
+<Callout variant="corrected" title="The speed-up is real but modest in modern LLMs" source="Zhang & Sennrich (2019); fused LayerNorm kernels (Welford's one-pass algorithm)">
+My notebook argues that LayerNorm forces a "strict dependency chain" of separate passes that "creates a bottleneck that grows with model size". Optimised kernels compute mean and variance together in **one** pass (Welford's algorithm, or $E[x^2]-\mu^2$), and normalisation layers are memory-bound and a small fraction of an LLM's FLOPs, which are dominated by matmuls. RMSNorm is still cheaper (fewer operations, no β to store), so it is a free win, but the end-to-end training speed-up in a large Transformer is small, not 7–64%.
+</Callout>
+
+**Partial RMSNorm (pRMSNorm).** The paper also estimates the RMS from only the first $p\%$ of features (for example 64 of 1,024), relying on the features being roughly i.i.d. It worked in their experiments, but too few values (fewer than about 8) made training unstable. It is not used in mainstream LLMs.
+
+### Where it sits
+
+Modern LLMs use **pre-RMSNorm**: one RMSNorm before the attention sub-layer and one before the feed-forward sub-layer of every block, plus a final RMSNorm before the output head.
+
+```
+x ──► RMSNorm ──► Self-attention ──► + ──► h
+│                                    │
+└──────────── residual ──────────────┘
+h ──► RMSNorm ──► SwiGLU FFN ──────► + ──► out
+│                                    │
+└──────────── residual ──────────────┘
+```
+
+Used in LLaMA 1–3, Mistral/Mixtral, Qwen, Gemma, Falcon and DeepSeek; T5 uses a similar bias-free, mean-free norm. GPT-2/3 and BERT use LayerNorm.
+
+<Callout variant="corrected" title="LLaMA hidden sizes" source="LLaMA-2 / LLaMA-3 model cards">
+My notebook lists the hidden dimension as "4096 in LLaMA 2 7B, 7168 in LLaMA 3". LLaMA-3-8B also uses 4,096 (70B: 8,192; 405B: 16,384). 7,168 is DeepSeek-V3's hidden size.
+</Callout>
+
+## A worked example
+
+Token $x=[1,2,3,6]$, $g=1$:
+
+- $\mathrm{RMS}=\sqrt{(1+4+9+36)/4}=\sqrt{12.5}\approx3.536$. Output $\approx[0.283,0.566,0.849,1.697]$, mean 0.849.
+- LayerNorm on the same token: $\mu=3$, $\sigma\approx1.871$, output $\approx[-1.069,-0.535,0,1.604]$, mean 0.
+- The two differ a lot here because the mean (3) is large compared with the spread. For a token with mean near 0, they nearly coincide.
+
+<Calculator
+	client:visible
+	title="RMS vs standard deviation for a 4-value token [a, b, c, d]"
+	inputs={[
+		{ id: 'a', label: 'a', min: -5, max: 5, step: 0.5, value: 1 },
+		{ id: 'b', label: 'b', min: -5, max: 5, step: 0.5, value: 2 },
+		{ id: 'c', label: 'c', min: -5, max: 5, step: 0.5, value: 3 },
+		{ id: 'd', label: 'd', min: -5, max: 5, step: 0.5, value: 5 },
+	]}
+	outputs={[
+		{ label: 'Mean μ', expr: '(a+b+c+d)/4', digits: 3 },
+		{ label: 'Std σ (LayerNorm)', expr: 'sqrt(((a-(a+b+c+d)/4)**2+(b-(a+b+c+d)/4)**2+(c-(a+b+c+d)/4)**2+(d-(a+b+c+d)/4)**2)/4)', digits: 3 },
+		{ label: 'RMS (RMSNorm)', expr: 'sqrt((a*a+b*b+c*c+d*d)/4)', digits: 3, main: true },
+		{ label: 'RMSNorm output mean', expr: '((a+b+c+d)/4)/sqrt((a*a+b*b+c*c+d*d)/4)', digits: 3 },
+	]}
+	caption="Make the values straddle zero (e.g. −2, −1, 1, 2): μ ≈ 0 and RMS ≈ σ. Shift them all up: RMS grows, σ does not, and RMSNorm's output mean moves away from 0. RMS² = σ² + μ² always."
+/>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Gradient.** With $r=\mathrm{RMS}(x)$ and $\hat x=x/r$: $\frac{\partial\hat x}{\partial x}=\frac1r\Big(I-\frac{\hat x\hat x^\top}{V}\Big)$. The gradient loses its component along the input direction itself, which is what makes the layer insensitive to the input's scale. LayerNorm additionally removes the component along the all-ones vector (the mean direction).
+</TabItem>
+<TabItem label="🧠 Intuition">
+LayerNorm says "measure this token relative to its own average and spread". RMSNorm says "just make sure it is not too loud or too quiet". If the token was already centred, the two instructions give almost the same result.
+</TabItem>
+<TabItem label="🏭 Production">
+- Compute the RMS in FP32 even under BF16 (LLaMA's reference implementation upcasts).
+- Fused RMSNorm kernels (Apex, Triton/Liger, FlashAttention repo) combine it with the residual add.
+- Watch conventions when porting: Gemma uses $x/\mathrm{RMS}\cdot(1+g)$ with $g$ initialised to 0.
+- For fine-tuning, keep the norm the model was pretrained with; do not swap LayerNorm and RMSNorm.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What is RMSNorm and why do LLaMA-style models use it?"** It normalises each token by its root-mean-square and applies a learned gain: LayerNorm without the mean subtraction and without β. The bet is that controlling scale (re-scaling invariance) is what stabilises training; re-centering is unnecessary because per-token means are usually near zero. Same quality, fewer operations and parameters.
+
+**"When would you still use LayerNorm?"** When fine-tuning or extending a model pretrained with LayerNorm, or reproducing prior work exactly.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+class RMSNorm(torch.nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = torch.nn.Parameter(torch.ones(dim))     # g, no bias
+
+    def forward(self, x):
+        xf = x.float()                                          # compute in FP32
+        rms = torch.sqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (self.weight * (xf / rms)).to(x.dtype)
+
+x = torch.tensor([[1.0, 2.0, 3.0, 6.0]])
+y = RMSNorm(4)(x)
+print(y.detach().round(decimals=3), round(y.mean().item(), 3))
+print(torch.allclose(RMSNorm(4)(10 * x), y))                   # re-scaling invariance
+```
+
+Expected output: `[[0.283, 0.566, 0.849, 1.697]] 0.849`, then `True`.
+
+## Trade-offs and comparisons
+
+| | LayerNorm | RMSNorm |
+| --- | --- | --- |
+| Statistics | mean and variance | mean of squares only |
+| Parameters per norm | 2V (γ, β) | V (g) |
+| Re-centering invariant | Yes | No |
+| Re-scaling invariant | Yes | Yes |
+| Output mean | 0 (before β) | $\mu/\mathrm{RMS}$, not 0 |
+| Quality in LLMs | Baseline | Same |
+| Used in | BERT, GPT-2/3 | LLaMA, Mistral, Qwen, Gemma, DeepSeek |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Assuming zero-mean outputs">
+Code or analysis that assumes normalised activations are centred is wrong for RMSNorm. Only the scale is controlled.
+</Callout>
+
+<Callout variant="gotcha" title="Low-precision RMS">
+Squaring BF16 values and averaging them in BF16 loses precision; upcast to FP32 inside the norm.
+</Callout>

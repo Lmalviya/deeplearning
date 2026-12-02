@@ -1,0 +1,261 @@
+---
+title: Attention Collapse
+description: When attention heads stop conditioning on content — entropy collapse, uniform heads and redundant heads — how to tell real collapse from healthy sink and positional heads, and how to fix it.
+tags: [transformers, attention, debugging, training-stability]
+level: advanced
+prerequisites: [transformers/attention/multi-head-attention]
+related: [transformers/long-context-attention/attention-sinks, foundations/normalization/pre-ln-vs-post-ln, foundations/optimization/learning-rate-schedules]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 5
+tldr:
+  - "**Collapse** = a head that no longer conditions on content: nearly one-hot on a fixed position, nearly uniform, or identical to other heads. It 'runs' but adds nothing."
+  - "Two common look-alikes are **healthy**: *attention sinks* (much of the weight parked on the first token as a no-op) and *positional heads* (e.g. always the previous token)."
+  - "Real test: compare patterns **across different inputs** *and* ablate the head. Content-blind **and** useless = collapsed."
+  - "Training-time form: **entropy collapse** — attention logits grow, softmax goes one-hot, loss spikes or diverges. Track per-head attention entropy."
+  - "Fixes in order: lower peak LR / longer warmup → Pre-LN → **QK-norm** (or σReparam) → entropy regularisation."
+key_formulas:
+  - label: Normalised attention entropy of query i
+    tex: '\tilde H_i=-\frac{1}{\log n}\sum_j\alpha_{ij}\log\alpha_{ij}\in[0,1]'
+  - label: QK-norm
+    tex: '\mathrm{score}_{ij}=\frac{\mathrm{LN}(q_i)\cdot\mathrm{LN}(k_j)}{\sqrt{d_k}}'
+quick_gotchas:
+  - "Heavy attention on token 0 in middle layers is normal in most Transformers (sinks); do not 'fix' it."
+  - "A head whose pattern is identical on every input may still be essential (previous-token heads)."
+  - "Entropy collapse shows up first as growing attention logits, before the loss spikes."
+coverage:
+  covered: [definition, failure-modes, interview]
+  added: [motivation, math, visual, code, cost, tradeoffs, production]
+  thin: []
+sources:
+  - Issues_and_Debugging/03_architecture.md § C2 Attention collapse
+  - Issues_and_Debugging/08_debugging.md § Scenario 7 Attention heads look the same for every input
+references:
+  - title: Zhai et al. (2023). Stabilizing Transformer Training by Preventing Attention Entropy Collapse (σReparam)
+    url: https://arxiv.org/abs/2303.06296
+  - title: Dehghani et al. (2023). Scaling Vision Transformers to 22 Billion Parameters (attention-logit growth, QK-norm)
+    url: https://arxiv.org/abs/2302.05442
+  - title: Xiao et al. (2023). Efficient Streaming Language Models with Attention Sinks
+    url: https://arxiv.org/abs/2309.17453
+  - title: Clark et al. (2019). What Does BERT Look At? ([SEP]/[CLS] attention as a no-op)
+    url: https://arxiv.org/abs/1906.04341
+  - title: Dong, Cordonnier & Loukas (2021). Attention is Not All You Need — Pure Attention Loses Rank Doubly Exponentially with Depth
+    url: https://arxiv.org/abs/2103.03404
+  - title: Wortsman et al. (2023). Small-scale proxies for large-scale Transformer training instabilities
+    url: https://arxiv.org/abs/2309.14322
+practice:
+  recall:
+    - q: What does 'attention collapse' mean?
+      a: "A head degenerates into a content-independent pattern — fixed one-hot (often on position 0), near-uniform, or a copy of other heads — so it contributes little despite running."
+    - q: How do you measure a head's sharpness?
+      a: "Normalised entropy H̃ = −Σ α log α / log n, averaged over queries: 0 = one-hot, 1 = uniform. Track it per head during training and compare across inputs."
+    - q: What is entropy collapse during training, and what does it look like?
+      a: "Attention logits grow (often in a few heads), softmax becomes one-hot, entropy falls towards 0 and gradients through those heads vanish; it is followed by loss spikes or divergence. Zhai et al. (2023) and Dehghani et al. (2023) documented it at scale."
+  grill:
+    - q: Most later-layer heads attend to the first token for every input. Collapse?
+      a: "Not necessarily. Most Transformers learn attention sinks: when a head has nothing useful to read, softmax still has to put weight somewhere, and the first token (visible to every query under a causal mask, or [CLS]/[SEP] in BERT) becomes a no-op target. MiniLM puts about 60% of attention on [CLS] in layers 1–4 and is an excellent model. Check whether the non-sink weight is content-dependent and whether ablating the head hurts the loss."
+    - q: A head's pattern is identical on every input. Is that conclusive?
+      a: "No. Positional heads (previous token, next token) are content-independent by design and often critical. MiniLM's layer-0 head 2 attends 100% to the previous token on every input. Combine the cross-input test with an ablation: if removing the head barely changes the loss, it is redundant or collapsed; if the loss jumps, it is a useful fixed-pattern head."
+    - q: Why does QK-norm prevent entropy collapse?
+      a: "Normalising q and k before the dot product bounds the logit magnitude (to roughly √d_k·γ² with learnable gains), so the weights cannot drift to huge norms that make the softmax one-hot. It removes the main runaway path while leaving the attention pattern learnable."
+  breakit:
+    - title: Loss spikes at step 9,000 in a 1B-parameter run
+      symptoms: "Training is smooth, then the loss jumps and recovers repeatedly, eventually diverging. Gradient-norm spikes coincide. Per-head monitoring shows max attention logits in two heads of layer 18 climbing from ~10 to ~400 over the preceding thousand steps; their attention entropy is ~0."
+      postmortem: "Attention-logit growth leading to entropy collapse. The q/k projections in those heads grew without bound at a high learning rate; one-hot softmax made gradients unstable. Fixes: add QK-norm (LayerNorm/RMSNorm on q and k), lower the peak LR or lengthen warmup, add z-loss/weight decay on q/k weights; restart from a checkpoint before the logit growth."
+      root_cause: Unbounded attention-logit growth (entropy collapse).
+  runit:
+    - prompt: "A query over n = 128 keys gives one key logit s and the other 127 logit 0. At s = 10, what is the normalised attention entropy? (2 decimals)"
+      code: |
+        import numpy as np
+        def norm_entropy(s, n):
+            z = np.array([s] + [0.0] * (n - 1))
+            p = np.exp(z - z.max()); p /= p.sum()
+            return -(p * np.log(p + 1e-30)).sum() / np.log(n)
+        for s in (0, 2, 5, 10, 20):
+            print(s, round(norm_entropy(s, 128), 3))
+        print(round(norm_entropy(10, 128), 2))
+      answer: 0.01
+      tolerance: 0.01
+      explain: "At s = 0 the entropy is 1 (uniform). At s = 5 the top key already has 54% of the weight (entropy 0.60); at s = 10, 99.4% (entropy ≈ 0.01). Logit growth of this size is what entropy collapse looks like."
+changelog:
+  - date: 2026-12-02
+    summary: Merged debugging C2 and Scenario 7; resolved sink-vs-collapse and the cross-input test with measurements on MiniLM; added entropy collapse, QK-norm, σReparam, rank collapse, monitoring code and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Multi-head attention](/transformers/attention/multi-head-attention/) is meant to let each head focus on different, content-dependent parts of the input. My debugging notes describe what goes wrong: a head (or many) degenerates into a trivial pattern — always attending to the first token, or spreading attention uniformly — and stops providing useful signal while still "running". Two symptoms:
+
+- attention maps where most heads look the same, fixed on one position or flat, regardless of input;
+- quality that plateaus even though you add layers or heads, because the extra heads add nothing distinct.
+
+## The key idea
+
+A head is **collapsed** only if it is both **content-blind** and **useless**. Many heads that look degenerate are doing a job, so a picture of attention maps is not a diagnosis. You need two checks: does the pattern change with the input, and does the model need the head?
+
+There are three different failure modes hiding under one name:
+
+| Form | What you see | When it happens |
+| --- | --- | --- |
+| **Entropy collapse** | Attention logits grow; softmax nearly one-hot; entropy → 0 | During training, often with high LR; precedes loss spikes |
+| **Uniform heads** | Entropy ≈ 1; head averages everything | Undertrained or dead heads |
+| **Redundant heads** | Many heads with the same pattern | Over-parameterised attention; pruning leaves quality unchanged |
+
+<Added>
+A fourth, architectural form is **rank collapse**: stacking pure attention layers (without residuals and MLPs) drives all token representations towards the same vector, doubly exponentially in depth (Dong et al. 2021). Residual connections are what prevent it, which is one reason they are not optional.
+</Added>
+
+## How it works
+
+### Measure: entropy per head
+
+For query $i$ with weights $\alpha_{ij}$ over $n$ keys, the normalised entropy
+
+$$
+\tilde H_i=-\frac{1}{\log n}\sum_j\alpha_{ij}\log\alpha_{ij}
+$$
+
+is 0 for a one-hot distribution and 1 for uniform. Average it over queries and inputs for each head, and log it during training.
+
+<FunctionPlot
+	client:visible
+	title="Entropy collapse: one logit grows, the rest stay at 0"
+	x={[0, 20]}
+	y={[0, 1.05]}
+	xLabel="logit gap s of the top key"
+	yLabel="normalised entropy"
+	params={[{ id: 'n', label: 'keys n', min: 4, max: 4096, step: 4, value: 128 }]}
+	curves={[{ label: 'H̃(s)', expr: '(() => { const a = exp(x), Z = a + n - 1, p = a / Z, q = 1 / Z; return -(p*log(p) + (n-1)*q*log(q)) / log(n); })()' }]}
+	caption="A gap of 5 already gives the top key most of the weight; by 10–15 the head is effectively one-hot and its softmax gradient vanishes. Growing attention logits are the early-warning signal."
+/>
+
+### Diagnose: content-blind *and* useless?
+
+<Mermaid
+	client:visible
+	caption="Extending my notes' decision path with the ablation step and the healthy look-alikes."
+	chart={`flowchart TD
+    A["Heads look degenerate<br/>or extra heads don't help"] --> B["Compare the same head<br/>across very different inputs"]
+    B --> C{"Pattern changes<br/>with content?"}
+    C -- Yes --> OK["Working head"]
+    C -- No --> D["Ablate the head<br/>(zero its output), measure loss"]
+    D --> E{"Loss rises clearly?"}
+    E -- Yes --> P["Useful fixed-pattern head<br/>(sink, previous-token, delimiter)"]
+    E -- No --> F["Collapsed / redundant head"]
+    F --> G["Check LR & warmup first,<br/>then QK-norm, then regularisers"]`}
+/>
+
+<Callout variant="conflict" title="First-token attention: collapse or sink?">
+My debugging scenario describes "most heads in the later layers attend to the same first token regardless of input" as suspected collapse. In modern Transformers this is usually an **attention sink**: softmax forces every head to put its weight somewhere, and when a head has nothing to read it parks the weight on a token every query can see (the first token in a causal LM, `[CLS]`/`[SEP]` in BERT), which acts as a no-op (Clark et al. 2019; Xiao et al. 2023). My notes' own caveat, "some collapse-looking patterns are actually meaningful", is the right instinct. Measured on `all-MiniLM-L6-v2`, a strong embedding model, over four unrelated sentences: the average attention weight on `[CLS]` is 0.24 in layer 0, **0.57–0.62 in layers 1–4**, and 0.38 in layer 5, for every input. See [attention sinks](/transformers/long-context-attention/attention-sinks/).
+</Callout>
+
+<Callout variant="corrected" title="Identical across inputs is not enough to call collapse" source="Measured on all-MiniLM-L6-v2">
+My notes' confirming test: if a head's pattern "barely changes across genuinely different inputs", collapse is confirmed. In the same model, layer 0 head 2 has normalised entropy **0.00** and the same pattern on every input: each token puts 100% of its weight on the **previous** token. That is a classic positional head, and such heads are building blocks of induction and copying circuits. The cross-input comparison must be combined with an **ablation** (or with checking what the head attends to) before calling a head collapsed.
+</Callout>
+
+### Fix: cheapest first
+
+My notes' order is right: suspect optimisation before architecture.
+
+1. **Learning rate and warmup.** Too high a peak LR early in training is the most common cause; heads lock into a degenerate shortcut and never recover. Lower the peak LR or lengthen warmup and rerun from an earlier checkpoint.
+2. **Normalisation placement.** Pre-LN is far more stable than Post-LN at depth ([Pre-LN vs Post-LN](/foundations/normalization/pre-ln-vs-post-ln/)).
+3. **Bound the logits.**
+   - **QK-norm:** apply LayerNorm or RMSNorm to $q$ and $k$ before the dot product (ViT-22B, OLMo 2, Gemma 2/3, Qwen 3). Logits can no longer grow without bound.
+   - **σReparam:** reparameterise weights by their spectral norm, $\hat W=\frac{\gamma}{\sigma(W)}W$ (Zhai et al. 2023).
+   - **Logit soft-capping:** $c\tanh(s/c)$ (Gemma 2).
+4. **Regularise attention.** Entropy penalties or auxiliary losses that encourage diverse heads. These are the last resort: they add hyperparameters and can fight what the model needs.
+5. **Redundant heads at inference:** prune them; this is cheap and often loses little quality.
+
+<Added>
+**Why logits grow.** The score is $x_i^\top W_QW_K^\top x_j/\sqrt{d_k}$. Nothing in standard attention limits the norms of $W_Q$ and $W_K$, and at a high learning rate a head can increase them quickly to sharpen a useful pattern. Once the softmax saturates its gradient vanishes, so nothing pulls the norms back. Wortsman et al. (2023) reproduced this instability in small models by raising the learning rate, and showed that QK-norm removes it.
+</Added>
+
+## A worked example
+
+One query over $n=128$ keys, with one key's logit $s$ above the others:
+
+| Logit gap $s$ | Weight on top key | Normalised entropy |
+| --- | --- | --- |
+| 0 | 0.008 | 1.00 |
+| 2 | 0.055 | 0.99 |
+| 5 | 0.539 | 0.60 |
+| 10 | 0.994 | 0.01 |
+| 20 | ≈ 1.000 | ≈ 0.00 |
+
+A gap of 10 is unremarkable for an unnormalised head whose weights have grown, and it already makes the head one-hot. This is why monitoring the **maximum attention logit** per layer catches entropy collapse before the loss does.
+
+## Code
+
+Per-head entropy and sink weight, with any Hugging Face model:
+
+```python
+import torch
+from transformers import AutoTokenizer, AutoModel
+
+name = "sentence-transformers/all-MiniLM-L6-v2"
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModel.from_pretrained(name, attn_implementation="eager")   # needed for output_attentions
+
+batch = tok("The cat sat on the mat because it was tired.", return_tensors="pt")
+with torch.no_grad():
+    atts = model(**batch, output_attentions=True).attentions           # per layer: (B, h, n, n)
+
+for layer, a in enumerate(atts):
+    w = a[0]                                                            # (h, n, n)
+    n = w.shape[-1]
+    entropy = -(w * (w + 1e-12).log()).sum(-1).mean(-1) / torch.log(torch.tensor(float(n)))
+    sink = w[:, :, 0].mean()                                            # weight on token 0
+    print(f"layer {layer}: sink {sink:.2f}  entropy/head {entropy.numpy().round(2)}")
+```
+
+Expected output (measured for the four-sentence average above; one sentence is similar): sink weight around 0.6 in the middle layers, most heads with entropy 0.3–0.7, and layer 0 containing one head with entropy 0.00 (the previous-token head).
+
+To ablate a head, zero its slice of the concatenated output before $W_O$ (or use a head mask where the model supports it) and compare validation loss.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A committee where most members always point at the chair, whatever the question. Sometimes that means "I have nothing to add" (a sink, fine). Sometimes they have stopped listening altogether (collapse). The only way to know is to change the question and to see what happens when one member leaves.
+</TabItem>
+<TabItem label="💾 Cost">
+Monitoring costs almost nothing: the max logit and the entropy per head can be computed on a small fixed batch every few hundred steps. QK-norm adds two small normalisations per layer. Recovering from a collapsed run means rewinding to a checkpoint, which is far more expensive.
+</TabItem>
+<TabItem label="🏭 Production">
+- Log per-layer max attention logit and mean head entropy in large training runs; alert on steady logit growth.
+- New pretraining recipes increasingly use QK-norm by default.
+- With FlashAttention the weights are never materialised; compute the diagnostics with an eager-attention forward pass on a small batch.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Your heads all attend to the first token. Problem?"** Probably an attention sink, which is normal. Compare across inputs, ablate, and check whether training metrics show instability before acting. **"How do you prevent attention-logit growth?"** Lower LR / warmup, Pre-LN, QK-norm, σReparam, soft-capping.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| Fix | Cost | Effect |
+| --- | --- | --- |
+| Lower LR, longer warmup | Slower progress | Removes the most common cause |
+| QK-norm | Two norms per layer | Bounds logits; enables higher LR |
+| σReparam | Spectral-norm estimate per weight | Bounds logits via weight scale |
+| Soft-capping | One tanh | Bounds logits; slightly changes the function |
+| Entropy regularisation | Extra loss term and tuning | Forces diversity; may hurt |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="'Fixing' sinks">
+Forcing heads away from the first token (by penalising attention to it or removing the token) breaks a mechanism the model relies on. StreamingLLM showed that evicting the sink tokens from the KV cache makes perplexity explode.
+</Callout>
+
+<Callout variant="gotcha" title="Inspecting one example">
+The notes' misdiagnosis trap: a pattern seen on a handful of similar examples can look fixed or look meaningful by accident. Use varied inputs (different topics, lengths and structures).
+</Callout>

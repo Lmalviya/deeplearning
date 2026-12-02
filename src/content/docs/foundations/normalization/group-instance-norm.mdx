@@ -1,0 +1,153 @@
+---
+title: Group and Instance Normalization
+description: Per-sample normalizations for vision — InstanceNorm per channel (style transfer, AdaIN), GroupNorm per group of channels (small-batch detection and segmentation).
+tags: [normalization, vision]
+level: intermediate
+prerequisites: [foundations/normalization/batch-norm, foundations/normalization/layer-norm]
+related: [foundations/normalization/rmsnorm]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 30
+sidebar:
+  order: 4
+tldr:
+  - "**InstanceNorm**: one mean/variance per sample **per channel**, over spatial positions. Removes each image's per-channel contrast/brightness — useful for style transfer."
+  - "**AdaIN**: InstanceNorm, then set γ, β to the *style* image's channel statistics. StyleGAN injects style this way."
+  - "**GroupNorm**: split C channels into G groups; one statistic per sample per group. G = C is InstanceNorm, G = 1 is LayerNorm. Typical G = 32."
+  - "Both ignore the batch, so they work at batch 1–2 — GroupNorm is the standard replacement for BatchNorm in high-resolution detection and segmentation."
+key_formulas:
+  - label: GroupNorm statistics for sample b, group g
+    tex: '\mu_{b,g}=\frac{1}{(C/G)HW}\sum_{c\in g}\sum_{h,w}x_{b,c,h,w}'
+quick_gotchas:
+  - "InstanceNorm throws away per-channel intensity statistics — bad for classification, where they carry information."
+  - "C must be divisible by G."
+coverage:
+  covered: [definition, motivation, intuition, tradeoffs, interview]
+  added: [visual, code, math]
+  thin: [production]
+sources:
+  - re/Normalization/Chapter_1.md § 3 Instance Normalization, § 4 Group Normalization, § 6–8
+references:
+  - title: Ulyanov, Vedaldi & Lempitsky (2016). Instance Normalization — The Missing Ingredient for Fast Stylization
+    url: https://arxiv.org/abs/1607.08022
+  - title: Huang & Belongie (2017). Arbitrary Style Transfer in Real-time with Adaptive Instance Normalization
+    url: https://arxiv.org/abs/1703.06868
+  - title: Wu & He (2018). Group Normalization
+    url: https://arxiv.org/abs/1803.08494
+  - title: Karras, Laine & Aila (2019). A Style-Based Generator Architecture for GANs (StyleGAN)
+    url: https://arxiv.org/abs/1812.04948
+practice:
+  recall:
+    - q: Over which axes do InstanceNorm and GroupNorm compute statistics?
+      a: "InstanceNorm: per sample, per channel, over H×W. GroupNorm: per sample, per group of C/G channels, over those channels and H×W."
+    - q: How does GroupNorm relate to InstanceNorm and LayerNorm?
+      a: "G = C (one channel per group) is InstanceNorm; G = 1 (all channels in one group) is LayerNorm for images. G interpolates between them."
+    - q: What is AdaIN?
+      a: "Adaptive Instance Normalization: instance-normalise the content features, then scale and shift each channel with the style image's channel mean and standard deviation. Content structure stays; style statistics are swapped. StyleGAN uses a learned style vector to set these per layer."
+  grill:
+    - q: Why does GroupNorm beat BatchNorm for Mask R-CNN-style training?
+      a: "High-resolution inputs leave room for only 1–2 images per GPU, so BatchNorm's batch statistics are very noisy and hurt accuracy. GroupNorm computes statistics within each sample, so its behaviour is the same at batch 1 or 256."
+  runit:
+    - prompt: "A feature map has C = 64 channels and GroupNorm uses G = 32. How many channels are normalised together in each group?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((2, 64, 8, 8))
+        G = 32
+        xg = x.reshape(2, G, 64 // G, 8, 8)                       # groups of 2 channels
+        y = (xg - xg.mean(axis=(2, 3, 4), keepdims=True)) / np.sqrt(xg.var(axis=(2, 3, 4), keepdims=True) + 1e-5)
+        g = y[0, 0]                                               # first group of sample 0 = channels 0 and 1
+        print("group mean ~0:", round(g.mean(), 4), " std ~1:", round(g.std(), 3))
+        print(64 // 32)
+      answer: 2
+      tolerance: 0.001
+      explain: "C/G = 64/32 = 2 channels per group, each group normalised over 2 × 8 × 8 = 128 values per sample."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the InstanceNorm and GroupNorm sections of the normalization chapter, with the axes explorer and code added.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import NormAxes from '../../../../components/viz/NormAxes';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[BatchNorm](/foundations/normalization/batch-norm/) breaks in two vision settings. In **style transfer**, mixing statistics across images bleeds one image's contrast and colour into another's, and you actually *want* to remove each image's own style statistics. In **detection and segmentation**, high-resolution images leave room for only 1–4 per GPU, so batch statistics are too noisy. Both call for normalisation computed **within each sample**, but over different sets of channels.
+
+## The key idea
+
+Use the same normalise-then-rescale recipe, with per-sample groupings for images $[B,C,H,W]$:
+
+- **InstanceNorm:** each sample, each channel, over its own $H\times W$ map.
+- **GroupNorm:** each sample, each *group* of channels, over those channels and $H\times W$.
+
+<NormAxes client:visible initial="group" kinds={['instance', 'group', 'layer', 'batch']} caption="Image view: 3 images, 6 channels, 5 spatial positions each. Slide G: at G = 6 GroupNorm equals InstanceNorm, at G = 1 it equals LayerNorm." />
+
+## How it works
+
+### Instance normalization (Ulyanov et al., 2016)
+
+$$
+\mu_{b,c}=\frac1{HW}\sum_{h,w}x_{b,c,h,w},\qquad \sigma^2_{b,c}=\frac1{HW}\sum_{h,w}(x_{b,c,h,w}-\mu_{b,c})^2
+$$
+
+In convolutional features, an image's style (contrast, colour cast, texture energy) is largely carried by each channel's mean and variance. InstanceNorm removes exactly those, leaving content structure. **AdaIN** then re-injects a *different* style: set each channel's γ and β to the style image's channel standard deviation and mean. StyleGAN generalises this: a learned style vector sets γ and β at every layer, controlling style at different scales.
+
+The same property makes it a poor choice for classification: per-channel intensity statistics are often useful information.
+
+### Group normalization (Wu & He, 2018)
+
+Split the $C$ channels into $G$ groups of $C/G$:
+
+$$
+\mu_{b,g}=\frac1{(C/G)HW}\sum_{c\in g}\sum_{h,w}x_{b,c,h,w}
+$$
+
+with γ and β still per channel. GroupNorm unifies the others: **G = C** gives InstanceNorm, **G = 1** gives LayerNorm (over all channels and positions of an image). Typical $G=32$ for ResNet-style networks. Because nothing depends on the batch, its behaviour at batch 2 is identical to batch 256, which made it the standard replacement for BatchNorm in Mask R-CNN-style training. At large batch sizes, BatchNorm can still be slightly better.
+
+## A worked example
+
+A ResNet stage with $C=64$ channels, $G=32$, feature maps of $56\times56$. Each group holds 2 channels, so each statistic averages $2\times56\times56=6{,}272$ values per image: plenty for a stable estimate even at batch size 1. BatchNorm at batch 2 would average $2\times56\times56$ values per *channel*, but those statistics change with every new pair of images.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+InstanceNorm is auto-levels in a photo editor applied separately to each colour channel: every image ends up with the same brightness and contrast per channel, which is exactly what style transfer wants and classification does not. GroupNorm is a compromise: channels that tend to work together get normalised together.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"GroupNorm unifies LayerNorm and InstanceNorm — explain."** It normalises per sample over groups of channels and spatial positions. One channel per group (G = C) is InstanceNorm; one group of all channels (G = 1) is LayerNorm. G is the dial.
+
+**"When would you use GroupNorm instead of BatchNorm?"** When per-GPU batches are small (detection, segmentation, video, 3D), because GroupNorm's statistics do not depend on the batch.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+x = torch.randn(2, 64, 8, 8)
+inorm = torch.nn.InstanceNorm2d(64, affine=True)
+gnorm = torch.nn.GroupNorm(num_groups=32, num_channels=64)
+ln_like = torch.nn.GroupNorm(num_groups=1, num_channels=64)    # G = 1 → LayerNorm over C, H, W
+in_like = torch.nn.GroupNorm(num_groups=64, num_channels=64)   # G = C → InstanceNorm
+print(torch.allclose(in_like(x), inorm(x), atol=1e-5))
+```
+
+Expected output: `True` (both have γ = 1, β = 0 at initialisation).
+
+## Trade-offs and comparisons
+
+| | InstanceNorm | GroupNorm | LayerNorm | BatchNorm |
+| --- | --- | --- | --- | --- |
+| Statistics per | sample × channel | sample × group | sample (or token) | channel |
+| Batch dependent | No | No | No | Yes |
+| Best for | Style transfer, GANs | Small-batch detection/segmentation | Transformers | CNNs with big batches |
+| Weakness | Discards useful intensity info | G to choose | Mixes all channels | Small batches, B = 1 |
+
+<Callout variant="gotcha" title="InstanceNorm for classification">
+It removes per-image, per-channel statistics that often carry class information. Use BatchNorm or GroupNorm for classifiers.
+</Callout>

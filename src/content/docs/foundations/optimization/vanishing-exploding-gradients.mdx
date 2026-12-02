@@ -1,0 +1,246 @@
+---
+title: Vanishing and Exploding Gradients
+description: Backprop multiplies one factor per layer (or time step); factors below 1 make early layers deaf, factors above 1 blow training up. How to spot each and what fixes it.
+tags: [optimization, training, debugging]
+level: intermediate
+prerequisites: [foundations/building-blocks/backpropagation]
+related: [foundations/optimization/weight-initialization, foundations/building-blocks/residual-connections, foundations/normalization/pre-ln-vs-post-ln, pretraining/diagnostics/training-instability, foundations/building-blocks/activation-functions]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 7
+tldr:
+  - "The gradient reaching layer 1 is a product of one Jacobian per layer above it. Typical factor < 1 → it **vanishes**; > 1 → it **explodes**. 0.9⁵⁰ ≈ 0.005, 1.1⁵⁰ ≈ 117."
+  - "**Vanishing**: loss plateaus early, early layers have near-zero gradient norms. Common in deep plain nets with sigmoid/tanh and in RNNs over long sequences."
+  - "**Exploding**: sudden loss spikes or NaN, gradient norm spikes just before. Fix with **gradient clipping** by norm (≈1.0), lower LR, better init."
+  - "Structural fixes: residual connections, normalisation (pre-LN), non-saturating activations, proper init, LSTM/GRU gates — and attention, which removes the long chain altogether."
+  - "Diagnose with **per-layer** gradient norms, not just the global norm."
+key_formulas:
+  - label: Gradient at layer 1 is a product of Jacobians
+    tex: '\frac{\partial\mathcal L}{\partial h_1}=\frac{\partial\mathcal L}{\partial h_L}\prod_{\ell=2}^{L}\frac{\partial h_\ell}{\partial h_{\ell-1}}'
+  - label: Clip by global norm
+    tex: 'g\leftarrow g\cdot\min\!\Big(1,\frac{c}{\lVert g\rVert_2}\Big)'
+quick_gotchas:
+  - "A NaN is often blamed on 'a bad example in the data'; check gradient norms first — explosions happen regardless of which batch comes next."
+  - "Clipping hides a too-high learning rate; if it triggers on most steps, lower the LR."
+  - "Vanishing (a propagation problem) is different from bad initialisation (visible at step 0, before any gradient)."
+coverage:
+  covered: [definition, intuition, failure-modes, interview, tradeoffs]
+  added: [math, visual, code, production, cost]
+  thin: []
+sources:
+  - Issues_and_Debugging/01_optimization.md § A3 & A4 Vanishing and exploding gradients
+  - Issues_and_Debugging/03_architecture.md § C1 RNN/LSTM long-range dependency failure
+  - re/Optimizer/Chapter_1.md § 10 (gradient clipping)
+  - deep_learning_topics_index.md § 1 (sigmoid/tanh vanishing gradient)
+references:
+  - title: Hochreiter (1991); Bengio, Simard & Frasconi (1994). Learning long-term dependencies with gradient descent is difficult
+    url: https://ieeexplore.ieee.org/document/279181
+  - title: Pascanu, Mikolov & Bengio (2013). On the difficulty of training recurrent neural networks (gradient clipping)
+    url: https://arxiv.org/abs/1211.5063
+  - title: Hochreiter & Schmidhuber (1997). Long Short-Term Memory
+  - title: He et al. (2016). Deep Residual Learning for Image Recognition
+    url: https://arxiv.org/abs/1512.03385
+practice:
+  recall:
+    - q: Why do gradients vanish or explode in deep networks?
+      a: "Backprop multiplies one Jacobian per layer (or time step). If their typical size is below 1 the product shrinks exponentially with depth; above 1 it grows exponentially. Same mechanism, opposite direction."
+    - q: How do vanishing and exploding gradients look in training?
+      a: "Vanishing: loss plateaus early, early (input-side) layers show gradient norms orders of magnitude smaller than later layers. Exploding: loss suddenly spikes or turns NaN, often after normal training, with a gradient-norm spike right before."
+    - q: How does gradient clipping by norm work?
+      a: "Compute the L2 norm of all gradients together; if it exceeds c, scale every gradient by c / norm. The direction is kept, only the length is capped. Typical c = 1.0 for Transformers."
+    - q: List four fixes for vanishing gradients.
+      a: "Residual connections (identity path), normalisation layers (keep activations well-scaled), non-saturating activations (ReLU/GELU instead of sigmoid/tanh), proper initialisation (Xavier/He), and for sequences LSTM/GRU gates or attention."
+  grill:
+    - q: How do you tell vanishing gradients from bad initialisation?
+      a: "Bad initialisation is visible at step 0: forward a batch through the untrained model and log activation mean/std per layer; if they collapse or explode across depth before any update, it is the init. Vanishing gradients are a propagation problem in backward and can exist even with good init in very deep or long-sequence models."
+    - q: Why does an LSTM still fail on very long documents, and what replaces it?
+      a: "Even with gates, everything must pass through one fixed-size hidden state step by step, so early information is diluted over long distances. Attention connects every position to every other in one step. A synthetic probe (fact placed at varying distance from the question) shows accuracy falling smoothly with distance."
+  breakit:
+    - title: NaN at step 18k, 'must be a corrupt example'
+      symptoms: "A run produces NaN loss at step 18,000. The team spends a day searching the data for a corrupt sample and finds none. Logged global gradient norm had been creeping up and spiked to 1e4 at step 17,990."
+      postmortem: "Exploding gradients, not data. The rising gradient norm before the spike is the signature, and the NaN would have happened with almost any next batch. No gradient clipping was configured. Fix: clip by global norm at 1.0, lower the peak LR slightly, restart from a checkpoint before the rise; keep logging per-layer gradient norms."
+      root_cause: Unclipped exploding gradients misdiagnosed as a data problem.
+  runit:
+    - prompt: "A 50-layer plain network where each layer scales the backward gradient by 0.9 on average. What fraction of the output-layer gradient reaches the first layer?"
+      code: |
+        for factor in (0.9, 1.0, 1.1):
+            print(factor, "->", factor ** 50)
+        print(round(0.9 ** 50, 5))
+      answer: 0.00515
+      tolerance: 0.02
+      explain: "0.9⁵⁰ ≈ 0.005: early layers get half a percent of the signal. At 1.1 it is about 117×. A residual block's Jacobian is I + J, which keeps factors near 1."
+  explain:
+    prompt: Explain vanishing and exploding gradients in two minutes.
+    script: |
+      Backpropagation computes the gradient for early layers by multiplying together one factor per layer on the way back, the Jacobian of each layer. If those factors are typically a bit below one, the product shrinks exponentially: 0.9 to the 50th power is half a percent, so early layers barely learn. That is vanishing. If they are a bit above one, it grows exponentially: 1.1 to the 50th is over a hundred, and one bad step sends weights flying, the loss spikes or becomes NaN. That is exploding.
+
+      You diagnose it by logging gradient norms per layer. Vanishing shows a staircase shrinking towards the input. Exploding shows a spike in the norm just before the loss spikes.
+
+      For exploding gradients, clip by global norm, usually at one, and lower the learning rate. For vanishing, change the structure: residual connections give an identity path, normalisation keeps activations in range, non-saturating activations and proper initialisation keep each factor near one, and for sequences, gates in LSTMs help, while attention removes the long chain entirely.
+changelog:
+  - date: 2026-12-02
+    summary: Merged debugging sections A3/A4 and C1 with the clipping notes; added the depth calculator, per-layer norm logging code and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Backpropagation](/foundations/building-blocks/backpropagation/) gets the gradient for an early layer by passing it back through every layer above it, multiplying by each layer's Jacobian on the way (or through every time step, for an RNN). A product of many numbers is fragile. My debugging notes put it simply: if the chain is built from factors consistently below 1, early layers get a whisper of a signal and barely update; if the factors are consistently above 1, the weights get slammed by huge updates. Same mechanism, opposite direction.
+
+## The key idea
+
+$$
+\frac{\partial\mathcal L}{\partial h_1}=\frac{\partial\mathcal L}{\partial h_L}\prod_{\ell=2}^{L}\frac{\partial h_\ell}{\partial h_{\ell-1}}
+$$
+
+The gradient at layer 1 is the output gradient times a **product** of $L-1$ Jacobians. Products of many factors change **exponentially** with depth. So the cure is to keep each factor close to 1 (initialisation, normalisation, activation choice), to give the gradient a path that bypasses the product (residual connections, attention), and to cap the damage when it still explodes (clipping).
+
+## How it works
+
+### How fast products drift
+
+<Calculator
+	client:visible
+	title="Gradient reaching the first layer"
+	inputs={[
+		{ id: 'f', label: 'Typical per-layer factor', min: 0.5, max: 1.5, step: 0.01, value: 0.9 },
+		{ id: 'L', label: 'Depth (layers or time steps)', min: 2, max: 200, value: 50 },
+	]}
+	outputs={[
+		{ label: 'Gradient scale at layer 1', expr: 'pow(f, L)', format: 'sci', main: true },
+		{ label: 'Sigmoid-only chain (max derivative 0.25)', expr: 'pow(0.25, L)', format: 'sci' },
+	]}
+	caption="0.9⁵⁰ ≈ 0.005 (vanishing), 1.1⁵⁰ ≈ 117 (exploding). Even a sigmoid at its steepest point passes on only a quarter of the gradient, so ten sigmoid layers shrink it by a million."
+/>
+
+### Vanishing gradients
+
+**Symptoms.** Loss plateaus early and flatlines. Input-side layers have gradient norms orders of magnitude smaller than output-side layers. Classic settings: deep stacks of saturating activations (sigmoid, tanh), deep networks without residuals, and RNNs over long sequences.
+
+**Fixes.**
+
+- **[Residual connections](/foundations/building-blocks/residual-connections/):** each block's Jacobian becomes $I+J$, so the product always contains an identity path.
+- **Normalisation** (BatchNorm, LayerNorm, RMSNorm) keeps activations, and therefore Jacobians, well scaled through depth; placement matters ([Pre-LN vs Post-LN](/foundations/normalization/pre-ln-vs-post-ln/)).
+- **Non-saturating activations** (ReLU, GELU, SwiGLU) instead of sigmoid/tanh in deep stacks ([activation functions](/foundations/building-blocks/activation-functions/)).
+- **Proper initialisation** (Xavier for tanh-like, He for ReLU-like) so each layer starts with factors near 1 ([weight initialisation](/foundations/optimization/weight-initialization/)).
+- **For sequences:** LSTM/GRU gates create additive memory paths; attention removes the long chain entirely.
+
+### The RNN case: long-range dependencies
+
+An RNN carries everything it has seen in one fixed-size hidden state, updated token by token, and its gradient flows back through one Jacobian per time step. Even an LSTM, whose gates were designed to preserve information longer, has limited room: facts from far back get diluted or overwritten. The tell-tale symptom is fine performance on short inputs and a sharp drop on tasks that need something from early in a long input.
+
+**Confirming experiment.** Build a synthetic probe: put a key fact ("the code is X") at varying distances before the question that needs it, with filler in between. If accuracy falls smoothly as the distance grows, even though the content is trivially easy, the failure is the architecture's memory, not comprehension. The fix is attention (a Transformer, or attention on top of the recurrent layers), which reaches any position in one step.
+
+### Exploding gradients
+
+**Symptoms.** The loss suddenly spikes or turns NaN/Inf, sometimes after training looked completely normal; weights grow to extreme values; the gradient norm spikes right before the loss does.
+
+**Fixes.**
+
+- **Gradient clipping by global norm:** if $\lVert g\rVert>c$, rescale all gradients by $c/\lVert g\rVert$. The direction is kept, only the length is capped. Standard for RNNs (Pascanu et al., 2013) and Transformers ($c=1.0$).
+- **Lower the learning rate**, and use warmup.
+- **Better initialisation** and normalisation, as above.
+
+<Mermaid
+	client:visible
+	caption="Diagnosis from my debugging notes: log gradient norms per layer, every step."
+	chart={`flowchart TD
+    A["Loss plateaus early<br/>or suddenly spikes / NaNs"] --> B["Log gradient norm<br/>per layer, every step"]
+    B --> C{"Norms shrink by orders of<br/>magnitude towards the input?"}
+    C -- Yes --> D["Vanishing: check activation saturation,<br/>add residuals / norm / better init"]
+    B --> E{"Norms grow and spike<br/>right before the loss spike?"}
+    E -- Yes --> F["Exploding: add clipping.<br/>Spike disappears?"]
+    F -- Yes --> G["Confirmed exploding gradients,<br/>not an architecture issue"]`}
+/>
+
+**Confirming experiment.** Plot gradient norm against layer depth at a fixed step: a clean staircase shrinking towards the input means vanishing; a norm spike just before a loss spike means exploding. Then change one thing (add clipping for exploding; residuals or better init for vanishing) with everything else fixed. If the pathology disappears, you have confirmed the cause rather than a correlation.
+
+<Callout variant="gotcha" title="'There must be a bad example in the data'">
+NaN losses are often blamed on a corrupt sample. That does happen, but an explosion would have happened with almost any next batch. Check gradient norms before searching the dataset.
+</Callout>
+
+## A worked example
+
+A 20-layer ReLU network, width 256, inputs with unit variance. Forward a batch through the untrained network and measure the activation standard deviation at the last layer:
+
+| Initialisation | Std after 20 layers |
+| --- | --- |
+| Weights $\mathcal N(0,\,0.01^2)$ | ≈ $10^{-19}$ (signal gone) |
+| Xavier $\mathcal N(0,\,1/256)$ | ≈ $4\times10^{-4}$ (halves every layer under ReLU) |
+| He $\mathcal N(0,\,2/256)$ | ≈ 0.8 (preserved) |
+
+The backward pass multiplies by the same weight matrices, so the gradients shrink the same way. Choosing the initialisation that keeps each factor near 1 is the first line of defence.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+For a linear RNN $h_t=Wh_{t-1}$, $\partial h_T/\partial h_0=W^T$. If the largest singular value of $W$ is below 1, the gradient decays like $\sigma_{max}^T$; if the largest eigenvalue magnitude exceeds 1, it can grow like $|\lambda_{max}|^T$. Non-linearities multiply in a diagonal matrix of activation derivatives each step, at most 0.25 for sigmoid and 1 for tanh, which pushes towards vanishing.
+</TabItem>
+<TabItem label="🧠 Intuition">
+A game of telephone through 50 people: if each person passes on 90% of the message, almost nothing arrives. If each person exaggerates by 10%, the message arriving is wildly distorted. Residual connections are like also passing the original note along the line.
+</TabItem>
+<TabItem label="💾 Cost">
+Gradient clipping needs one global norm per step: a reduction over all gradients, plus an all-reduce across GPUs in data parallel training. Cheap compared with the step. Logging per-layer norms every step is cheap too and pays for itself the first time a run blows up.
+</TabItem>
+<TabItem label="🏭 Production">
+- Transformers: pre-LN (or RMSNorm), residuals, careful init, AdamW, warmup, clip at 1.0. Explosions in large runs show up as **loss spikes**; see [training instability](/pretraining/diagnostics/training-instability/).
+- Track the fraction of steps where clipping is active; if it is most steps, the LR is too high.
+- Under FP16, check whether a "gradient explosion" is really a precision overflow ([mixed precision](/foundations/numerics/mixed-precision-training/)).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What causes vanishing gradients and how do Transformers avoid them?"** Backprop multiplies per-layer Jacobians; factors below 1 shrink the gradient exponentially with depth. Transformers use residual connections (identity path in every block), layer normalisation, non-saturating activations and scaled initialisation, and attention connects distant positions in one step instead of through a long recurrence.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+def grad_norms_by_layer(model):
+    """Per-parameter-tensor gradient L2 norms: log these every N steps."""
+    return {n: p.grad.norm().item() for n, p in model.named_parameters() if p.grad is not None}
+
+torch.manual_seed(0)
+deep = torch.nn.Sequential(*[m for _ in range(20) for m in (torch.nn.Linear(64, 64), torch.nn.Sigmoid())])
+deep(torch.randn(32, 64)).sum().backward()
+norms = grad_norms_by_layer(deep)
+weights = [v for k, v in norms.items() if k.endswith("weight")]
+print(f"first layer {weights[0]:.2e}   last layer {weights[-1]:.2e}")
+
+total = torch.nn.utils.clip_grad_norm_(deep.parameters(), max_norm=1.0)   # returns the pre-clip norm
+print("global norm before clipping:", round(total.item(), 3))
+```
+
+Expected output: `first layer 7.01e-15   last layer 2.46e+02` — seventeen orders of magnitude apart through 20 sigmoid layers — then `global norm before clipping: 257.711`, which clipping scales down to 1.
+
+## Trade-offs and comparisons
+
+| Fix | Targets | Cost / downside |
+| --- | --- | --- |
+| Gradient clipping | Exploding | Hides a too-high LR if always active |
+| Lower LR + warmup | Exploding | Slower training |
+| Residual connections | Vanishing | Architecture change |
+| Normalisation layers | Both | Small compute; placement matters |
+| Xavier / He init | Both, at the start | None |
+| ReLU/GELU instead of sigmoid/tanh | Vanishing | Dying ReLU risk |
+| LSTM/GRU, attention | Long sequences | More compute / different architecture |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Watching only the global gradient norm">
+A healthy-looking global norm can hide early layers with almost no gradient. Log per-layer norms.
+</Callout>
+
+<Callout variant="gotcha" title="Clipping as a permanent crutch">
+If the clip threshold is hit on most steps, you are effectively running sign-like normalised SGD with a fixed step. Lower the learning rate instead.
+</Callout>

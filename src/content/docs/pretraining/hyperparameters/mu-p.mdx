@@ -1,0 +1,165 @@
+---
+title: μP and Hyperparameter Transfer
+description: Why learning rates tuned on small models fail on large ones, how the Maximal Update Parametrization rescales initialisation and per-layer learning rates so the optimum stays put across width, the proxy-model workflow, and its limits (depth, data).
+tags: [pretraining, hyperparameters, scaling]
+level: advanced
+prerequisites: [pretraining/hyperparameters/pretraining-hyperparameters, foundations/optimization/weight-initialization]
+related: [pretraining/hyperparameters/hyperparameter-search, pretraining/hyperparameters/tuning-workflow, pretraining/scaling/scaling-laws]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "Under standard parametrisation (SP) the optimal learning rate drifts as models get wider, so small-model tuning does not transfer. Measured here: 18× drift across 16× width."
+  - "**μP** changes per-layer initialisation, multipliers and learning rates (for Adam: hidden-matrix LR ∝ 1/width, readout output × 1/width, attention 1/d) so activations and updates keep the same scale as width grows."
+  - "Then the optimal LR (and several other hyperparameters) is approximately width-invariant: tune a small **proxy**, transfer by formula, train the big model once."
+  - "μTransfer tuned GPT-3 6.7B from a 40M proxy at ~7% of the pretraining cost and beat the published 6.7B model."
+  - "Guarantees are for **width**; depth and token budget need extra rules (depth-μP, CompleteP) or a small confirmatory sweep. Llama 4 reported a related 'MetaP' procedure."
+key_formulas:
+  - label: μP for Adam (width multiplier m = width / base width)
+    tex: '\eta_{\text{hidden}}=\frac{\eta_{\text{base}}}{m},\qquad \text{readout}=\frac{1}{m}\,W_{\text{out}}h,\qquad \text{attention scale}=\frac1d'
+quick_gotchas:
+  - "μP must be applied everywhere (init, multipliers, per-group LRs); copying only the learning rate does not transfer."
+  - "The proxy must share the target's architecture, depth policy and parametrisation, differing in width."
+  - "Use 1/d attention scaling under μP, not 1/√d."
+coverage:
+  covered: [definition, motivation, tradeoffs, failure-modes, interview]
+  added: [math, visual, code, cost, production]
+  thin: []
+sources:
+  - LLM_Training/Chapter_04/lesson_04.md (all)
+  - LLM_Training/Chapter_10/lesson_02.md § 2 μP / MetaP-style transfer
+references:
+  - title: Yang et al. (2022). Tensor Programs V — Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer (μTransfer)
+    url: https://arxiv.org/abs/2203.03466
+  - title: Yang et al. (2023). Tensor Programs VI — Feature Learning in Infinite-Depth Neural Networks (depth-μP)
+    url: https://arxiv.org/abs/2310.02244
+  - title: Microsoft mup library
+    url: https://github.com/microsoft/mup
+  - title: Meta (2025). The Llama 4 herd (MetaP)
+    url: https://ai.meta.com/blog/llama-4-multimodal-intelligence/
+practice:
+  recall:
+    - q: Why don't hyperparameters transfer across width under standard parametrisation?
+      a: "With standard init, a weight update of fixed size changes a layer's output by an amount that grows with the number of inputs it sums (width). So the same LR gives larger feature changes in wider models, the stable/optimal LR shifts down as width grows, and small-model optima are miscalibrated for large models."
+    - q: What does μP do?
+      a: "It rescales initialisation, forward multipliers and per-layer learning rates with width (for Adam: hidden matrices' LR ∝ 1/width, output logits multiplied by 1/width, attention logits scaled by 1/d) so every layer's activations and updates stay the same size as width grows. The training dynamics, and hence the optimal hyperparameters, become approximately width-independent."
+    - q: Describe the proxy workflow.
+      a: "Build a narrow proxy with the same architecture and μP rules; run a normal search (random/Bayesian/grid) on it; convert the optimal values to the target width with μP's closed-form rules; train the target once, optionally with a tiny sweep around the transferred LR."
+  grill:
+    - q: A μP-transferred LR makes the full-scale run unstable from the start. What do you check first?
+      a: "Whether the target model really uses the same μP rules as the proxy: per-group learning rates, the readout multiplier, zero/scaled readout init, 1/d attention scaling, embedding handling. Copying only the LR value onto a standard-parametrised model is the usual bug. Then check what differs besides width (depth, batch size, sequence length, token budget), which μP does not cover."
+    - q: What does μP not guarantee?
+      a: "Transfer across depth, batch size, training duration or data. Optimal LR can still shift with depth and with token budget; depth-μP (residual-branch scaling) and newer schemes address depth, and teams usually confirm with a small sweep."
+  runit:
+    - prompt: "A μP proxy of width 256 has optimal base LR 1e-2. Under μP-for-Adam, what learning rate do the hidden weight matrices of a width-8,192 target use? (scientific → enter ×1e-4)"
+      code: |
+        base_width, target_width, base_lr = 256, 8192, 1e-2
+        m = target_width / base_width
+        groups = {"embeddings / input layer": base_lr,           # width-independent
+                  "hidden matrices": base_lr / m,                  # 1/width
+                  "readout (with 1/m output multiplier)": base_lr}
+        for k, v in groups.items():
+            print(f"{k:38s} lr = {v:.2e}")
+        print("readout multiplier:", 1 / m)
+        print(round(base_lr / m * 1e4, 3))
+      answer: 3.125
+      tolerance: 0.01
+      explain: "m = 8,192 / 256 = 32, so hidden matrices use 1e-2 / 32 = 3.1 × 10⁻⁴; embeddings keep 1e-2 and the readout keeps 1e-2 with its output scaled by 1/32. No new search is needed: the rules are derived, not fitted."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 4 lesson 4 and chapter 10 lesson 2 §2; added a measured SP-vs-μP width experiment, the μP-for-Adam rules, μTransfer results, depth caveats and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Search methods ([grid, random, Bayesian, ASHA](/pretraining/hyperparameters/hyperparameter-search/)) need many runs. At 70B parameters one run costs millions of dollars, so you cannot search at the target scale. The obvious shortcut, "tune a small model and reuse its values", fails: [published recipes](/pretraining/hyperparameters/pretraining-hyperparameters/) show the optimal peak LR shrinking as models grow.
+
+## The key idea
+
+The drift is not a law of nature; it comes from how the network is **parametrised**. Under standard initialisation, a fixed-size update to a wider layer changes its output more, because each output sums over more inputs. Choose a parametrisation in which every layer's activations and updates stay the same size as width grows, and the training dynamics, and therefore the best hyperparameters, stop depending on width. That is the **Maximal Update Parametrization (μP)**.
+
+## How it works
+
+### The μP rules (Adam)
+
+With width multiplier $m=\text{width}/\text{base width}$:
+
+| Parameter group | Initialisation | Learning rate | Forward |
+| --- | --- | --- | --- |
+| Input embeddings / first layer | standard | $\eta$ (unchanged) | — |
+| Hidden weight matrices | variance $\propto1/\text{fan-in}$ | $\eta/m$ | — |
+| Readout (output layer) | zero or small | $\eta$ | output × $1/m$ |
+| Attention logits | — | — | scale $1/d$ instead of $1/\sqrt d$ |
+
+The `mup` library implements these as width-aware parameter groups and a `MuReadout` layer.
+
+### Workflow
+
+<Mermaid
+	client:visible
+	caption="Tune cheap, transfer by formula, train once."
+	chart={`flowchart LR
+    A["Narrow proxy<br/>(same arch, same μP rules)"] --> B["Search on the proxy<br/>(dozens of cheap runs)"]
+    B --> C["Apply μP scaling rules<br/>(closed form, no search)"]
+    C --> D["Train target once<br/>(+ optional tiny sweep around the value)"]`}
+/>
+
+Step 3 needs no new search because the rules are **derived** from the parametrisation, not fitted to data.
+
+## A worked example: does it actually transfer?
+
+<Added>
+A small experiment (3-layer MLP, Adam, 300 steps, regression task, LR swept over 15 log-spaced values, averaged over two seeds), widths 64, 256 and 1,024:
+
+| Width | SP best LR | SP loss | μP best LR | μP loss |
+| --- | --- | --- | --- | --- |
+| 64 | 1.0e-2 | 0.0223 | 1.0e-2 | 0.0221 |
+| 256 | 3.2e-3 | 0.0084 | 1.8e-2 | 0.0072 |
+| 1,024 | **5.6e-4** | 0.0032 | **1.8e-2** | **0.0024** |
+
+Under SP the optimum moved **18×** over a 16× width change; under μP it moved less than 2× and was identical between 256 and 1,024, and the widest μP model reached the lowest loss ("wider is better" at a fixed, transferred LR). A first attempt that also divided the readout's learning rate by $m$ drifted 3× upward: the readout must get exactly one $1/m$ factor (via its multiplier), which illustrates the "apply every rule exactly" gotcha.
+</Added>
+
+**At real scale** (Tensor Programs V): hyperparameters tuned on a 40M-parameter proxy transferred to GPT-3 6.7B, whose μTransferred version outperformed the published GPT-3 6.7B (performing comparably to the 13B model) with a total tuning cost of about **7%** of one pretraining run.
+
+**The economics.** Twenty search runs at 70B would cost 20 full pretraining runs; twenty runs of a 40M proxy cost a small fraction of one.
+
+## Limits
+
+- **Width only.** μP's guarantees concern width. Depth changes need extra rules (depth-μP scales residual branches by $1/\sqrt L$; later schemes such as CompleteP extend this), and batch size and token budget still shift optimal LRs.
+- **Everything must match.** The proxy and target must share architecture, normalisation, schedule shape and all μP rules.
+- **Trust but verify.** Teams commonly run a tiny sweep around the transferred LR at (or near) target scale before committing.
+
+<Added>
+**In production.** Cerebras-GPT, several open models and Llama 4's "MetaP" (per-layer learning rates and init scales that generalise across batch size, depth and token budget) use μP-style transfer. Alternatives: hyperparameter scaling laws (fit the optimal LR against size on several small runs and extrapolate; see [tuning workflow](/pretraining/hyperparameters/tuning-workflow/)).
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Under SP, a wider model is a more sensitive steering wheel: the same turn swerves further, so you must turn less. μP gears the steering so that the same turn produces the same swerve at any size.
+</TabItem>
+<TabItem label="📐 Math">
+For a hidden layer $y=Wx$ with width-$n$ input, an Adam update $\Delta W$ has entries of size $\sim\eta$, and $\Delta y=\Delta W x$ sums $n$ correlated terms, so $\|\Delta y\|$ grows like $\eta n$. Setting $\eta\propto1/n$ keeps $\Delta y=\Theta(1)$: features keep learning at the same rate as width grows ("maximal update" without blowing up).
+</TabItem>
+<TabItem label="🎤 Interview">
+Explain *why* SP fails (update size grows with fan-in), what μP changes (per-layer LR/init/multipliers), the workflow (proxy → transfer → one run), the economics (μTransfer ~7%), and the caveat (width, not depth or data).
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Copying only the LR">
+A learning rate tuned on a μP proxy is meaningless on a standard-parametrised model. If the large run's loss curve has a different **shape** from the proxy's (not just a lower level), check the parametrisation first.
+</Callout>
+
+<Callout variant="gotcha" title="Proxy too small">
+Below some width the proxy's dynamics differ from the target's (μP is an infinite-width argument). Use widths of a few hundred or more and check that two proxy widths agree before transferring.
+</Callout>

@@ -1,0 +1,193 @@
+---
+title: Scaling Laws (Kaplan, Chinchilla, Compute-Optimal Sizing)
+description: How loss falls with parameters, data and compute; the Kaplan → Chinchilla correction (~20 tokens per parameter); sizing a model from a FLOP budget with C ≈ 6ND; and why production models train far past compute-optimal.
+tags: [pretraining, scaling]
+level: intermediate
+prerequisites: [pretraining/objectives/causal-language-modeling]
+related: [transformers/architecture/mixture-of-experts, pretraining/hyperparameters/mu-p, pretraining/hyperparameters/pretraining-hyperparameters]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Loss falls as a **power law** in parameters $N$ and tokens $D$: $L(N,D)=E+A/N^{\\alpha}+B/D^{\\beta}$, with an irreducible floor $E$. Predictable, but with diminishing absolute returns."
+  - "Training compute $C\\approx6ND$ FLOPs. For a fixed $C$ there is an optimal split between $N$ and $D$."
+  - "Kaplan (2020) favoured bigger models on less data; **Chinchilla** (2022) found $N$ and $D$ should grow together: ≈ **20 tokens per parameter**. Chinchilla 70B / 1.4T beat Gopher 280B / 300B at similar compute."
+  - "Sizing: $C=120N^2$ ⇒ $10^{23}$ FLOPs → ≈ 29B parameters on ≈ 580B tokens."
+  - "Compute-optimal ignores inference: deployed models are **over-trained** small models (LLaMA-3-8B: 15T tokens ≈ 1,900 per parameter) because serving cost dominates."
+key_formulas:
+  - label: Parametric loss
+    tex: 'L(N,D)=E+\frac{A}{N^{\alpha}}+\frac{B}{D^{\beta}}'
+  - label: Training compute
+    tex: 'C\approx6ND'
+  - label: Chinchilla rule
+    tex: 'D^\star\approx20N^\star\ \Rightarrow\ N^\star\approx\sqrt{C/120}'
+quick_gotchas:
+  - "6ND counts dense-model FLOPs; MoE uses active parameters and long contexts add attention FLOPs."
+  - "The constants published with Chinchilla's parametric fit do not reproduce its own 20× result; use the corrected fit (Besiroglu et al. 2024) or the rule of thumb."
+  - "Scaling laws predict pretraining loss, not downstream task scores."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, interview]
+  added: [visual, code, cost, production, failure-modes]
+  thin: []
+sources:
+  - LLM_Training/Chapter_03/lesson_07.md (all)
+  - Fine_Tuning/5_Training_Objectives/Lesson_5_7 § The Scale Law Basis
+references:
+  - title: Kaplan et al. (2020). Scaling Laws for Neural Language Models
+    url: https://arxiv.org/abs/2001.08361
+  - title: Hoffmann et al. (2022). Training Compute-Optimal Large Language Models (Chinchilla)
+    url: https://arxiv.org/abs/2203.15556
+  - title: Besiroglu et al. (2024). Chinchilla Scaling — A Replication Attempt
+    url: https://arxiv.org/abs/2404.10102
+  - title: Porian et al. (2024). Resolving Discrepancies in Compute-Optimal Scaling of Language Models
+    url: https://arxiv.org/abs/2406.19146
+  - title: Sardana & Frankle (2023). Beyond Chinchilla-Optimal — Accounting for Inference in Language Model Scaling Laws
+    url: https://arxiv.org/abs/2401.00448
+practice:
+  recall:
+    - q: What do scaling laws describe?
+      a: "Empirical power-law relations between pretraining loss and model size N, data D and compute C, fitted across many training runs. They let you predict the loss of a larger run and choose the compute-optimal N and D for a budget."
+    - q: State the Chinchilla vs Gopher comparison.
+      a: "Gopher: 280B parameters, ~300B tokens. Chinchilla: 70B parameters, 1.4T tokens, about the same training compute. Chinchilla was better on nearly every benchmark: Gopher was undertrained."
+    - q: Why C ≈ 6ND?
+      a: "A forward pass costs about 2 FLOPs per parameter per token (a multiply and an add); the backward pass costs about twice the forward. 2 + 4 = 6 FLOPs per parameter per token, times D tokens."
+  grill:
+    - q: Size a model for 6 × 10²² FLOPs.
+      a: "With D = 20N, C = 6N·20N = 120N², so N = √(6e22/120) = √(5e20) ≈ 22B parameters and D ≈ 447B tokens."
+    - q: Why don't production models follow the Chinchilla ratio?
+      a: "Chinchilla minimises training compute for a given loss. A deployed model's lifetime cost is dominated by inference, which scales with parameter count. Training a smaller model on far more tokens costs more training compute for the same loss but is much cheaper to serve: LLaMA-3-8B used 15T tokens (~1,900 per parameter). Data availability can also limit D."
+    - q: Why did Kaplan and Chinchilla disagree?
+      a: "Kaplan found optimal N growing much faster than D (N ∝ C^0.73). Chinchilla attributed the difference mainly to using one learning-rate schedule length for all runs instead of matching the cosine schedule to each run's tokens, which penalised long runs. Later work (Porian et al. 2024) also points to counting embedding parameters, ignoring the last layer's compute, warmup and small-scale effects. With those fixed, both converge on roughly equal scaling."
+  runit:
+    - prompt: "Chinchilla-optimal model size (billions of parameters) for a budget of 10²³ FLOPs, using C = 6ND and D = 20N."
+      code: |
+        import math
+        for C in (6e22, 1e23, 5.76e23, 1e25):
+            N = math.sqrt(C / 120)
+            print(f"C={C:.2e}: N ≈ {N/1e9:6.1f}B params, D ≈ {20*N/1e9:7.0f}B tokens")
+        print(round(math.sqrt(1e23 / 120) / 1e9, 1))
+      answer: 28.9
+      tolerance: 0.2
+      explain: "N = √(10²³ / 120) ≈ 2.9 × 10¹⁰ = 28.9B parameters, D ≈ 577B tokens. Chinchilla's own budget (≈ 5.8 × 10²³) gives ≈ 69B on 1.4T, matching the actual model."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 3 lesson 7 and the FT scaling note; corrected 'no diminishing returns'; added the parametric-fit inconsistency and corrected constants (verified), an interactive iso-compute curve, inference-aware scaling and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+You have a fixed training budget $C$ in FLOPs. Spend it on a bigger model seeing less data, or a smaller model seeing more? And can you predict how good a run will be before paying for it?
+
+## The key idea
+
+Train many small models at different sizes and data amounts, fit how the loss behaves, and extrapolate. The loss follows smooth power laws:
+
+$$
+L(N,D)=E+\frac{A}{N^{\alpha}}+\frac{B}{D^{\beta}}
+$$
+
+$E$ is the irreducible loss (the entropy of text itself); the other terms are the penalties for finite model size and finite data, shrinking as power laws. With training compute $C\approx6ND$ (2 FLOPs per parameter per token forward, 4 backward), minimising $L$ along a fixed-$C$ curve gives the compute-optimal $N$ and $D$.
+
+<Callout variant="corrected" title="Power laws do have diminishing returns" source="Kaplan et al. (2020); Hoffmann et al. (2022)">
+My fine-tuning notes say performance improves predictably "with no sign of diminishing returns up to frontier scale". Improvement has been **predictable**, with no sign of the power law breaking, but a power law is diminishing returns by construction: each 10× in compute buys a smaller absolute drop in loss, and the loss can never go below $E$.
+</Callout>
+
+## How it works
+
+### Kaplan (2020) → Chinchilla (2022)
+
+- **Kaplan et al.** found that loss improved mostly with model size: optimal $N\propto C^{0.73}$, so GPT-3-era models were very large and trained on comparatively little data (GPT-3: 175B parameters, 300B tokens).
+- **Chinchilla** (Hoffmann et al.) re-ran the study with the learning-rate schedule matched to each run's length and found $N$ and $D$ should grow **equally** ($\propto C^{0.5}$): about **20 tokens per parameter**.
+- The evidence: **Chinchilla** (70B parameters, 1.4T tokens) outperformed **Gopher** (280B, 300B tokens) at about the same compute. Gopher was undertrained.
+
+<Callout variant="updated" title="Why the two studies differed is still being refined" source="Porian et al. (2024); Pearce & Song (2024)">
+My lesson gives the schedule mismatch as the reason. Later analyses found additional causes in Kaplan's setup: counting non-embedding parameters only, ignoring the final layer's compute, warmup that was too long for small models, and optimiser settings that were not tuned per scale. Correcting them recovers Chinchilla-like scaling.
+</Callout>
+
+### Sizing from a budget
+
+With $D=20N$: $C=6N\cdot20N=120N^2$, so
+
+$$
+N^\star\approx\sqrt{C/120},\qquad D^\star\approx20N^\star
+$$
+
+For $C=10^{23}$: $N\approx2.9\times10^{10}$ = **29B** parameters on **580B** tokens.
+
+<Calculator
+	client:visible
+	title="Compute-optimal sizing (Chinchilla rule)"
+	inputs={[
+		{ id: 'C', label: 'Training compute (FLOPs)', min: 1e19, max: 1e26, value: 1e23, log: true },
+		{ id: 'r', label: 'Tokens per parameter', min: 5, max: 2000, value: 20, log: true },
+	]}
+	outputs={[
+		{ label: 'Parameters N = √(C / 6r)', expr: 'sqrt(C/(6*r))', format: 'params', main: true },
+		{ label: 'Tokens D = r·N', expr: 'r*sqrt(C/(6*r))', format: 'tokens' },
+	]}
+	caption="r = 20 is compute-optimal. Raise r to see the over-trained, inference-friendly choice: at r = 1,900 the same budget buys a model about 10× smaller."
+/>
+
+### The iso-compute curve
+
+<FunctionPlot
+	client:visible
+	title="Predicted loss vs model size at fixed compute (corrected Chinchilla fit)"
+	x={[8.5, 12.3]}
+	y={[1.9, 2.6]}
+	xLabel="log₁₀ parameters"
+	yLabel="predicted loss"
+	params={[{ id: 'c', label: 'log₁₀ compute (FLOPs)', min: 20, max: 25, step: 0.5, value: 23 }]}
+	curves={[{ label: 'L(N, C/6N)', expr: '(() => { const N = pow(10, x), D = pow(10, c) / (6 * N); return 1.8172 + 482.01 / pow(N, 0.3478) + 2085.43 / pow(D, 0.3658); })()' }]}
+	caption="Too small a model: not enough capacity. Too large: too few tokens. The minimum sits near 20 tokens per parameter; at 10²³ FLOPs, about 29B parameters. The curve is flat near the optimum, which is why over-training a smaller model costs little."
+/>
+
+<Added>
+**A caveat about the published fit.** Chinchilla estimated the optimum three ways. Approaches 1 and 2 give ~20 tokens per parameter, but the parametric constants published for Approach 3 ($E=1.69$, $A=406.4$, $B=410.7$, $\alpha=0.34$, $\beta=0.28$) imply an optimum of **74–93 tokens per parameter** when minimised (checked numerically at $10^{22}$–$10^{24}$ FLOPs). Besiroglu et al. (2024) replicated the fit from the paper's data and found an estimation error; their corrected constants ($E=1.82$, $A=482$, $B=2085$, $\alpha=0.348$, $\beta=0.366$) give **≈ 19 tokens per parameter**, consistent with the other two approaches. The plot above uses the corrected fit.
+</Added>
+
+## A worked example: why LLaMA over-trains
+
+Compute-optimal means "lowest training loss for this training budget". It ignores inference. Serving cost scales with parameter count, and a deployed model answers billions of queries. So:
+
+- LLaMA-3-8B was trained on 15T tokens: **≈ 1,900 tokens per parameter**, about 95× the Chinchilla ratio.
+- The same compute ($7.2\times10^{23}$ FLOPs) could have trained a ~80B model to a slightly lower loss, but every query would cost ~10× more.
+- Sardana & Frankle (2023) formalised this: once expected inference demand is included, the optimal model is smaller and trained longer.
+
+## Caveats
+
+- **Data limits.** Compute-optimal token counts for very large models exceed the supply of high-quality deduplicated text, motivating multi-epoch training on curated data and synthetic data.
+- **Downstream tasks.** Laws are fitted to pretraining loss; benchmark scores can improve abruptly or plateau, and fine-tuning adds another optimisation layer.
+- **Architecture.** $C\approx6ND$ assumes a dense model and modest context. For [MoE](/transformers/architecture/mixture-of-experts/) use active parameters (and expect different constants); long contexts add attention FLOPs.
+- **Hyperparameters.** Fits assume well-tuned runs at every scale; [μP](/pretraining/hyperparameters/mu-p/) makes that tractable.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A bigger brain needs more books to fill it. Chinchilla showed GPT-3-era models were big brains that had read too little; spending the same budget on a smaller brain that reads more gives a better student.
+</TabItem>
+<TabItem label="💾 Cost">
+$C\approx6ND$: a 7B model on 2T tokens ≈ $8.4\times10^{22}$ FLOPs, about 2.5 days on 1,000 H100s at ~40% utilisation (≈ 400 TFLOPS each).
+</TabItem>
+<TabItem label="🎤 Interview">
+Know Chinchilla vs Gopher with numbers, derive $N=\sqrt{C/120}$ on the spot, and volunteer the inference caveat (over-training) and the MoE caveat.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Extrapolating from badly tuned small runs">
+If the small runs used poor learning rates or schedules, the fitted exponents are wrong and the big run will miss its prediction. This is exactly what happened to the Kaplan-era fits.
+</Callout>
+
+<Callout variant="gotcha" title="Confusing 'optimal' with 'best to deploy'">
+The Chinchilla-optimal model minimises training cost per unit of loss, not total cost of ownership. Decide with expected inference volume in mind.
+</Callout>

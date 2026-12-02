@@ -18,9 +18,9 @@ tldr:
   - "Fixes: use the dot product for models trained on dot products; mean-centre or whiten; or use models trained with a contrastive objective on normalised vectors."
 key_formulas:
   - label: A shared component dominates the dot product
-    tex: (m+u')\cdot(m+v')=\lVert m\rVert^2+m\cdot u'+m\cdot v'+u'\cdot v'
+    tex: '(m+u'')\cdot(m+v'')=\lVert m\rVert^2+m\cdot u''+m\cdot v''+u''\cdot v'''
   - label: Gauge transform that preserves every dot product
-    tex: u\to uD,\quad v\to vD^{-1}\ \Rightarrow\ u\cdot v\ \text{unchanged}
+    tex: 'u\to uD,\quad v\to vD^{-1}\ \Rightarrow\ u\cdot v\ \text{unchanged}'
 quick_gotchas:
   - "Never hard-code a cosine threshold such as 0.75 without checking that model's scores on known related and unrelated pairs."
   - "Re-calibrate every threshold when you swap embedding models."

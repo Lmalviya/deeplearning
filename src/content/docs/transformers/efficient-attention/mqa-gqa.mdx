@@ -1,0 +1,245 @@
+---
+title: Multi-Query and Grouped-Query Attention (MQA, GQA)
+description: Share each key/value head across several query heads to shrink the KV cache — MQA (one KV head), GQA (g groups), how sharing is implemented, converting MHA checkpoints, and which models use what.
+tags: [transformers, attention, inference, memory]
+level: intermediate
+prerequisites: [transformers/efficient-attention/kv-cache, transformers/attention/multi-head-attention]
+related: [transformers/efficient-attention/multi-head-latent-attention, transformers/efficient-attention/flash-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 2
+tldr:
+  - "In MHA every query head has its own K and V, so the KV cache stores $2\\cdot h\\cdot d_{head}$ numbers per token per layer."
+  - "**MQA** (Shazeer 2019): all $h$ query heads share **one** K/V head → cache shrinks $h\\times$; some quality loss and training instability."
+  - "**GQA** (Ainslie 2023): $g$ groups of $h/g$ query heads, one K/V head per group. $g=h$ is MHA, $g=1$ is MQA. 8 KV heads is the common choice (LLaMA-2-70B, LLaMA-3, Mistral, Qwen2)."
+  - "Saving = $h/g$ in cache memory **and** in bytes read per decode step; quality stays close to MHA at $g=8$."
+  - "Existing MHA checkpoints convert by **mean-pooling** each group's K/V weights, then 'uptraining' on ~5% of the original compute."
+key_formulas:
+  - label: GQA head
+    tex: '\mathrm{head}_i=\mathrm{Attention}\big(XW_Q^{i},\ XW_K^{\lceil i\,g/h\rceil},\ XW_V^{\lceil i\,g/h\rceil}\big)'
+  - label: Cache per token per layer
+    tex: '\text{MHA: }2h\,d_{head}\qquad\text{GQA: }2g\,d_{head}\qquad\text{MQA: }2d_{head}'
+quick_gotchas:
+  - "repeat_interleave materialises copies; real kernels index KV head = query_head // (h/g) instead (PyTorch SDPA enable_gqa=True)."
+  - "g must divide h; MQA with tensor parallelism replicates the single KV head on every GPU."
+  - "GQA reduces the cache, not the N×N score matrix."
+coverage:
+  covered: [definition, motivation, math, code, cost, tradeoffs, production, interview]
+  added: [visual, failure-modes]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_2_3.md (all)
+  - Fine_Tuning/11_Inference_Optimization/Lesson_11_2.md § Grouped Query Attention
+  - llm_basic/04_attention.ipynb § Multi-Query Attention, § Grouped-Query Attention, § Interview Preparation, § Key Sharing via Matrix Expansion, § Combining K and V projections, § Low-Rank Factorization in GQA
+references:
+  - title: Shazeer (2019). Fast Transformer Decoding — One Write-Head is All You Need
+    url: https://arxiv.org/abs/1911.02150
+  - title: Ainslie et al. (2023). GQA — Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints
+    url: https://arxiv.org/abs/2305.13245
+  - title: Touvron et al. (2023). Llama 2 (GQA in the 34B/70B models)
+    url: https://arxiv.org/abs/2307.09288
+  - title: PyTorch — scaled_dot_product_attention(enable_gqa=True)
+    url: https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
+practice:
+  recall:
+    - q: What is the difference between MHA, MQA and GQA?
+      a: "All have h query heads. MHA: h K/V heads. MQA: 1 K/V head shared by all queries. GQA: g K/V heads, each shared by a group of h/g query heads. GQA(g = h) = MHA, GQA(g = 1) = MQA."
+    - q: How much does GQA shrink the KV cache?
+      a: "By h/g. LLaMA-3-8B: 32 query heads, 8 KV heads → 4×, 128 KB instead of 512 KB per token. LLaMA-2-70B: 64 → 8 → 8×."
+    - q: How do you convert an MHA checkpoint to GQA?
+      a: "Group the h key (and value) projection heads into g groups and mean-pool the weights within each group (better than picking one head), then continue training ('uptrain') on about 5% of the original pretraining compute to recover quality."
+  grill:
+    - q: Why does GQA speed up decoding and not just save memory?
+      a: "Decode is memory-bandwidth-bound: each step reads the whole KV cache. With h/g times fewer bytes to read per step, each token is faster, and the smaller cache allows bigger batches. Prefill, which is compute-bound, barely changes."
+    - q: Why did GQA rather than MQA become standard?
+      a: "MQA's single K/V head makes all heads look up the same keys and values, which costs quality and made training less stable in Ainslie et al.'s experiments; it also wastes memory under tensor parallelism (the one KV head is replicated on every GPU). GQA with 8 KV heads keeps quality close to MHA, still cuts the cache 4–16×, and 8 KV heads split naturally across 8-way tensor parallelism."
+    - q: In what sense is GQA a low-rank factorisation?
+      a: "MHA's full key projection (d × h·d_head) is replaced by a compact one (d × g·d_head) followed by a fixed replication matrix of identity blocks: K_full = X·W_down·W_up. The effective projection has rank ≤ g·d_head, but its structure is fixed. MLA instead learns both factors, compressing K and V into a small latent."
+  runit:
+    - prompt: "DeepSeek-sized model (61 layers, 128 query heads, head dim 128, BF16). KV cache per token, over all layers, with GQA g = 8? (KB)"
+      code: |
+        L, h, d, b = 61, 128, 128, 2
+        for g in (128, 16, 8, 1):
+            per_layer = 2 * g * d * b
+            print(f"g={g:3d}: {per_layer/1024:6.1f} KB per layer, {per_layer*L/1024:7.1f} KB per token (all layers), {h//g}x smaller")
+        print(2 * 8 * d * b * L / 1024)
+      answer: 244
+      tolerance: 1
+      explain: "2 × 8 × 128 × 2 bytes = 4 KB per layer × 61 = 244 KB per token, 16× less than MHA's 3,904 KB (≈ 4 MB). MQA would be 30.5 KB."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the MQA/GQA lesson, the inference lesson's GQA section and five notebook sections; corrected the per-layer vs all-layer sizes and the 0.5 GB figure; added the enable_gqa equivalence check, calculator and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+The [KV cache](/transformers/efficient-attention/kv-cache/) stores a key and a value for every head, every layer and every token. With $h$ heads of size $d_{head}$ that is $2\,h\,d_{head}$ numbers per token per layer, and every decode step must read all of them from GPU memory. For LLaMA-2-7B (32 heads of 128) that is 16 KB per token per layer, 512 KB per token across 32 layers, 2 GB for one 4K-token conversation.
+
+Do all $h$ heads really need their own keys and values?
+
+<Callout variant="corrected" title="LLaMA-2-7B at 4K: 2 GB, not 0.5 GB" source="KV formula">
+My lesson says LLaMA-2-7B at 4K context needs "~0.5 GB per sequence", then computes "16 KB × 4096 × 32 ≈ 2 GB" a few lines later. The second is right: $2\times32\times32\times128\times2$ bytes × 4,096 tokens = 2 GiB.
+</Callout>
+
+## The key idea
+
+Keep a separate **query** for every head, so each head still asks its own question, but let several heads **share** the keys and values they search.
+
+<Stepper
+	title="Who shares what (8 query heads)"
+	steps={[
+		{ title: 'MHA: g = 8', body: 'Every query head has its own K/V head: 8 K/V heads in the cache.', grids: [{ rowLabels: ['K/V head'], colLabels: ['Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7', 'Q8'], rows: [[1, 2, 3, 4, 5, 6, 7, 8]], heat: true }] },
+		{ title: 'GQA: g = 2', body: 'Q1–Q4 share K/V head 1; Q5–Q8 share K/V head 2. Cache 4× smaller.', grids: [{ rowLabels: ['K/V head'], colLabels: ['Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7', 'Q8'], rows: [[1, 1, 1, 1, 2, 2, 2, 2]], heat: true }] },
+		{ title: 'MQA: g = 1', body: 'All 8 query heads search the same single K/V head. Cache 8× smaller.', grids: [{ rowLabels: ['K/V head'], colLabels: ['Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7', 'Q8'], rows: [[1, 1, 1, 1, 1, 1, 1, 1]], heat: true }] },
+	]}
+/>
+
+## How it works
+
+### MQA (Shazeer 2019)
+
+$$
+\mathrm{head}_i=\mathrm{softmax}\!\left(\frac{(XW_Q^i)(XW_K)^\top}{\sqrt{d_{head}}}\right)XW_V
+$$
+
+One $W_K$ and one $W_V$ for all heads. The cache shrinks by $h$ (128× for a 128-head model). Every head asks a different question of the **same** keys and receives the **same** values, which limits how many kinds of relations a layer can track at once. Used by PaLM, Falcon-7B (71 query heads, 1 KV head) and Gemma-1 2B.
+
+### GQA (Ainslie et al. 2023)
+
+Split the $h$ query heads into $g$ groups; each group shares one K/V head:
+
+$$
+\mathrm{head}_i=\mathrm{Attention}\big(XW_Q^i,\ XW_K^{\text{group}(i)},\ XW_V^{\text{group}(i)}\big)
+$$
+
+$g$ is a dial: $g=h$ is MHA, $g=1$ is MQA. Ainslie et al. found that around 8 KV heads keeps quality close to MHA with decoding speed close to MQA.
+
+### Memory
+
+Per token, for a DeepSeek-sized model (61 layers, 128 query heads of size 128, BF16):
+
+| Variant | KV heads | Per layer | All 61 layers | Saving |
+| --- | --- | --- | --- | --- |
+| MHA | 128 | 64 KB | ≈ 3.9 MB | 1× |
+| GQA | 16 | 8 KB | 488 KB | 8× |
+| GQA | 8 | 4 KB | 244 KB | 16× |
+| MQA | 1 | 0.5 KB | 30.5 KB | 128× |
+
+<Callout variant="corrected" title="Per layer or per token?" source="KV formula">
+My lesson's comparison table labels the column "Memory/token (per layer)" with MHA = 4 MB, GQA = 500 KB, MQA = 31 KB. Those are the totals **across all 61 layers**; per layer the numbers are 64 KB, 8 KB and 0.5 KB.
+</Callout>
+
+<Calculator
+	client:visible
+	title="KV heads vs cache size"
+	inputs={[
+		{ id: 'h', label: 'Query heads h', min: 1, max: 128, value: 32 },
+		{ id: 'g', label: 'KV heads g', min: 1, max: 128, value: 8 },
+		{ id: 'd', label: 'Head dim', min: 32, max: 256, step: 32, value: 128 },
+		{ id: 'L', label: 'Layers', min: 1, max: 128, value: 32 },
+		{ id: 'S', label: 'Context tokens', min: 512, max: 1048576, value: 32768, log: true },
+	]}
+	outputs={[
+		{ label: 'Query heads per KV head', expr: 'h/g', format: 'fixed' },
+		{ label: 'MHA cache (BF16)', expr: '2*h*d*L*S*2', format: 'bytes' },
+		{ label: 'GQA cache (BF16)', expr: '2*g*d*L*S*2', format: 'bytes', main: true },
+		{ label: 'Saving', expr: 'h/g', format: 'x' },
+	]}
+	caption="LLaMA-3-8B defaults: 32 query heads, 8 KV heads, 32 layers. At 32K tokens the cache is 4 GiB instead of 16 GiB."
+/>
+
+### Implementing the sharing
+
+Conceptually, each K/V head is repeated $h/g$ times to line up with its query heads:
+
+```python
+import torch.nn.functional as F
+
+# q: (B, h, N, d)   k, v: (B, g, N, d)
+k_rep = k.repeat_interleave(h // g, dim=1)      # (B, h, N, d): K1,K1,K1,K1,K2,...
+v_rep = v.repeat_interleave(h // g, dim=1)
+out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True)
+
+# Same result without materialising copies (PyTorch >= 2.5):
+out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+```
+
+Checked: both give identical outputs. Production kernels never copy; they simply read KV head `i // (h // g)` for query head `i`, so the bandwidth saving is real.
+
+The copy can also be written as a matrix: $[K_1,K_1,K_2,K_2]=[K_1,K_2]\cdot\begin{bmatrix}I&I&0&0\\0&0&I&I\end{bmatrix}$. Combined with the projection, $K_{full}=X\,W^K_{\downarrow}\,W^K_{\uparrow}$, a **low-rank factorisation** of MHA's key projection whose second factor is fixed. [MLA](/transformers/efficient-attention/multi-head-latent-attention/) makes both factors learned.
+
+### Converting an MHA checkpoint ("uptraining")
+
+1. For each group, **mean-pool** the $h/g$ key projection heads into one (same for values). Mean-pooling beat keeping one head or random init.
+2. Continue pretraining for about **5%** of the original compute.
+
+The result reaches close to MHA quality at GQA speed, without training from scratch.
+
+## A worked example
+
+LLaMA-3-8B: 32 query heads, 8 KV heads (groups of 4), 32 layers, head size 128.
+
+- MHA would cache $2\times32\times128\times2=16$ KB per token per layer → 512 KB per token.
+- GQA caches $2\times8\times128\times2=4$ KB per layer → **128 KB per token**, 4× less.
+- At 8K tokens: 1.07 GB instead of 4.3 GB; each decode step reads 4× fewer cache bytes.
+
+## Who uses what
+
+| Model | Query heads | KV heads | Type |
+| --- | --- | --- | --- |
+| LLaMA-1, LLaMA-2-7B/13B | 32 / 40 | 32 / 40 | MHA |
+| LLaMA-2-70B | 64 | 8 | GQA (8×) |
+| LLaMA-3-8B / 70B | 32 / 64 | 8 / 8 | GQA (4× / 8×) |
+| Mistral-7B | 32 | 8 | GQA (4×) |
+| Qwen2-72B | 64 | 8 | GQA (8×) |
+| Gemma-2-27B | 32 | 16 | GQA (2×) |
+| Falcon-7B | 71 | 1 | MQA |
+| Falcon-40B | 128 | 8 | GQA ("multigroup") |
+| PaLM, Gemma-1 2B | — | 1 | MQA |
+| DeepSeek-V2/V3 | 128 | — | [MLA](/transformers/efficient-attention/multi-head-latent-attention/) |
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A library where each reader (query head) used to have a private card catalogue. GQA gives each table of four readers one shared catalogue: they still look up different things, but only a quarter as many catalogues need to be stored and carried around.
+</TabItem>
+<TabItem label="💾 Cost">
+Parameters drop slightly ($W_K$, $W_V$ shrink by $h/g$); FLOPs barely change (scores are still computed per query head). The wins are the cache size and the bytes read per decode step, both $h/g$ smaller. With tensor parallelism, $g$ should be a multiple of the number of GPUs; otherwise KV heads are replicated.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"MQA vs GQA?"** One shared K/V head vs one per group; GQA interpolates and keeps quality near MHA. **"Why does it speed up inference?"** Decode is bandwidth-bound on the cache; fewer KV heads means fewer bytes per step and bigger batches. **"How to get GQA from an MHA model?"** Mean-pool KV heads per group, uptrain ~5%.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | MHA | GQA | MQA | MLA |
+| --- | --- | --- | --- | --- |
+| KV heads | $h$ | $g$ | 1 | latent vector |
+| Cache per token per layer | $2hd$ | $2gd$ | $2d$ | $d_c+d_R$ (576 in DeepSeek-V3) |
+| Quality | Baseline | ≈ MHA at $g\approx8$ | Lower | ≈ MHA or better (reported) |
+| Complexity | — | Trivial | Trivial | Absorption trick + decoupled RoPE |
+
+<Callout variant="corrected" title="GQA shrinks the cache, not the score matrix" source="Shapes of attention">
+My notebook's interview section ends: "the attention score matrix is ≈ 2 GB per layer at 32K tokens … this is the memory wall that KV caching, MQA, GQA and MLA all try to address." Two fixes: $32{,}768^2\times2$ bytes ≈ 2.1 GB is **per head** (×32 heads per layer), and MQA/GQA/MLA reduce the **KV cache**, which grows linearly. The quadratic score matrix is removed by [FlashAttention](/transformers/efficient-attention/flash-attention/), which never stores it, and is avoided by sparse attention.
+</Callout>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Loading GQA weights into an MHA module">
+A GQA checkpoint has `num_key_value_heads` < `num_attention_heads`, so `k_proj` and `v_proj` are smaller. Code that assumes equal head counts either fails on shapes or, worse, reshapes them wrongly. Always read both values from the config.
+</Callout>
+
+<Callout variant="gotcha" title="Aggressive sharing at small scale">
+Going to $g=1$ (MQA) or $g=2$ on a small model can cost noticeable quality, especially on tasks that need several kinds of relations at once. Larger models tolerate more sharing because they have more heads to begin with.
+</Callout>

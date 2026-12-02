@@ -1,0 +1,181 @@
+---
+title: AdaGrad and RMSProp
+description: Per-parameter learning rates from the history of squared gradients — AdaGrad's sum dies out, RMSProp's moving average does not. The bridge from SGD to Adam.
+tags: [optimization, training]
+level: intermediate
+prerequisites: [foundations/optimization/sgd-and-momentum]
+related: [foundations/optimization/adam, foundations/optimization/loss-landscape]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 21
+sidebar:
+  order: 2
+tldr:
+  - "Idea: scale each parameter's step by $1/\\sqrt{\\text{(typical squared gradient)}}$. Parameters with big gradients take small steps; rarely updated ones take big steps."
+  - "**AdaGrad**: $G\\leftarrow G+g^2$, $\\theta\\leftarrow\\theta-\\eta g/\\sqrt{G+\\epsilon}$. Great for sparse features, but $G$ only grows, so the learning rate decays towards 0 and learning stops."
+  - "**RMSProp**: replace the sum with an exponential moving average, $G\\leftarrow\\rho G+(1-\\rho)g^2$ (ρ ≈ 0.9). The step size can recover; no momentum."
+  - "Both are *diagonal preconditioners*: they fix ill-conditioning that lines up with the parameter axes, not rotated ravines."
+  - "Adam = RMSProp's denominator + momentum's numerator + bias correction."
+key_formulas:
+  - label: AdaGrad
+    tex: 'G_t=G_{t-1}+g_t^2,\qquad \theta_t=\theta_{t-1}-\frac{\eta}{\sqrt{G_t}+\epsilon}\,g_t'
+  - label: RMSProp
+    tex: 'G_t=\rho G_{t-1}+(1-\rho)g_t^2,\qquad \theta_t=\theta_{t-1}-\frac{\eta}{\sqrt{G_t}+\epsilon}\,g_t'
+quick_gotchas:
+  - "AdaGrad's effective learning rate η/√G shrinks forever; on dense deep networks it stalls before converging."
+  - "The adaptive scaling makes the step roughly the size of η regardless of gradient scale, so η means 'step size', not 'multiplier on the gradient'."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, interview]
+  added: [visual, intuition, code, cost, failure-modes, production]
+  thin: []
+sources:
+  - re/Optimizer/Chapter_1.md § 2 (one learning rate for everything), § 4 AdaGrad, § 5 RMSProp, § 9, § 11
+references:
+  - title: Duchi, Hazan & Singer (2011). Adaptive Subgradient Methods for Online Learning and Stochastic Optimization (AdaGrad)
+    url: https://jmlr.org/papers/v12/duchi11a.html
+  - title: Tieleman & Hinton (2012). Lecture 6.5 — RMSProp, Neural Networks for Machine Learning (Coursera)
+  - title: Ruder (2016). An overview of gradient descent optimization algorithms
+    url: https://arxiv.org/abs/1609.04747
+practice:
+  recall:
+    - q: What problem does AdaGrad solve, and how?
+      a: "One global learning rate fits neither frequently-updated parameters (need small steps) nor rarely-updated ones (need big steps when they do get a gradient). AdaGrad divides each parameter's step by the square root of its accumulated squared gradients, so each parameter gets its own effective learning rate."
+    - q: What is AdaGrad's fatal flaw?
+      a: "The accumulator G only grows, so η/√G keeps shrinking. On dense deep networks the learning rate dies before training converges."
+    - q: How does RMSProp fix it?
+      a: "It replaces the running sum with an exponential moving average, G ← ρG + (1−ρ)g², so old gradients fade and the effective learning rate can recover. Typical ρ = 0.9."
+  grill:
+    - q: Why was AdaGrad a good fit for old NLP models with sparse features?
+      a: "Most word embeddings receive zero gradient on most steps. Their G stays small, so when a rare word finally appears it gets a large step, exactly what you want. Frequent words accumulate large G and get small, stable steps."
+    - q: Does an adaptive (diagonal) optimizer fix every ill-conditioned problem?
+      a: "No. It rescales each coordinate separately, so it fixes curvature that differs along the parameter axes. A ravine rotated 45° mixes the axes; diagonal scaling cannot straighten it. Full-matrix or approximate second-order methods (e.g. Shampoo) target that case."
+  runit:
+    - prompt: "AdaGrad with η = 1 sees the same gradient g = 1 on every step. What is the step size on step 100?"
+      code: |
+        import math
+        G = 0.0
+        for t in range(1, 101):
+            G += 1.0 ** 2
+            step = 1.0 / math.sqrt(G)
+        print("step 1:", 1.0, " step 100:", round(step, 4))
+        print(round(step, 4))
+      answer: 0.1
+      tolerance: 0.01
+      explain: "G grows to 100, so the step is 1/√100 = 0.1, a tenth of the first step, even though nothing about the problem changed. That decay, η/√t, is what eventually stops AdaGrad on long runs."
+changelog:
+  - date: 2026-12-01
+    summary: Page created from the AdaGrad and RMSProp sections of the optimizer chapter; added the saddle race, diagonal-preconditioner view and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import OptimizerRace from '../../../../components/viz/OptimizerRace';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[SGD and momentum](/foundations/optimization/sgd-and-momentum/) use one learning rate $\eta$ for every parameter. But parameters live very different lives. The embedding of "the" gets a gradient on almost every batch and needs small, careful steps. The embedding of "serendipitous" gets a gradient once in a while and needs a big step when it does. Across a network, gradient magnitudes also differ by orders of magnitude between layers. A single $\eta$ is a compromise that fits nobody.
+
+## The key idea
+
+Give every parameter its own learning rate, set automatically from its history: **divide each step by the typical size of that parameter's recent gradients**. Parameters with big gradients take smaller steps; parameters with small or rare gradients take bigger ones. The only question is how to measure "typical size".
+
+## How it works
+
+### AdaGrad: divide by the accumulated history
+
+$$
+G_t=G_{t-1}+g_t^2,\qquad \theta_t=\theta_{t-1}-\frac{\eta}{\sqrt{G_t}+\epsilon}\,g_t
+$$
+
+All operations are element-wise: every parameter has its own $G$. A parameter that has seen large gradients gets a large $G$ and a small effective learning rate $\eta/\sqrt G$; one that has seen tiny or rare gradients keeps a large effective learning rate.
+
+**The fatal flaw.** $G$ is a sum of squares, so it **only grows**. Even if the gradient is perfectly steady, after $t$ steps the effective learning rate is $\eta/\sqrt t$: a tenth of its starting value after 100 steps, a hundredth after 10,000. On deep networks with dense gradients, the learning rate dies before the model has converged, and training stalls.
+
+### RMSProp: forget the distant past
+
+RMSProp (Hinton's lecture notes, 2012) keeps an **exponential moving average** instead of a sum:
+
+$$
+G_t=\rho\,G_{t-1}+(1-\rho)\,g_t^2,\qquad \theta_t=\theta_{t-1}-\frac{\eta}{\sqrt{G_t}+\epsilon}\,g_t
+$$
+
+With $\rho\approx0.9$, $G$ tracks the squared gradient over roughly the last $1/(1-\rho)=10$ steps. Old history fades, so if gradients get smaller later in training the step size grows back. RMSProp keeps per-parameter adaptivity without the dying learning rate. It was designed for RNNs. What it lacks is momentum: each step still follows the current, noisy gradient direction.
+
+<OptimizerRace
+	client:visible
+	surface="saddle"
+	optimizers={['sgd', 'adagrad', 'rmsprop']}
+	caption="Start on a flat ridge: the gradient across it is almost zero (y starts at 0.01). SGD needs dozens of steps before the tiny gradient grows. AdaGrad and RMSProp divide by the gradient's own size, so even a tiny gradient produces a full-size step, and they leave the ridge immediately. RMSProp then hovers near the minimum, because its steps stay close to the learning rate in size."
+/>
+
+### What these methods really do
+
+Dividing by $\sqrt G$ rescales each **coordinate** separately. Mathematically this is a **diagonal preconditioner**: it multiplies the gradient by a diagonal matrix that approximates the inverse square root of the curvature along each axis. That makes it excellent when the ravine lines up with the parameter axes (each axis just gets its own speed) but helpless when the ravine is rotated and mixes several parameters. A second consequence: since $g/\sqrt{G}$ has roughly unit size, the step is about $\eta$ regardless of how large the gradients are. The learning rate becomes a *step size*, which makes these methods much less sensitive to gradient scale than SGD.
+
+## A worked example
+
+Two parameters: $a$ gets gradient 10 every step, $b$ gets gradient 0.1 every step. With SGD at $\eta=0.01$, $a$ moves 0.1 per step and $b$ moves 0.001: a 100× difference.
+
+With AdaGrad at $\eta=0.01$, after one step $G_a=100$, $G_b=0.01$, so both move $0.01\times g/\sqrt G=0.01$. Equal step sizes regardless of gradient scale. After 100 steps both move $0.01/\sqrt{100}=0.001$ per step, and keep shrinking. RMSProp ($\rho=0.9$) settles at $G_a\approx100$, $G_b\approx0.01$ and keeps moving both by about 0.01 per step indefinitely.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**AdaGrad's regret bound.** AdaGrad was designed for online convex optimisation; its regret grows like $O(\sqrt T)$ with a constant that adapts to the geometry of the gradients, which is where the per-coordinate $\sqrt{\sum g^2}$ comes from. The decaying learning rate is a *feature* for convex problems and a bug for non-convex deep networks.
+
+**RMSProp's memory.** An EMA with factor $\rho$ weights the gradient from $k$ steps ago by $(1-\rho)\rho^k$; the weights sum to 1 and have mean age $\rho/(1-\rho)$.
+</TabItem>
+<TabItem label="🧠 Intuition">
+AdaGrad is a teacher who gets more cautious with every lesson: by the end of term each new piece of feedback barely counts. RMSProp remembers only the last few lessons, so it can speed up again when things calm down.
+</TabItem>
+<TabItem label="💾 Cost">
+One extra buffer ($G$) per parameter: 4 bytes in FP32, the same as momentum, half of Adam. Compute is a few element-wise operations per parameter, negligible next to the forward and backward pass.
+</TabItem>
+<TabItem label="🏭 Production">
+AdaGrad and RMSProp are rarely used on their own today; [Adam/AdamW](/foundations/optimization/adam/) combines RMSProp's denominator with momentum and bias correction and is the default. You still meet RMSProp in some reinforcement-learning code, and AdaGrad-style accumulators survive in large-scale recommendation and ads models with huge sparse embedding tables.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why is AdaGrad good for sparse NLP but bad for deep nets?"** Sparse features rarely get gradients, so their accumulators stay small and they get big steps when they do; that is ideal. For dense parameters the accumulator grows every step and the effective learning rate decays as $1/\sqrt t$ until learning stops. RMSProp's moving average fixes that.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+p = torch.nn.Parameter(torch.zeros(2))
+for opt_cls, kw in [(torch.optim.Adagrad, {"lr": 0.01}), (torch.optim.RMSprop, {"lr": 0.01, "alpha": 0.9})]:
+    p.data.zero_()
+    opt = opt_cls([p], **kw)
+    for step in range(100):
+        opt.zero_grad()
+        p.grad = torch.tensor([10.0, 0.1])        # big and small gradient
+        opt.step()
+    print(opt_cls.__name__, p.data)
+```
+
+Expected output: `Adagrad tensor([-0.1859, -0.1859])` and `RMSprop tensor([-1.0914, -1.0914])`. Both optimizers move the two coordinates by exactly the same amount, despite a 100× difference in gradient. Without adaptivity (plain SGD at the same η) the first would move −10 and the second −0.1.
+
+## Trade-offs and comparisons
+
+| | SGD | AdaGrad | RMSProp | Adam |
+| --- | --- | --- | --- | --- |
+| Per-parameter step size | No | Yes | Yes | Yes |
+| Learning rate dies over time | No | **Yes** | No | No |
+| Momentum | Optional | No | No (optional in PyTorch) | Yes |
+| Bias correction | — | — | No | Yes |
+| Best for | CNNs with tuning | Sparse convex problems | RNNs, RL | Default for Transformers |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="AdaGrad on long training runs">
+The effective learning rate falls like $1/\sqrt t$. A run that looks fine for the first epochs can stop improving long before it should. Use RMSProp/Adam for deep networks.
+</Callout>
+
+<Callout variant="gotcha" title="ε is not just a safety constant">
+When $\sqrt G$ is tiny, ε sets the largest possible step ($\eta/\epsilon$). A badly chosen ε can make rarely-updated parameters jump far.
+</Callout>

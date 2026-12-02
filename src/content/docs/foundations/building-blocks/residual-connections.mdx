@@ -18,7 +18,7 @@ tldr:
   - "Every transformer sub-layer is wrapped: `x = x + Attn(Norm(x))`, then `x = x + FFN(Norm(x))` (pre-LN)."
 key_formulas:
   - label: Residual block and its Jacobian
-    tex: y=x+F(x),\qquad \frac{\partial y}{\partial x}=I+\frac{\partial F}{\partial x}
+    tex: 'y=x+F(x),\qquad \frac{\partial y}{\partial x}=I+\frac{\partial F}{\partial x}'
 quick_gotchas:
   - "The identity path keeps gradients alive but does not by itself stop activations from growing; normalisation placement (pre-LN) handles that."
 coverage:

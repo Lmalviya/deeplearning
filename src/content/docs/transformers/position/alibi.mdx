@@ -1,0 +1,236 @@
+---
+title: ALiBi (Attention with Linear Biases)
+description: Encode position with a fixed, per-head linear penalty on distance added to the attention scores — zero parameters, good perplexity past the training length, and why that is not the same as using long context.
+tags: [transformers, positional-encoding, long-context]
+level: intermediate
+prerequisites: [transformers/position/relative-position-bias]
+related: [transformers/position/rope, transformers/long-context-attention/sliding-window-attention, transformers/efficient-attention/flash-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 5
+tldr:
+  - "Drop position embeddings entirely. Add $-m_h\\,(i-j)$ to each score: a **fixed linear penalty** on distance, different slope per head, **zero parameters**."
+  - "Slopes are geometric: for 8 heads, $1/2, 1/4, \\dots, 1/256$. Steep heads read ~5 tokens back; gentle heads ~600 (where 90% of the weight lies, for equal content scores)."
+  - "'Train short, test long': a 1.3B model trained on 1,024 tokens matched a sinusoidal model trained on 2,048 at length 2,048, with 11% less time and memory."
+  - "But low perplexity on long inputs mostly comes from **ignoring** far tokens: ALiBi behaves like a soft sliding window and does not retrieve distant facts well."
+  - "Used by BLOOM and MPT; later frontier models chose RoPE. FlashAttention-2 supports ALiBi natively."
+key_formulas:
+  - label: ALiBi score (causal)
+    tex: 'e_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_k}}-m_h\,(i-j),\qquad j\le i'
+  - label: Slopes for H heads (H a power of 2)
+    tex: 'm_h=2^{-8h/H},\qquad h=1,\dots,H'
+  - label: Effective reach (90% of weight, equal content scores)
+    tex: 'D_{90}\approx\frac{\ln 10}{m_h}'
+quick_gotchas:
+  - "The bias only matters for allowed (past) keys; anything above the diagonal is masked anyway."
+  - "Adding m·j instead of −m·(i−j) gives identical weights (softmax ignores a per-row constant); BLOOM's code does this."
+  - "Non-power-of-2 head counts need the interleaved slope recipe from the paper."
+coverage:
+  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
+  added: [visual, cost, production]
+  thin: []
+sources:
+  - re/Attention_and_Position/positional_encodings/Lesson_5.md (all)
+  - llm_basic/04_attention.ipynb § ALiBi Attention
+references:
+  - title: Press, Smith & Lewis (2022). Train Short, Test Long — Attention with Linear Biases Enables Input Length Extrapolation
+    url: https://arxiv.org/abs/2108.12409
+  - title: BigScience (2022). BLOOM — A 176B-Parameter Open-Access Multilingual Language Model
+    url: https://arxiv.org/abs/2211.05100
+  - title: MosaicML (2023). Introducing MPT-7B (StoryWriter-65k+ with ALiBi)
+    url: https://www.databricks.com/blog/mpt-7b
+  - title: Kazemnejad et al. (2023). The Impact of Positional Encoding on Length Generalization in Transformers
+    url: https://arxiv.org/abs/2305.19466
+  - title: FlashAttention repository (ALiBi support from v2.4)
+    url: https://github.com/Dao-AILab/flash-attention
+practice:
+  recall:
+    - q: What is ALiBi?
+      a: "A positional method that adds no embeddings. Each attention score gets −m_h·(i − j), a linear penalty on distance with a fixed slope per head, before the softmax. No learned parameters."
+    - q: How are ALiBi slopes chosen?
+      a: "A geometric sequence starting at 2^(−8/H) with the same ratio: m_h = 2^(−8h/H) for h = 1..H. For 8 heads: 1/2, 1/4, …, 1/256. For non-power-of-2 H, take the 2^⌊log₂H⌋ sequence and add every other slope from the 2× sequence."
+    - q: Why does ALiBi extrapolate on perplexity?
+      a: "The bias is a formula, defined for every distance, and larger distances simply get larger penalties. Beyond the training length, distant tokens get so little weight that the model effectively attends to a recent window it is familiar with, so nothing out-of-distribution reaches the softmax."
+  grill:
+    - q: An MPT model with ALiBi reads 60K tokens without errors. Does it use them?
+      a: "Not necessarily. ALiBi's penalties make far tokens nearly invisible in most heads (a head with slope 1/256 keeps 90% of its weight within ~590 tokens for equal content scores). Perplexity stays good because recent context dominates language modelling, but retrieval of a fact 50K tokens back can fail. Test with long-range retrieval tasks, not perplexity."
+    - q: Why did RoPE win over ALiBi for frontier models?
+      a: "Slightly better quality within the training length; content-dependent position effects (ALiBi's penalty is the same whatever the tokens); a clean relative-distance property; and context extension via RoPE scaling plus fine-tuning proved more effective for real long-context use than ALiBi's zero-shot extrapolation. Early kernel support also favoured RoPE, though FlashAttention-2 now supports ALiBi."
+  runit:
+    - prompt: "With 8 heads, the gentlest ALiBi slope is 1/256. If all content scores are equal, within how many tokens back does that head put 90% of its weight? (round to whole tokens)"
+      code: |
+        import math
+        H = 8
+        for h in range(1, H + 1):
+            m = 2 ** (-8 * h / H)
+            print(f"head {h}: slope {m:.4f}  penalty@100 {-m*100:7.2f}  90% reach ≈ {math.log(10)/m:6.1f} tokens")
+        print(round(math.log(10) / 2 ** -8))
+      answer: 589
+      tolerance: 2
+      explain: "Weights fall as e^(−m·d), so the fraction within D tokens is 1 − e^(−m(D+1)) ≈ 0.9 at D ≈ ln10/m = 2.303 × 256 ≈ 589. The steepest head (m = 1/2) reaches only ~5 tokens."
+changelog:
+  - date: 2026-12-02
+    summary: Merged lesson 5 and the notebook's ALiBi section; corrected the bias-matrix orientation and RoPE 'higher overhead'; updated FlashAttention support; resolved the 'seamless 8K extrapolation' claim; added the reach plot and slope table.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Relative biases](/transformers/position/relative-position-bias/) (Shaw, T5) encode distance, but they are **learned** and **clipped**: beyond the last bucket every distance looks the same, and the biases only reflect patterns seen at the training length. [Sinusoidal](/transformers/position/sinusoidal-pe/) and [learned](/transformers/position/learned-pe/) absolute encodings fail even sooner past the training length. Press et al. asked: what if position were not learned at all?
+
+## The key idea
+
+Penalise attention to distant tokens with a **fixed straight line**:
+
+$$
+e_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_k}}-m_h\,(i-j)\qquad(j\le i)
+$$
+
+No position embeddings are added anywhere. Each head $h$ has its own slope $m_h$, set by formula, never trained. The farther back a key is, the larger the penalty, at every distance, including distances never seen in training.
+
+## How it works
+
+### The bias matrix
+
+For a causal model, only keys at or before the query are allowed, so the penalty grows to the **left** of the diagonal:
+
+```
+          j=1    j=2    j=3    j=4    j=5
+i=1  [     0     -∞     -∞     -∞     -∞ ]
+i=2  [    -m      0     -∞     -∞     -∞ ]
+i=3  [   -2m     -m      0     -∞     -∞ ]
+i=4  [   -3m    -2m     -m      0     -∞ ]
+i=5  [   -4m    -3m    -2m     -m      0 ]
+```
+
+<Callout variant="corrected" title="Which side of the diagonal is penalised" source="Press et al. (2022), Fig. 3">
+My lesson's bias matrix puts the penalties **above** the diagonal (row 1: 0, −m, −2m, …) with zeros below. Above the diagonal are future keys, which the causal mask removes anyway; the penalty must apply to the **past** keys below the diagonal, as shown here.
+</Callout>
+
+<Added>
+**An implementation shortcut.** BLOOM adds $+m_h\cdot j$ (the key's index) instead of $-m_h(i-j)$. For a fixed query row the two differ by the constant $m_h\cdot i$, and softmax ignores a per-row constant, so the weights are identical, and the bias becomes one vector per head that broadcasts over queries.
+</Added>
+
+### Slopes: a spectrum of reach
+
+For $H$ heads (a power of 2), the slopes form a geometric sequence:
+
+$$
+m_h=2^{-8h/H},\qquad h=1,\dots,H
+$$
+
+For 8 heads that is $1/2, 1/4, \dots, 1/256$. If all content scores were equal, the weight on a key $d$ tokens back would fall as $e^{-m_hd}$, and 90% of a head's weight would lie within $D_{90}\approx\ln10/m_h$ tokens:
+
+| Head | Slope $m$ | Penalty at distance 100 | 90% of weight within |
+| --- | --- | --- | --- |
+| 1 | 0.5 | −50 | ~5 tokens |
+| 2 | 0.25 | −25 | ~9 |
+| 3 | 0.125 | −12.5 | ~18 |
+| 4 | 0.0625 | −6.25 | ~37 |
+| 5 | 0.031 | −3.1 | ~74 |
+| 6 | 0.016 | −1.6 | ~147 |
+| 7 | 0.0078 | −0.78 | ~295 |
+| 8 | 0.0039 | −0.39 | ~590 |
+
+Real content scores can override the penalty, but they must outweigh it: to look 1,000 tokens back, the gentlest head needs a content advantage of about 3.9 logits.
+
+<FunctionPlot
+	client:visible
+	title="ALiBi attention weight vs distance (equal content scores)"
+	x={[0, 300]}
+	y={[0, 0.45]}
+	xLabel="distance back (tokens)"
+	yLabel="attention weight"
+	params={[
+		{ id: 'h', label: 'head h (of 8)', min: 1, max: 8, step: 1, value: 3 },
+		{ id: 'N', label: 'context length', min: 50, max: 4000, step: 50, value: 2000 },
+	]}
+	curves={[{ label: 'weight', expr: '(() => { const m = pow(2, -h); if (x > N) return 0; return exp(-m * x) * (1 - exp(-m)) / (1 - exp(-m * (N + 1))); })()' }]}
+	caption="Each head is a soft, exponentially decaying window. Lengthening the context barely changes the curve: the extra distant tokens get almost no weight, which is why ALiBi's perplexity stays stable on long inputs."
+/>
+
+For non-power-of-2 head counts, the paper takes the slopes for the nearest lower power of 2 and adds every other slope from the sequence for twice as many heads. For 12 heads: $1/2,\dots,1/256$, then $0.707, 0.354, 0.177, 0.088$.
+
+```python
+import math, torch
+
+def alibi_slopes(n_heads):
+    def pow2(n):
+        start = 2 ** (-(2 ** -(math.log2(n) - 3)))           # = 2^(-8/n)
+        return [start ** (i + 1) for i in range(n)]
+    if math.log2(n_heads).is_integer():
+        return torch.tensor(pow2(n_heads))
+    c = 2 ** math.floor(math.log2(n_heads))
+    return torch.tensor(pow2(c) + pow2(2 * c)[0::2][: n_heads - c])
+
+def alibi_bias(n, n_heads):
+    pos = torch.arange(n)
+    dist = (pos[:, None] - pos[None, :]).clamp(min=0)         # i - j for past keys, 0 for future
+    return -alibi_slopes(n_heads)[:, None, None] * dist        # (h, n, n); add with the causal mask
+```
+
+### Train short, test long
+
+The paper's headline result: a 1.3B model trained on 1,024-token inputs with ALiBi reached the same perplexity at length 2,048 as a sinusoidal model **trained** on 2,048, while training 11% faster with 11% less memory. Sinusoidal, rotary and T5-bias models' perplexity rose as inputs grew past the training length; ALiBi's stayed flat for thousands of extra tokens. MPT-7B-StoryWriter, fine-tuned at 65K tokens, was run on inputs up to about 84K.
+
+<Callout variant="conflict" title="'Scales seamlessly to 8,000+ tokens without fine-tuning'?">
+My notebook says a model trained on 2,048 tokens "can scale seamlessly to process longer sequences (e.g. 8,000+ tokens) without requiring further fine-tuning"; my lesson is more careful ("degrades more gradually"). The evidence supports a narrower claim: **perplexity** stays stable, because the penalties make distant tokens nearly invisible and the model keeps working on a recent window it knows. That is not the same as **using** the extra context: the steeper heads look back only a few dozen tokens, and retrieving a fact thousands of tokens back is unreliable. Long-context evaluations such as needle-in-a-haystack and RULER test the second ability; perplexity tests the first.
+</Callout>
+
+## A worked example
+
+Head 8 (slope 1/256) in a 2,000-token context, with equal content scores. Weight on a key $d$ tokens back $\propto e^{-d/256}$. The query keeps 90% of its weight in the most recent ~590 tokens, and a token 1,500 back gets $e^{-1500/256}\approx0.003$ of the weight of the newest token. For a fact 1,500 tokens back to win, its key must out-score the recent ones by about 5.9 logits. Head 1 (slope 1/2) is effectively a 5-token local window.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Each head wears glasses of a different strength. Some see only the last few words clearly; others see a few hundred tokens with growing blur. Nobody has to learn how blurry distant words are; the prescription is fixed.
+</TabItem>
+<TabItem label="💾 Cost">
+Zero parameters. The bias is an $O(N^2)$ add per head if materialised, but kernels compute it from indices on the fly (FlashAttention-2 takes the slopes as an argument). At decode time each new query needs one row: the distances to all cached keys.
+</TabItem>
+<TabItem label="🏭 Production">
+- BLOOM (176B), BLOOMZ and MPT (7B/30B) use ALiBi; Baichuan-13B too. LLaMA, Mistral, Qwen, Gemma and Falcon use RoPE.
+- If you need real long-context *use*, plan to fine-tune at the target length and evaluate with retrieval tasks, whatever the encoding.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"What is ALiBi?"** A fixed per-head linear distance penalty on attention logits, no position embeddings. **"Slopes?"** Geometric, $2^{-8h/H}$. **"Why does it extrapolate?"** The penalty is defined for any distance and suppresses far tokens, so nothing unfamiliar reaches the softmax; it extrapolates perplexity, not long-range retrieval.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | ALiBi | [RoPE](/transformers/position/rope/) | T5 bias |
+| --- | --- | --- | --- |
+| Parameters | 0 | 0 | 32 × heads |
+| Where | Bias on logits | Rotates q and k | Bias on logits |
+| Content-dependent position effects | No (same penalty for any tokens) | Yes | No |
+| Perplexity past training length (zero-shot) | Stable | Degrades quickly | Degrades slowly |
+| Long-range retrieval | Weak (soft window) | Good within trained or extended length | Clipped |
+| Extra compute | $O(N^2)$ bias per head (fused) | $O(Nd)$ element-wise rotation | $O(N^2)$ bias per head |
+
+<Callout variant="corrected" title="RoPE does not have higher compute overhead" source="Operation counts">
+My notebook's table rates RoPE's overhead "Higher (requires continuous matrix rotations)" and ALiBi's "Lowest". RoPE applies an element-wise multiply-add to $q$ and $k$, $O(Nd)$ per layer, negligible next to attention's $O(N^2d)$; ALiBi adds $O(N^2)$ bias terms per head. Both are small; neither is a reason to choose.
+</Callout>
+
+<Callout variant="updated" title="FlashAttention supports ALiBi now" source="FlashAttention-2 v2.4 (Dec 2023)">
+My lesson says ALiBi "conflicts with Flash Attention's tiling" because the kernel needs position indices. That was true of early kernels. FlashAttention-2 added native ALiBi in v2.4: the kernel takes one slope per head and computes $-m(i-j)$ from tile indices on the fly, with no materialised bias. Kernel support is no longer a reason to prefer RoPE.
+</Callout>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Judging long context by perplexity">
+ALiBi models can show flat perplexity at 4× the training length while failing to answer questions about the start of the document. Always add a retrieval-style evaluation.
+</Callout>
+
+<Callout variant="gotcha" title="Bidirectional use">
+For encoders, use $-m|i-j|$ (symmetric). The causal recipe with clamped distances silently gives future keys zero penalty if the mask is removed.
+</Callout>

@@ -1,0 +1,199 @@
+---
+title: Batch Normalization
+description: Normalise each feature across the batch, then rescale with learned γ and β. Great for CNNs with big batches; broken for batch size 1, padding and sequence models.
+tags: [normalization, architecture, vision]
+level: intermediate
+prerequisites: [foundations/optimization/vanishing-exploding-gradients]
+related: [foundations/normalization/layer-norm, foundations/normalization/group-instance-norm, foundations/normalization/rmsnorm, foundations/optimization/loss-landscape]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 1
+tldr:
+  - "Every normalization is the same three steps: compute mean and variance over some axes, normalise, rescale with learned γ and add β. They differ only in **which axes**."
+  - "**BatchNorm** computes one mean/variance **per feature (channel), across the batch** (and spatial positions)."
+  - "Training uses batch statistics; inference uses **running averages** (EMA, momentum 0.1 in PyTorch). Forgetting `model.eval()` is a classic bug."
+  - "Pros: much faster, more stable CNN training, higher LRs, a little regularisation from batch noise. Cons: needs batches ≥ ~16, fails at batch 1, corrupted by padding, train/test mismatch — so not used in Transformers."
+  - "Why it works is debated: the original 'internal covariate shift' story is contested; smoothing the loss landscape is a leading explanation."
+key_formulas:
+  - label: Batch normalization (per feature v)
+    tex: '\hat x_{b,v}=\frac{x_{b,v}-\mu_v}{\sqrt{\sigma_v^2+\epsilon}},\qquad y_{b,v}=\gamma_v\hat x_{b,v}+\beta_v'
+quick_gotchas:
+  - "Always call model.eval() for inference; otherwise BatchNorm uses the current batch's statistics."
+  - "With tiny batches (detection, segmentation), BatchNorm statistics are noisy — use GroupNorm."
+  - "Running statistics are a moving average of recent batches, not exact statistics of the whole training set."
+coverage:
+  covered: [definition, motivation, intuition, math, tradeoffs, failure-modes, interview]
+  added: [visual, code, production]
+  thin: []
+sources:
+  - re/Normalization/Chapter_1.md § The problem, § What normalization does, § 1 Batch Normalization, § 6–8
+  - llm_basic/06_llm_architecture_comparision.ipynb § Generation 1 — Batch Normalization, § Why BatchNorm fails for LLMs
+references:
+  - title: Ioffe & Szegedy (2015). Batch Normalization — Accelerating Deep Network Training by Reducing Internal Covariate Shift
+    url: https://arxiv.org/abs/1502.03167
+  - title: Santurkar et al. (2018). How Does Batch Normalization Help Optimization?
+    url: https://arxiv.org/abs/1805.11604
+  - title: PyTorch docs — BatchNorm1d/2d (momentum, running statistics)
+    url: https://pytorch.org/docs/stable/generated/torch.nn.BatchNorm2d.html
+practice:
+  recall:
+    - q: Over which axes does BatchNorm compute its statistics?
+      a: "Per feature (channel): across the batch dimension and, for images or sequences, across all spatial positions or tokens. One mean and variance per channel."
+    - q: Why does BatchNorm have learnable γ and β?
+      a: "Forcing every feature to mean 0, variance 1 would limit what the layer can represent. γ and β let the network choose the scale and shift it actually needs, including undoing the normalisation (γ = σ, β = μ)."
+    - q: How does BatchNorm behave at test time?
+      a: "It uses running mean and variance accumulated during training (an exponential moving average of batch statistics) instead of the current batch's statistics, so the output is deterministic and works for a single example. model.eval() switches to this mode."
+    - q: Why is BatchNorm not used in Transformers?
+      a: "Batch statistics mix unrelated sequences and are corrupted by padding of variable-length inputs; generation runs one token at a time (batch statistics meaningless); and the train/test difference of running statistics is fragile. LayerNorm/RMSNorm normalise each token on its own."
+  grill:
+    - q: "Is 'reducing internal covariate shift' why BatchNorm works?"
+      a: "That was the original motivation, but Santurkar et al. (2018) showed that BatchNorm networks can have as much or more distribution shift, and that its benefit is better explained by a smoother, better-conditioned loss landscape (more predictive gradients, allowing larger learning rates). The mechanism is still debated."
+    - q: Why does BatchNorm act as a regulariser, and why does that weaken with large batches?
+      a: "Each example's normalisation depends on the other examples in its random batch, which injects noise into activations, somewhat like dropout. Bigger batches give more stable statistics and less noise, so less regularisation."
+  breakit:
+    - title: Production predictions change with batch size
+      symptoms: "An image classifier gives a different prediction for the same image depending on which other images are in the request batch; single-image requests are much less accurate than offline evaluation."
+      postmortem: "The serving code never called model.eval(), so BatchNorm normalised each request with the request batch's own statistics — meaningless for a batch of one and dependent on the neighbours otherwise. Fix: model.eval() (and torch.inference_mode()) before serving; add a test that the same input gives the same output across batch compositions."
+      root_cause: BatchNorm left in training mode at inference.
+  runit:
+    - prompt: "A fresh PyTorch BatchNorm layer (momentum 0.1, running mean starting at 0) sees one training batch whose feature mean is 5.0. What is the running mean afterwards?"
+      code: |
+        import numpy as np
+        x = 5.0 + np.linspace(-1, 1, 32)                # batch mean exactly 5
+        running_mean, momentum = 0.0, 0.1               # PyTorch defaults
+        running_mean = (1 - momentum) * running_mean + momentum * x.mean()
+        print("batch mean:", x.mean())
+        print(round(running_mean, 4))
+      answer: 0.5
+      tolerance: 0.01
+      explain: "running = (1 − 0.1) × 0 + 0.1 × 5.0 = 0.5. Running statistics are an exponential moving average of recent batches; they need many steps to reflect the data, and they are not exact whole-dataset statistics."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the normalization chapter and notebook; corrected the running-statistics and internal-covariate-shift claims; added the axes explorer and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import NormAxes from '../../../../components/viz/NormAxes';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Deep networks were hard to train: they needed small learning rates, careful initialisation, and saturating activations could push gradients towards zero. As earlier layers change, the inputs that later layers see keep shifting in scale and offset, so every layer is aiming at a moving target. What was needed was a way to keep activations in a stable, well-scaled range throughout training, regardless of how the weights move.
+
+## The key idea
+
+Every normalization technique does the same three steps:
+
+1. **Compute** a mean $\mu$ and variance $\sigma^2$ over some set of values.
+2. **Normalise:** $\hat x=(x-\mu)/\sqrt{\sigma^2+\epsilon}$.
+3. **Rescale and shift** with learned parameters: $y=\gamma\hat x+\beta$.
+
+The techniques differ only in **which axes** the statistics are computed over, and that one decision decides where each works and where it breaks. BatchNorm's choice: for each feature, use **all the examples in the batch**.
+
+<NormAxes client:visible initial="batch" caption="Click any cell. BatchNorm lights up the same channel in every sample: statistics come from the batch. Switch to the others to compare; GroupNorm's G slider moves between InstanceNorm (G = 6) and LayerNorm (G = 1)." />
+
+## How it works
+
+For activations of shape $[B, V]$ (batch × features):
+
+$$
+\mu_v=\frac1B\sum_{b=1}^{B}x_{b,v},\qquad \sigma_v^2=\frac1B\sum_{b=1}^{B}(x_{b,v}-\mu_v)^2,\qquad y_{b,v}=\gamma_v\frac{x_{b,v}-\mu_v}{\sqrt{\sigma_v^2+\epsilon}}+\beta_v
+$$
+
+For images $[B,C,H,W]$ the statistics for channel $c$ come from all $B\times H\times W$ values; for sequences $[B,N,V]$, from all $B\times N$ positions. $\gamma$ and $\beta$ are vectors with one entry per feature.
+
+**Why γ and β.** Pure normalisation forces every feature to mean 0 and variance 1, which may not be what the task needs. The learned γ and β let the network pick the distribution it wants, even undoing the normalisation entirely ($\gamma=\sigma$, $\beta=\mu$).
+
+### Train vs. test: running statistics
+
+During training, μ and σ² come from the current batch. At test time you may have a single example, so batch statistics are meaningless. BatchNorm therefore keeps **running statistics** during training, an exponential moving average updated every step:
+
+$$
+\mu_{run}\leftarrow(1-m)\,\mu_{run}+m\,\mu_{batch}\qquad(m=0.1\text{ in PyTorch})
+$$
+
+and uses them, frozen, at inference. `model.train()` uses batch statistics and updates the running ones; `model.eval()` uses the frozen running statistics, so the same input always gives the same output.
+
+<Callout variant="corrected" title="Running statistics are a moving average, not whole-dataset statistics" source="PyTorch BatchNorm docs (momentum = 0.1)">
+My notes said the running statistics are "computed over the entire training set". They are an exponential moving average over recent batches, weighted towards the latest ones (with PyTorch's momentum 0.1, roughly the last few dozen batches). They lag behind weight changes, and if the data seen near the end of training differs from the test data, they can be off.
+</Callout>
+
+<Callout variant="gotcha" title="Forgetting model.eval()">
+One of the most common bugs in practice: in training mode, inference uses the current batch's statistics, so predictions depend on which other examples are in the batch, and a batch of one is normalised against itself.
+</Callout>
+
+### Why does it help?
+
+The 2015 paper's title explains it as **reducing internal covariate shift**: keeping each layer's input distribution stable. It works remarkably well in practice: much faster training, tolerance of higher learning rates, less sensitivity to initialisation, and a mild regularising effect, because each example's normalisation depends on the random batch it lands in.
+
+<Callout variant="conflict" title="Why BatchNorm works is still debated">
+My notes give internal covariate shift as *the* explanation. Santurkar et al. (2018) showed that BatchNorm networks can have just as much distribution shift between layers, and argued that the real benefit is a smoother, better-conditioned loss landscape, so gradients are more predictive and larger learning rates are safe. Both stories agree on the practical effects; treat "internal covariate shift" as the original motivation, not a settled mechanism.
+</Callout>
+
+### Where it fails
+
+- **Small batches.** With 2–4 examples per GPU (high-resolution detection and segmentation), batch statistics are noisy and BatchNorm hurts. [GroupNorm](/foundations/normalization/group-instance-norm/) fixes this.
+- **Batch size 1 and autoregressive generation.** No meaningful batch statistics; running averages are only approximations.
+- **Variable-length sequences.** Padding tokens pollute the statistics, and token 5 of one sentence is normalised with token 5 of an unrelated sentence.
+- **Train/test mismatch.** Two modes of behaviour is a permanent source of bugs.
+
+That is why Transformers use per-token [LayerNorm](/foundations/normalization/layer-norm/) or [RMSNorm](/foundations/normalization/rmsnorm/).
+
+## A worked example
+
+A batch of 4 examples, one feature with values $[2,4,6,8]$. Then $\mu=5$, $\sigma^2=5$, $\sigma\approx2.236$, and $\hat x\approx[-1.34,-0.45,0.45,1.34]$. With $\gamma=2,\beta=1$: $y\approx[-1.68,0.11,1.89,3.68]$. Change one example in the batch (8 → 20) and every other example's output changes too, because μ and σ moved. That coupling is both BatchNorm's regularising noise and the reason it cannot serve a batch of one without running statistics.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Backward pass.** Because μ and σ depend on every example in the batch, the gradient of one example's output flows to all inputs in the batch: $\frac{\partial\mathcal L}{\partial x_i}=\frac{\gamma}{\sigma}\Big(g_i-\frac1B\sum_jg_j-\frac{\hat x_i}{B}\sum_jg_j\hat x_j\Big)$ with $g_i=\partial\mathcal L/\partial y_i$. The gradient has its batch mean and its component along $\hat x$ removed.
+
+**Scale invariance.** The output does not change if the preceding weights are multiplied by a constant, which is one reason BatchNorm networks tolerate larger learning rates.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Grading on a curve: each student's score is judged relative to the class average and spread. It keeps grades comparable across tests of different difficulty, but a student's grade depends on who else sat the exam, and a class of one cannot be curved at all.
+</TabItem>
+<TabItem label="🏭 Production">
+- CNNs (ResNet and friends) with batch ≥ 16 per GPU: BatchNorm. Use **SyncBatchNorm** across GPUs when per-GPU batches are small.
+- Fine-tuning a BatchNorm CNN on small batches: freeze the BN statistics (keep the layers in eval mode).
+- Detection/segmentation with tiny batches: GroupNorm. Transformers: LayerNorm or RMSNorm.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"BatchNorm behaves differently at train and test time — why, and what can go wrong?"** Training uses the current batch's statistics; inference uses running averages collected during training. Forget `model.eval()` and inference uses batch statistics: garbage for a batch of one, and outputs that depend on the other requests. If the test distribution differs from the end of training, running statistics can be stale.
+
+**"Why not in Transformers?"** Variable lengths and padding corrupt batch statistics, generation is batch-of-one per token, and the train/test split in behaviour is fragile. LayerNorm normalises each token by itself.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+bn = torch.nn.BatchNorm1d(1, affine=True)
+with torch.no_grad():
+    bn.weight.fill_(2.0); bn.bias.fill_(1.0)
+x = torch.tensor([[2.0], [4.0], [6.0], [8.0]])
+bn.train()
+print(bn(x).squeeze().round(decimals=2))          # uses this batch's mean/var
+print(bn.running_mean.item(), bn.running_var.item())
+bn.eval()
+print(bn(x).squeeze().round(decimals=2))          # uses running stats: very different early in training
+```
+
+Expected output: training mode gives `[-1.68, 0.11, 1.89, 3.68]`; the running mean is `0.5` and running variance `1.5667` after one step (momentum 0.1, unbiased variance 6.67); eval mode uses those and gives very different numbers.
+
+## Trade-offs and comparisons
+
+| | BatchNorm | LayerNorm | GroupNorm |
+| --- | --- | --- | --- |
+| Statistics over | Batch (+ spatial), per channel | Features, per token / sample | Channel groups + spatial, per sample |
+| Depends on batch | Yes | No | No |
+| Works at batch 1 | Only with running stats | Yes | Yes |
+| Train ≠ test | Yes | No | No |
+| Best for | CNNs, large batches | Transformers | Small-batch vision |

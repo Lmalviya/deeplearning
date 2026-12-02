@@ -1,0 +1,154 @@
+---
+title: Loss Landscape Pathologies
+description: Saddle points, plateaus and ill-conditioned ravines — why a stuck or zig-zagging loss is not always a learning-rate or gradient-size problem, and which optimizer features help.
+tags: [optimization, training, debugging]
+level: intermediate
+prerequisites: [foundations/optimization/sgd-and-momentum, foundations/optimization/adam]
+related: [foundations/optimization/batch-size-scaling, foundations/normalization/batch-norm]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 9
+tldr:
+  - "**Saddle point**: flat (zero gradient) but with a way down in some direction. Gradient descent crawls near it; in high dimensions saddles are far more common than bad local minima."
+  - "**Plateau**: a long flat stretch mid-training. It can be a saddle region, not convergence."
+  - "**Ill-conditioning**: a long narrow ravine (curvatures differ by a large factor κ). One LR is too big across and too small along: zig-zag."
+  - "Fixes: momentum (escapes saddles, damps zig-zag), adaptive per-parameter scaling (axis-aligned ill-conditioning), normalisation layers (reshape the landscape), a little noise (small batches)."
+  - "Test before declaring convergence: a short burst of higher LR or momentum. If the loss moves again, it was a saddle."
+key_formulas:
+  - label: Condition number of a quadratic bowl
+    tex: '\kappa=\frac{\lambda_{max}(H)}{\lambda_{min}(H)}'
+quick_gotchas:
+  - "Do not stop a run on the first long plateau without testing whether it is a saddle."
+  - "Zig-zagging without divergence points to ill-conditioning, not a broken model."
+coverage:
+  covered: [definition, intuition, failure-modes, tradeoffs]
+  added: [math, visual, interview, production]
+  thin: [code]
+sources:
+  - Issues_and_Debugging/01_optimization.md § A7 Loss landscape pathologies
+  - re/Optimizer/Chapter_1.md § 2 (oscillation in ravines)
+references:
+  - title: Dauphin et al. (2014). Identifying and attacking the saddle point problem in high-dimensional non-convex optimization
+    url: https://arxiv.org/abs/1406.2572
+  - title: Li et al. (2018). Visualizing the Loss Landscape of Neural Nets
+    url: https://arxiv.org/abs/1712.09913
+  - title: Santurkar et al. (2018). How Does Batch Normalization Help Optimization?
+    url: https://arxiv.org/abs/1805.11604
+practice:
+  recall:
+    - q: What is a saddle point and why does gradient descent slow down near one?
+      a: "A point where the gradient is zero but the surface curves up in some directions and down in others. Near it the gradient is tiny in every direction, so plain gradient descent crawls even though a way down exists."
+    - q: What is ill-conditioning, and how does it show up in training?
+      a: "The loss curves much more steeply in some directions than others (large condition number κ). One learning rate is too big for the steep direction and too small for the shallow one, so the loss zig-zags step to step without diverging, and progress is slow."
+    - q: Which optimizer features help with saddles and with ill-conditioning?
+      a: "Saddles: momentum (accumulates small consistent gradients) and some noise (small batches). Ill-conditioning: momentum (damps oscillation), adaptive per-parameter scaling (Adam/RMSProp, for axis-aligned curvature), and normalisation layers that reshape the landscape."
+  grill:
+    - q: In high-dimensional networks, should you worry more about bad local minima or saddle points?
+      a: "Saddle points. For a random critical point to be a minimum, curvature must be positive in every one of millions of directions, which is unlikely unless the loss is already low. Most high-loss critical points are saddles (Dauphin et al., 2014), and the minima that SGD finds tend to have similar loss."
+  breakit:
+    - title: Training 'converged' at a mediocre loss
+      symptoms: "Loss fell quickly, then sat flat for 15,000 steps with a small, non-zero gradient norm. The run was stopped and the model shipped. A colleague later resumed the checkpoint with momentum 0.95 and the loss dropped another 15%."
+      postmortem: "The flat stretch was a saddle region, not convergence. Plain small steps crawled along a direction with tiny curvature; extra momentum accumulated that weak but consistent gradient and escaped. Before declaring convergence, try a short burst of higher LR or momentum and see if the loss moves."
+      root_cause: A saddle-point plateau mistaken for convergence.
+changelog:
+  - date: 2026-12-02
+    summary: Page created from debugging section A7 and the ravine discussion in the optimizer chapter; added the optimizer race on all three surfaces, condition-number maths and high-dimensional saddle facts.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import OptimizerRace from '../../../../components/viz/OptimizerRace';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Not every "stuck" loss is a learning-rate or gradient-size problem. The **shape** of the loss surface can slow optimisation down on its own, and its symptoms are easy to misread as convergence or as a broken model.
+
+## The key idea
+
+Three shapes cause most trouble:
+
+- **Saddle points:** flat, and locally optimal-looking in some directions, while a way down still exists in others. First-order methods crawl near them.
+- **Plateaus:** long flat stretches, often around saddles.
+- **Ill-conditioning:** a long narrow ravine, steep across and nearly flat along. A single learning rate is simultaneously too big for one direction and too small for the other.
+
+Each has a different fix, so the first job is telling them apart.
+
+## How it works
+
+### Saddle points and plateaus
+
+At a saddle the gradient is zero, but the curvature is positive in some directions and negative in others. Near it, the gradient is tiny everywhere, so plain gradient descent takes tiny steps for a long time before the descent direction finally takes over.
+
+<Added>
+In high dimensions saddles are the common case. For a critical point to be a true local minimum, the curvature must be positive in *every* direction; with millions of directions that is unlikely unless the loss is already low. Dauphin et al. (2014) showed that most high-loss critical points in neural networks are saddles, and that the local minima gradient descent finds tend to have similar, low loss. So "stuck in a bad local minimum" is usually the wrong diagnosis; "slowed by a saddle" is the right worry.
+</Added>
+
+### Ill-conditioning
+
+Near a minimum the loss looks like a bowl $\tfrac12\theta^\top H\theta$. The ratio of its steepest to shallowest curvature is the **condition number** $\kappa=\lambda_{max}/\lambda_{min}$. Gradient descent must keep its learning rate below $2/\lambda_{max}$ to stay stable in the steep direction, which makes progress in the shallow direction about $\kappa$ times slower. Large κ shows up as a "twitchy" zig-zagging loss that neither diverges nor improves quickly.
+
+Try all three shapes below. On the ravine SGD zig-zags and crawls; on the saddle it sits on the ridge for dozens of steps; on the curved valley it barely moves.
+
+<OptimizerRace
+	client:visible
+	surface="saddle"
+	optimizers={['sgd', 'momentum', 'adam']}
+	caption="Switch surfaces with the chips. Momentum helps on all three; Adam's per-coordinate scaling is especially strong on the axis-aligned ravine and the saddle, where it turns a tiny gradient into a full-size step."
+/>
+
+### Telling them apart and fixing them
+
+<Mermaid
+	client:visible
+	caption="From my debugging notes."
+	chart={`flowchart TD
+    A["Long unusual plateau<br/>or zig-zagging loss"] --> B{"Gradient norm near zero<br/>but not shrinking further?"}
+    B -- Yes --> C["Likely saddle point:<br/>add or raise momentum,<br/>or a little noise"]
+    B -- "No, oscillating,<br/>not near zero" --> D["Likely ill-conditioning:<br/>adaptive optimizer,<br/>per-layer LR, normalisation"]`}
+/>
+
+**Confirming experiments.** For a suspected saddle, add (or increase) momentum and see whether the plateau gets shorter. For suspected ill-conditioning, switch from a single global learning rate to an adaptive method (Adam-family) and see whether the zig-zag smooths out.
+
+**Fixes.**
+
+- **Saddles:** momentum-based optimizers; mild noise, which is part of why smaller batches can help ([batch size](/foundations/optimization/batch-size-scaling/)).
+- **Ill-conditioning:** momentum, adaptive optimizers ([Adam](/foundations/optimization/adam/)), per-layer learning rates, and normalisation layers, which reshape the effective landscape into something better conditioned ([batch norm](/foundations/normalization/batch-norm/)).
+
+<Callout variant="gotcha" title="A plateau is not proof of convergence">
+A long flat stretch is often read as "the model has converged" or "the data has no more signal". Before stopping, try a short burst of higher LR or momentum. If the loss moves again, it was a saddle region.
+</Callout>
+
+## A worked example
+
+A quadratic ravine with curvatures 1 and 100, so κ = 100. Plain gradient descent needs $\eta<2/100=0.02$ to stay stable. With $\eta=0.019$ the shallow direction shrinks by a factor of $0.981$ per step: about 120 steps to reduce it 10×. Heavy-ball momentum with tuned settings shrinks it by about $(\sqrt\kappa-1)/(\sqrt\kappa+1)=0.82$ per step: about 12 steps. In the optimizer race (ravine surface), after 150 steps SGD is still at a loss gap of ≈ 3×10⁻², momentum at ≈ 2×10⁻⁶.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+Near a critical point, $\mathcal L(\theta^*+\delta)\approx\mathcal L(\theta^*)+\tfrac12\delta^\top H\delta$. The eigenvalues of the Hessian $H$ classify it: all positive → minimum; mixed signs → saddle; some near zero → plateau-like flat directions. Gradient descent along eigenvector $i$ multiplies the error by $(1-\eta\lambda_i)$ per step, so negative-curvature directions grow (escape) at rate $1+\eta|\lambda_i|$, slowly when $|\lambda_i|$ is small.
+</TabItem>
+<TabItem label="🧠 Intuition">
+A saddle is a mountain pass: flat on top, but downhill on both sides of the path. Standing exactly on the ridge, you barely feel the slope. A ravine is a long narrow gorge: you keep bumping into the walls instead of walking along the floor.
+</TabItem>
+<TabItem label="🏭 Production">
+In large Transformer training, normalisation, residual connections, AdamW and warmup largely remove the worst of these effects. Plateaus still appear (for example before a capability "clicks"), so long runs are judged on many thousands of steps, not a single flat stretch.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Your loss plateaued. Converged?"** Not necessarily: check whether the gradient norm is small but stuck, which suggests a saddle region. Try a short burst of higher LR or momentum; if the loss moves, it was not converged. If the loss zig-zags instead, suspect ill-conditioning and use an adaptive optimizer or normalisation.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| Pathology | Signature | Best first fix |
+| --- | --- | --- |
+| Saddle / plateau | Long flat stretch, small non-zero gradient norm | More momentum, short LR burst |
+| Ill-conditioning | Zig-zag, no divergence, slow progress | Adaptive optimizer, normalisation |
+| Too-high LR | Spikes, divergence | Lower LR, warmup |
+| True convergence | Flat loss that does not move under LR/momentum bursts | Stop, or decay LR |

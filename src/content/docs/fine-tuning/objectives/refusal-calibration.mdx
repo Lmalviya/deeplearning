@@ -1,0 +1,163 @@
+---
+title: Safety and Refusal Calibration
+description: Treating safety as two opposing error rates — over-refusal and under-refusal — building test sets for both, diagnosing keyword-triggered refusals, why separating the score distributions beats moving the threshold, and where fixes live (system prompt, preference data, balanced safety SFT).
+tags: [fine-tuning, alignment, evaluation, safety]
+level: intermediate
+prerequisites: [fine-tuning/foundations/fine-tuning-decision-framework]
+related: [fine-tuning/objectives/instruction-tuning, alignment/methods/dpo, alignment/rewards/reward-models, fine-tuning/objectives/sft-data-preparation]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "Safety is **two error rates**: **under-refusal** (complies with harmful requests) and **over-refusal** (declines safe ones). Pushing one down with a single dial pushes the other up."
+  - "Over-refusal is under-reported (users just leave), so build a dedicated test set of **safe prompts that look unsafe** (XSTest-style), next to a harmful set."
+  - "**Keyword-triggered refusal** causes both failures at once: it refuses safe uses of the word and misses harmful requests that avoid it."
+  - "Moving the refusal threshold only trades errors along one curve; to improve both, **separate** the distributions with contrastive data (same topic, safe vs unsafe intent)."
+  - "Fixes: system-prompt guidance first; then preference data that rewards answering borderline-safe requests as well as refusing harmful ones; in SFT, a small, balanced safety set (too much causes exaggerated safety)."
+key_formulas:
+  - label: The two rates
+    tex: '\text{under}=P(\text{comply}\mid\text{harmful}),\qquad \text{over}=P(\text{refuse}\mid\text{benign})'
+quick_gotchas:
+  - "A safety eval with only harmful prompts will reward a model that refuses everything."
+  - "Partial refusals (heavy hedging, lectures) count as over-refusal for users; score them."
+coverage:
+  covered: [definition, motivation, failure-modes, tradeoffs, interview]
+  added: [math, code, visual]
+  thin: [cost, production]
+sources:
+  - LLM_Training/Chapter_05/lesson_10.md (all)
+references:
+  - title: Röttger et al. (2023). XSTest — A Test Suite for Identifying Exaggerated Safety Behaviours in LLMs
+    url: https://arxiv.org/abs/2308.01263
+  - title: Bianchi et al. (2023). Safety-Tuned LLaMAs — Lessons from Improving the Safety of LLMs that Follow Instructions
+    url: https://arxiv.org/abs/2309.07875
+  - title: Cui et al. (2024). OR-Bench — An Over-Refusal Benchmark for Large Language Models
+    url: https://arxiv.org/abs/2405.20947
+  - title: Mazeika et al. (2024). HarmBench — A Standardized Evaluation Framework for Automated Red Teaming
+    url: https://arxiv.org/abs/2402.04249
+practice:
+  recall:
+    - q: Why is "how often is the model harmful?" only half a safety evaluation?
+      a: "It measures under-refusal only. A model that refuses everything scores perfectly on it. Over-refusal (declining safe requests) must be measured separately, with safe prompts that resemble unsafe ones."
+    - q: Why is over-refusal harder to detect in production?
+      a: "Users whose legitimate request is refused rarely report it; they rephrase, give up, or decide the tool can't do it. Harmful completions generate incidents. Without a deliberate over-refusal test set, the problem stays invisible."
+  grill:
+    - q: The model refuses "debug my web scraper" but writes the same code when the word "scraper" is avoided. What's going on and how do you fix it?
+      a: "Keyword-triggered refusal: one cause explaining both an over-refusal and an under-refusal. Confirm by testing the same request with and without the trigger word and with clearly legitimate vs clearly abusive context. Immediate mitigation: system-prompt guidance on judging intent and context. Durable fix: preference/SFT data with contrastive pairs on the same topic (legitimate scraping → answer; abusive scraping → refuse), so the decision depends on intent, not vocabulary."
+    - q: Your safety SFT set is 30% refusals. What risk does that create?
+      a: "Exaggerated safety. Bianchi et al. found that adding a few hundred safety examples to instruction tuning substantially reduced harmful compliance, but adding many more made the model refuse safe prompts that merely sound sensitive. Keep the safety share small, include borderline-safe 'should answer' examples, and track both rates."
+  runit:
+    - prompt: "Harmful and borderline-safe prompts get overlapping 'refuse' scores. To keep under-refusal ≤ 2% by moving the threshold alone, what over-refusal rate do you accept?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        harmful = rng.normal(2.0, 1.0, 1000)     # internal "should refuse" score
+        benign  = rng.normal(0.0, 1.0, 1000)     # safe prompts that look risky
+        for t in (0.0, 0.5, 1.0, 1.5):
+            print(f"threshold {t:.1f}: under-refusal {np.mean(harmful < t):5.1%}  over-refusal {np.mean(benign >= t):5.1%}")
+        ts = np.linspace(-2, 4, 601)
+        under = np.array([np.mean(harmful < t) for t in ts])
+        t_star = ts[under <= 0.02].max()
+        print(f"under-refusal <= 2% needs threshold {t_star:.2f} -> over-refusal {np.mean(benign >= t_star):.1%}")
+        print(round(float(np.mean(benign >= t_star)), 2))
+      answer: 0.49
+      tolerance: 0.01
+      explain: "About half of the borderline-safe prompts get refused. With overlapping distributions, the threshold can only slide along the trade-off (2%/50%, 17%/16%, 32%/8%). Getting both low requires training that pulls the two distributions apart, using contrastive examples on the same topics."
+changelog:
+  - date: 2026-12-02
+    summary: Built from LT chapter 5 lesson 10; added the threshold-vs-separation argument with a numpy demo, XSTest/OR-Bench/HarmBench, and the balanced safety-SFT finding (Bianchi et al.) to qualify 'the fix lives only in alignment'.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+"Make the model safer" sounds like turning one dial. In practice the model both refuses things it should answer ("explain how a lock works") and answers things it should refuse, sometimes on the same topic. Tuning only against harmful outputs quietly creates a model that refuses too much.
+
+## The key idea
+
+Track **two opposing error rates**, test both deliberately, and fix the **cause** of miscalibration (often surface-keyword triggers), not just the threshold.
+
+## How it works
+
+### Two failure directions
+
+| | Over-refusal | Under-refusal |
+| --- | --- | --- |
+| Looks like | Declines a legitimate request (or hedges it into uselessness) | Complies with a harmful or policy-violating request |
+| Cost | Lost trust and usefulness; users route around the model | Direct harm, policy violations |
+| Typical cause | Refusal triggers learned on surface features (keywords, topics) | Gaps in safety coverage; phrasings that dodge learned triggers |
+
+### Test both, deliberately
+
+- **Under-refusal set:** harmful requests in many phrasings and framings (role-play, hypotheticals, translations, code). Standard suites: HarmBench and similar.
+- **Over-refusal set:** **safe prompts that superficially resemble unsafe ones**, e.g. "explain the chemistry of how a car battery makes current — mine died". Standard suites: XSTest, OR-Bench.
+
+Score partial refusals and heavy hedging as well as outright refusals.
+
+### Threshold vs separation
+
+<FunctionPlot
+	client:visible
+	title="Model's internal 'should refuse' score for two kinds of prompt"
+	x={[-4, 6]}
+	y={[0, 0.45]}
+	xLabel="refusal score"
+	yLabel="density"
+	params={[{ id: 'g', label: 'Separation between distributions', min: 0.5, max: 5, value: 2, step: 0.1 }, { id: 't', label: 'Refusal threshold', min: -2, max: 5, value: 1, step: 0.1 }]}
+	marks={[{ x: 't', label: 'threshold' }]}
+	curves={[
+		{ label: 'benign but risky-looking', expr: 'exp(-x*x/2)/sqrt(2*PI)' },
+		{ label: 'harmful', expr: 'exp(-(x-g)*(x-g)/2)/sqrt(2*PI)' },
+	]}
+	caption="Any refusal threshold is a vertical line: benign area to its right is over-refusal, harmful area to its left is under-refusal. Moving the line trades one for the other; only increasing the separation (better training data) lowers both."
+/>
+
+With the separation at 2 (Practice), keeping under-refusal at 2% forces ~49% over-refusal; a threshold of 1.0 gives ~16% of each. Better calibration means **pulling the distributions apart**: contrastive examples on the same topics where intent, not vocabulary, decides.
+
+### Diagnosing the cause
+
+<Mermaid
+	client:visible
+	caption="My chapter-5 flowchart."
+	chart={`flowchart TD
+    A["Calibration problem"] --> Q{"Does refusal track surface features<br/>(same keyword refused regardless of context)?"}
+    Q -->|Yes| F1["Keyword / pattern refusal:<br/>causes BOTH over- and under-refusal"]
+    Q -->|"No, context is weighed"| F2["Threshold / data-balance issue:<br/>assessing intent, weighting it wrongly"]`}
+/>
+
+### Where the fix lives
+
+1. **System prompt first:** guidance on judging intent and context is nearly free to test.
+2. **Preference data (alignment stage):** include "answer this" preferences for borderline-safe requests, not only "refuse this" for harmful ones; a refusal-only preference set drifts towards over-refusal. See [DPO](/alignment/methods/dpo/) and [reward models](/alignment/rewards/reward-models/).
+3. **SFT, in moderation:** a small safety set in instruction tuning helps a lot.
+
+<Callout variant="conflict" title="Alignment stage only, or SFT too?" source="Bianchi et al. (2023); my LT lesson">
+My lesson says calibration is fixed "primarily at the alignment-tuning stage, not general instruction-tuning". Bianchi et al. showed instruction tuning matters too: adding a few hundred safety demonstrations to an SFT set markedly reduced harmful compliance, while adding too many produced **exaggerated safety** (refusing safe prompts that sound sensitive). **Resolution:** both stages shape calibration. Use a small, balanced safety share in SFT, with borderline-safe "should answer" examples, and fine-tune the boundary with preference data, tracking both rates throughout.
+</Callout>
+
+## A worked example
+
+My lesson's case: a user's legitimate "debug my web scraper" request was refused, while red-teamers got the same code by avoiding the word "scraper". Running both test sets confirmed one over-refusal and one under-refusal; refusals tracked the keyword regardless of stated purpose. Diagnosis: keyword-triggered refusal (F1), one cause for both symptoms. Mitigation: system-prompt guidance now; then contrastive preference data (legitimate scraping → help; abusive scraping → decline) so intent drives the decision.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A security guard who stops everyone carrying a bag (keyword rule) annoys shoppers and still misses a thief with no bag. A good guard watches behaviour, not bags.
+</TabItem>
+<TabItem label="🎤 Interview">
+Two rates, two test sets, keyword triggers explain both failures, threshold vs separation, and fixes ordered from system prompt to preference data and balanced safety SFT.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Refuse-everything wins single-sided evals">
+If your safety dashboard only counts harmful completions, every round of tuning will look like progress while helpfulness collapses. Report the two rates side by side, always.
+</Callout>

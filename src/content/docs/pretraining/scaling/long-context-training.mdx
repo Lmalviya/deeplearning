@@ -1,0 +1,159 @@
+---
+title: Long-Context Training
+description: How models learn to use long inputs — pretrain short, then extend in stages with RoPE scaling and a long-document data mix; diagnosing length mismatch; the cost of long sequences; and evaluating effective (not advertised) context.
+tags: [pretraining, long-context, data]
+level: advanced
+prerequisites: [transformers/position/rope-extensions, pretraining/objectives/causal-language-modeling]
+related: [transformers/efficient-attention/flash-attention, transformers/long-context-attention/sliding-window-attention, pretraining/systems/distributed-training]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+tldr:
+  - "A model only handles the lengths it was trained on. Most compute goes to short sequences; a final **context-extension phase** trains at longer lengths."
+  - "Recipe: scale RoPE (larger base or YaRN-style), continue training on a mix that **upsamples genuinely long documents** while keeping the short-data quality, often in stages (LLaMA-3.1: 8K → 128K in six stages, ~800B tokens)."
+  - "Small budgets work: ~1–5B tokens of well-mixed data extended LLaMA-2-7B to 128K (Fu et al. 2024). Packing short documents to long rows teaches nothing about long range."
+  - "Diagnose length mismatch by bucketing eval inputs by length: a cliff near the training length is a data/position problem, not 'long documents are harder'."
+  - "Judge with retrieval-style tests at several depths (NIAH, RULER); perplexity and the advertised window overstate usable context."
+key_formulas:
+  - label: Attention share of a layer's FLOPs
+    tex: '\frac{4N^2d}{4N^2d+24Nd^2}=\frac{N}{N+6d}'
+quick_gotchas:
+  - "Long-context fine-tuning on packed short documents leaves long-range retrieval untrained."
+  - "Extending context can hurt short-input quality; mix short data back in and evaluate both."
+  - "Lost in the middle: information in the middle of long inputs is used worst."
+coverage:
+  covered: [motivation, failure-modes, interview]
+  added: [definition, math, visual, code, cost, tradeoffs, production]
+  thin: []
+sources:
+  - LLM_Training/01_PreTraining/lesson_05.md § 1 Why you can't just increase context, § 7 The data side (archived after the RoPE-extensions merge)
+  - Issues_and_Debugging/02_data.md § B7 Sequence length mismatch
+references:
+  - title: Fu et al. (2024). Data Engineering for Scaling Language Models to 128K Context
+    url: https://arxiv.org/abs/2402.10171
+  - title: Xiong et al. (2023). Effective Long-Context Scaling of Foundation Models
+    url: https://arxiv.org/abs/2309.16039
+  - title: Meta (2024). The Llama 3 Herd of Models (§3.4.2 long-context pretraining)
+    url: https://arxiv.org/abs/2407.21783
+  - title: Liu et al. (2023). Lost in the Middle — How Language Models Use Long Contexts
+    url: https://arxiv.org/abs/2307.03172
+  - title: Hsieh et al. (2024). RULER — What's the Real Context Size of Your Long-Context Language Models?
+    url: https://arxiv.org/abs/2404.06654
+practice:
+  recall:
+    - q: Why not train at the full long context from the start?
+      a: "Attention cost grows with the square of sequence length and most useful learning happens at short range; spending all of pretraining at 128K would be far more expensive for little benefit. So models pretrain at 4–8K and add a shorter context-extension phase."
+    - q: What does a context-extension phase consist of?
+      a: "Adjust positions (raise the RoPE base or apply YaRN/PI-style scaling), then continue training at the longer length on a data mix that upsamples truly long documents (books, code repositories, long papers) while keeping the overall domain balance, often growing the length in stages, and evaluating long-range retrieval throughout."
+    - q: How do you diagnose a length mismatch?
+      a: "Bucket evaluation inputs by length and compute the metric per bucket. A sharp drop beginning near the training set's typical or maximum length indicates the model never saw that regime (fix the data or the position scaling); a smooth decline across all lengths suggests genuine difficulty."
+  grill:
+    - q: A model fine-tuned at 64K has good long-document perplexity but fails needle tests beyond 16K. What happened?
+      a: "Most likely the long-context data had no long-range dependencies (packed short documents, or long documents whose tokens mostly depend on nearby text), so the model learned to accept long inputs without learning to retrieve from far away. Fix the data (genuine long documents, synthetic retrieval/multi-hop tasks), use document masking for packed rows, and track NIAH/RULER at several depths."
+    - q: What fraction of compute is attention at 128K tokens for a d = 4,096 model?
+      a: "Per layer, scores and mixing cost about 4N²d FLOPs vs 24Nd² for the matmuls, so the share is N/(N + 6d) = 131,072 / (131,072 + 24,576) ≈ 84%. At 8K it is 25%. Long-context phases are attention-dominated, so FlashAttention and sequence/context parallelism matter."
+  runit:
+    - prompt: "Share of a Transformer layer's FLOPs spent in attention (N/(N + 6d)) for d = 4,096 at N = 131,072? (2 decimals)"
+      code: |
+        d = 4096
+        for N in (4096, 8192, 32768, 131072, 1_048_576):
+            print(f"N={N:>9,}: attention share {N / (N + 6 * d):.2f}")
+        print(round(131072 / (131072 + 6 * 4096), 2))
+      answer: 0.84
+      tolerance: 0.01
+      explain: "At 8K the quadratic part is a quarter of the work; at 128K it is 84%, and at 1M tokens 98%. Long-context training is dominated by attention."
+changelog:
+  - date: 2026-12-02
+    summary: Built from LT lesson 5 (§1, §7) and debugging §B7; added staged extension (LLaMA-3.1), the 1–5B-token result, lost-in-the-middle, attention-share arithmetic and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A model trained on 4,096-token sequences has only ever seen relative offsets up to 4,096. Give it 32K tokens and its attention meets [position angles it never saw](/transformers/position/rope/) and a length regime it was never optimised for: quality degrades, often sharply. My debugging notes add the second half: even with suitable positions, a model trained mostly on short inputs underperforms on long ones simply because it never practised them.
+
+## The key idea
+
+Spend most compute on short sequences (cheap, where most learning happens), then run a **context-extension phase**: adapt the position encoding and continue training at longer lengths on data whose long-range structure is real. Then **verify** that the model uses the extra context.
+
+## How it works
+
+<Mermaid
+	client:visible
+	caption="A typical pipeline (my LLM-training notes, lesson 5 §7, extended with published recipes)."
+	chart={`flowchart LR
+    A["Pretrain at 4–8K<br/>(most tokens)"] --> B["Scale positions<br/>(raise RoPE base / YaRN)"]
+    B --> C["Continue training on a long mix:<br/>upsampled books, repos, papers,<br/>plus short data to keep quality"]
+    C --> D["Grow length in stages<br/>8K → 32K → 128K"]
+    D --> E["Evaluate: NIAH / RULER at depths,<br/>short-task regressions"]`}
+/>
+
+**1. Positions.** Raise the RoPE base or use a [scaling method](/transformers/position/rope-extensions/) (PI, YaRN, LLaMA-3.1's by-parts rule) so the new length maps to familiar angles.
+
+**2. Data.** The most common mistake is training on *long rows* rather than *long documents*. Short documents packed into a 128K row contain no 100K-token dependencies; neither do long documents whose tokens depend mostly on nearby text. Fu et al. (2024) found that:
+- 1–5B tokens of continued pretraining sufficed to extend LLaMA-2-7B to 128K with strong needle retrieval;
+- upsampling long documents **within each source** (keeping the domain mix) worked better than simply over-representing sources that happen to be long (e.g. only books).
+
+**3. Stages.** LLaMA-3.1 grew the context from 8K to 128K in **six stages** over about 800B tokens, moving to the next stage only when short-context performance had recovered and needle tests passed at the current length.
+
+**4. Systems.** Longer sequences make attention dominate compute and activations dominate memory: [FlashAttention](/transformers/efficient-attention/flash-attention/), activation checkpointing and **context/sequence parallelism** (splitting one sequence across GPUs, e.g. ring attention) become necessary.
+
+<Calculator
+	client:visible
+	title="How much of a layer is attention?"
+	inputs={[
+		{ id: 'N', label: 'Training sequence length', min: 512, max: 1048576, value: 131072, log: true },
+		{ id: 'd', label: 'Model width d', min: 512, max: 16384, value: 4096, log: true },
+	]}
+	outputs={[
+		{ label: 'Attention share N/(N+6d)', expr: 'N/(N + 6*d)', format: 'pct', main: true },
+		{ label: 'Attention FLOPs per layer per sequence (4N²d)', expr: '4*N*N*d', format: 'flops' },
+	]}
+	caption="At 8K tokens attention is a quarter of the work; at 128K, 84%. Long-context phases are attention-bound."
+/>
+
+## A worked example: diagnosing a length problem
+
+My debugging notes' confirming experiment: **bucket the evaluation set by input length** (0–2K, 2–4K, 4–8K, …) and plot the metric per bucket.
+
+- A **sharp cliff** near the training set's typical or maximum length → length mismatch (data) or position extrapolation (if exactly at the trained maximum). Fix: include longer sequences in training (even a few), chunk long inputs to the trained range, or extend positions.
+- A **smooth decline** across all lengths → longer inputs are genuinely harder (more distractors, more reasoning), not a training-regime gap.
+
+**Misdiagnosis trap:** "long documents are just harder" is often a fixable data-composition problem.
+
+<Added>
+**Where in the context matters too.** Liu et al. (2023) found accuracy is highest when the relevant information is at the start or end of the context and lowest in the **middle** ("lost in the middle"). Evaluate at several insertion depths, not only the end.
+</Added>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A student who has only ever read short articles can be given a novel, but needs practice on novels, not on short articles stapled together, before they can answer "what happened to the character introduced in chapter 2?"
+</TabItem>
+<TabItem label="💾 Cost">
+Per token, long sequences cost more (attention share grows as $N/(N+6d)$), and activation memory grows with $N$. Extension phases are short in tokens but expensive per token.
+</TabItem>
+<TabItem label="🏭 Production">
+Report the **effective** context (RULER-style score above a threshold), not just the window. Many models advertised at 128K are reliable only at a fraction of it on multi-needle and reasoning tasks.
+</TabItem>
+<TabItem label="🎤 Interview">
+"How would you extend a model to 128K?" → position scaling + continued training on upsampled genuinely long documents (keeping the domain mix and some short data), staged lengths, systems (FlashAttention, context parallelism), evaluation with RULER/NIAH at multiple depths plus short-task regression checks.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Short-task regressions">
+A long-only extension mix can degrade short-context benchmarks. Keep short data in the mix and track both.
+</Callout>
+
+<Callout variant="gotcha" title="Perplexity as the only metric">
+Long-document perplexity is dominated by locally predictable tokens; it improves even when long-range use does not. Always add retrieval and long-reasoning evaluations.
+</Callout>

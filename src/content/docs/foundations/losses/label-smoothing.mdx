@@ -18,13 +18,13 @@ tldr:
   - "`nn.CrossEntropyLoss(label_smoothing=0.1)` uses the ε/C convention (true class gets 1 − ε + ε/C)."
 key_formulas:
   - label: Smoothed target (PyTorch / Szegedy convention)
-    tex: q_c=(1-\varepsilon)\,\mathbb 1[c=y]+\frac{\varepsilon}{C}
+    tex: 'q_c=(1-\varepsilon)\,\mathbb 1[c=y]+\frac{\varepsilon}{C}'
   - label: Smoothed loss
-    tex: \mathcal L_{LS}=(1-\varepsilon)\,\mathrm{CE}(y,p)+\varepsilon\,\mathrm{CE}(u,p),\quad u=\text{uniform}
+    tex: '\mathcal L_{LS}=(1-\varepsilon)\,\mathrm{CE}(y,p)+\varepsilon\,\mathrm{CE}(u,p),\quad u=\text{uniform}'
 quick_gotchas:
-  - Two conventions exist (ε/C vs ε/(C−1) for wrong classes); state which one you use.
-  - Do not judge a smoothed model by training loss or perplexity alone; its minimum loss is no longer 0.
-  - Avoid label smoothing on a model you will later use as a distillation teacher.
+  - "Two conventions exist (ε/C vs ε/(C−1) for wrong classes); state which one you use."
+  - "Do not judge a smoothed model by training loss or perplexity alone; its minimum loss is no longer 0."
+  - "Avoid label smoothing on a model you will later use as a distillation teacher."
 coverage:
   covered: [definition, motivation, code, interview]
   added: [math, visual, intuition, tradeoffs, failure-modes, production]
@@ -54,10 +54,13 @@ practice:
   runit:
     - prompt: "4 classes, logits [4, 1, 0, −1], true class 0. What is the cross-entropy with label_smoothing = 0.1 (PyTorch convention)?"
       code: |
-        import torch, torch.nn.functional as F
-        z = torch.tensor([[4.0, 1.0, 0.0, -1.0]]); t = torch.tensor([0])
-        print("plain CE:", round(F.cross_entropy(z, t).item(), 4))
-        print(round(F.cross_entropy(z, t, label_smoothing=0.1).item(), 4))
+        import numpy as np
+        z = np.array([4.0, 1.0, 0.0, -1.0]); t, eps, K = 0, 0.1, 4
+        logp = z - z.max() - np.log(np.exp(z - z.max()).sum())        # log-softmax
+        plain = -logp[t]
+        smooth = (1 - eps) * plain + eps * (-logp).mean()              # PyTorch: eps spread over all K classes
+        print("plain CE:", round(plain, 4))
+        print(round(smooth, 4))
       answer: 0.3722
       tolerance: 0.01
       explain: "Plain CE is only 0.072 because the model is confident and right. With smoothing, the target also asks for 2.5% on each wrong class, and the model gives them very little, so the loss jumps to 0.372. That extra penalty is what stops the logits from growing without limit."

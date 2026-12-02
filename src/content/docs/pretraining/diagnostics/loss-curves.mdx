@@ -1,0 +1,201 @@
+---
+title: Reading Loss Curves (Pretraining and Fine-Tuning)
+description: How to diagnose a training run from its curves — the expected baseline, a symptom-to-cause table, why gradient norm is the essential companion signal, a reusable diagnostic discipline, and how the same shape means different things in pretraining and fine-tuning.
+tags: [training, debugging, diagnostics]
+level: intermediate
+prerequisites: [pretraining/objectives/causal-language-modeling, foundations/optimization/learning-rate-schedules]
+related: [pretraining/diagnostics/training-instability, foundations/regularization/overfitting-underfitting, foundations/regularization/early-stopping, pretraining/hyperparameters/tuning-workflow]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "First know what normal looks like: step-0 loss ≈ ln(vocab), a steep early drop through warmup, then a slow smooth decline that follows the LR schedule (and a final dip during the decay of WSD/cosine)."
+  - "Map symptoms by **when** they appear: wrong start → pipeline/loss bug; early spike → warmup/LR; mid-run spike that recovers → bad batch; spike that never recovers or NaN → numerics/LR; early plateau → schedule; noisy and slow → batch too small."
+  - "Always read **gradient norm** next to loss, plus the actual logged LR; constant clipping means systematically large gradients, not a fix."
+  - "Discipline: baseline → localise in time → check a second correlated signal → one-off vs recurring."
+  - "Fine-tuning starts from a good checkpoint, runs briefly and overfits easily: an 'early plateau' may simply be convergence, and train/val divergence is the central signal. Loss also says nothing about format compliance."
+key_formulas:
+  - label: Step-0 sanity check
+    tex: '\mathcal L_0\approx\ln V'
+  - label: Global gradient norm
+    tex: '\|g\|_2=\sqrt{\textstyle\sum_{\theta}\|\nabla_\theta\mathcal L\|^2}'
+quick_gotchas:
+  - "Smooth the curve for reading trends but inspect the raw values for spikes."
+  - "Validation loss measured on contaminated or repeated data looks better than it is."
+  - "Loss can improve while the outputs a parser needs (format, JSON) get worse; evaluate task metrics too."
+coverage:
+  covered: [definition, motivation, tradeoffs, failure-modes, interview]
+  added: [visual, code, production]
+  thin: [math]
+sources:
+  - LLM_Training/Chapter_03/lesson_08.md (all)
+  - LLM_Training/Chapter_08/lesson_06.md (all)
+  - Fine_Tuning/8_Model_Evaluation/Lesson_8_1 § What a Healthy Learning Curve Looks Like, § Loss tells you nothing about format compliance
+references:
+  - title: Google Research (2023). Deep Learning Tuning Playbook (training curves)
+    url: https://github.com/google-research/tuning_playbook
+  - title: Karpathy (2019). A Recipe for Training Neural Networks
+    url: https://karpathy.github.io/2019/04/25/recipe/
+practice:
+  recall:
+    - q: What baseline do you check before diagnosing a pretraining curve?
+      a: "Step-0 loss ≈ ln(vocab size); then a steep drop over roughly the warmup period, followed by a slow, smooth decline that tracks the LR schedule. Deviation from this shape is a hypothesis to test."
+    - q: Why read gradient norm alongside loss?
+      a: "It distinguishes causes the loss alone cannot: a loss spike with a gradient-norm spike points to a numerical event or an outlier batch; a slowly rising norm warns of instability before the loss reacts; a norm near zero means dead training; constantly hitting the clip threshold means LR or data produce systematically large gradients."
+    - q: State the four-step diagnostic discipline.
+      a: "Establish the expected baseline; localise the anomaly in time (step 0, early, mid-run, late); confirm with a second correlated signal (gradient norm, LR, train vs validation); decide whether it is a one-off (data outlier) or recurring/systematic (schedule, precision, LR)."
+  grill:
+    - q: Training loss keeps improving but validation loss has risen for thousands of steps. Two different explanations?
+      a: "Overfitting (memorising training data, common in multi-epoch fine-tuning or when pretraining data is repeated) and a validation problem: distribution shift between train and validation sets, or train-set contamination with near-duplicates making training loss artificially good. Check epochs/data repetition, deduplication, and whether validation is drawn from the same distribution."
+    - q: The loss plateaued after a few hundred steps. Broken?
+      a: "In pretraining (expected tens of thousands of steps) yes, likely the LR decayed too early (schedule length mismatch) or the effective batch is too small. In a fine-tune that was only ever going to run a few hundred steps, it may just have converged; compare with the pre-fine-tune baseline and the validation curve before changing anything."
+  runit:
+    - prompt: "A fine-tune logs validation loss every 100 steps: [2.10, 1.62, 1.41, 1.33, 1.31, 1.32, 1.36, 1.43]. With patience 2 (stop after 2 evaluations without improvement), at which step is the best checkpoint?"
+      code: |
+        val = [2.10, 1.62, 1.41, 1.33, 1.31, 1.32, 1.36, 1.43]
+        steps = [100 * (i + 1) for i in range(len(val))]
+        best, best_step, wait = float("inf"), None, 0
+        for s, v in zip(steps, val):
+            if v < best:
+                best, best_step, wait = v, s, 0
+            else:
+                wait += 1
+                if wait >= 2:
+                    print(f"stop at step {s}; best {best} at step {best_step}")
+                    break
+        print(best_step)
+      answer: 500
+      tolerance: 0.001
+      explain: "Validation improves until step 500 (1.31), then rises at 600 and 700, so early stopping halts at 700 and restores the step-500 checkpoint. Training loss would still be falling: the widening gap is the overfitting signature."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 3 lesson 8, chapter 8 lesson 6 and the FT evaluation lesson's healthy-curve section; nuanced the 'spike with normal gradient norm' row; added logging code, an illustrative train/val plot and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+"The run isn't going well — what do you check?" Loss curves are the main window into a training run, but a curve that "looks a bit weird" means nothing until it is compared with what it should look like and tied to a mechanism.
+
+## The key idea
+
+Diagnose by comparison and by timing. Know the expected curve for this kind of run, note **when** the deviation starts, check a second signal that moves with the suspected cause, and decide whether the event is one-off or systematic. The same raw shape can mean different things in pretraining and in fine-tuning.
+
+## How it works
+
+### The expected baseline (pretraining)
+
+1. **Step 0:** loss ≈ $\ln V$ (10.4 for 32K tokens). If not, the model, data pipeline or loss is wired wrong ([causal LM](/pretraining/objectives/causal-language-modeling/)).
+2. **Early:** a steep drop over the first few hundred to few thousand steps, roughly the warmup.
+3. **Rest:** a slow, smooth decline following the [LR schedule](/foundations/optimization/learning-rate-schedules/), with a visible extra drop during the final LR decay.
+
+### Symptom → cause
+
+| Symptom | Most likely cause | Check |
+| --- | --- | --- |
+| Step-0 loss far from $\ln V$ | Data/loss-mask bug, bad init | Shift, `ignore_index`, padding |
+| Sharp spike in the first few hundred steps | Warmup too short/missing, LR too high | Warmup vs peak LR |
+| Mid-run spike that recovers in tens of steps | Outlier batch, or LR slightly high for this stage | One-off or recurring? Inspect the batch |
+| Spike that never recovers, or NaN | Numerical instability (FP16, logit growth) or LR too high | Gradient norm, precision, [instability playbook](/pretraining/diagnostics/training-instability/) |
+| Plateau well before the planned end | LR decayed too early (wrong total steps), batch too small | Logged LR, schedule length |
+| Very slow, noisy decrease | Effective batch too small | Tokens per step |
+| Train improves, validation rises | Overfitting or repeated data; or train/val contamination/shift | Epochs, dedup, split independence |
+| Curve fine but downstream quality below comparable models | Undertrained for its size | [Tokens per parameter](/pretraining/scaling/scaling-laws/) |
+
+### Gradient norm: the companion signal
+
+<Mermaid
+	client:visible
+	caption="Turning 'the loss spiked' into a diagnosis."
+	chart={`flowchart TB
+    A["Loss spike"] --> B{"Gradient norm at the same time?"}
+    B -->|"spiked too"| C["Numerical event or outlier batch:<br/>check precision, inspect data"]
+    B -->|"normal"| D["Look earlier: norms that crept up before,<br/>Adam updates on rarely-seen parameters,<br/>or a schedule/LR change (check logged LR)"]
+    B -->|"pinned at the clip value for many steps"| E["Systematically large gradients:<br/>LR too high or data issue — clipping is hiding it"]`}
+/>
+
+<Callout variant="corrected" title="A spike with a normal gradient norm" source="Adam update mechanics; Wortsman et al. (2023)">
+My lesson reads "loss spike, gradient norm normal" as "possibly a downstream effect such as an LR schedule misconfiguration". Worth adding: Adam's update size is $\hat m/\sqrt{\hat v}$, not the raw gradient, so parameters whose second-moment estimate is small (rare tokens' embeddings, a head whose gradients were tiny) can take large steps without any spike in the global gradient norm; and the norm often rises *before* the loss reacts. Look at the steps leading up to the spike and at per-layer norms, not just the global norm at that one step.
+</Callout>
+
+**Clipping context.** Clipping at 1.0 contains occasional large gradients. If the norm is clipped on most steps, the LR or data is producing systematically large gradients, and clipping is masking the problem.
+
+### Pretraining vs fine-tuning
+
+| | Pretraining | Fine-tuning |
+| --- | --- | --- |
+| Start | Random init, loss ≈ $\ln V$ | A trained checkpoint: loss already low on the new data |
+| Length | 10⁴–10⁶ steps | 10²–10³ steps |
+| Early shape | Steep drop through warmup | Small, quick adjustment |
+| Warmup | Substantial | Short or minimal |
+| Overfitting | Rare (under one epoch of huge data) | **Central** (small data, several epochs) |
+| "Good" final loss | Versus scaling-law expectations | Versus the pre-fine-tune baseline and validation behaviour |
+
+The same raw symptom, "loss plateaued after a few hundred steps", is a red flag in pretraining (schedule decayed too early) and may be normal convergence in a short fine-tune. Check which baseline applies before diagnosing.
+
+<FunctionPlot
+	client:visible
+	title="Illustrative fine-tuning curves: train vs validation"
+	x={[0, 10]}
+	y={[0.4, 2.2]}
+	xLabel="epochs"
+	yLabel="loss"
+	params={[{ id: 'k', label: 'overfitting strength', min: 0, max: 0.2, step: 0.01, value: 0.08 }]}
+	curves={[
+		{ label: 'train', expr: '0.45 + 1.5 * exp(-x / 1.2)' },
+		{ label: 'validation', expr: '0.75 + 1.3 * exp(-x / 1.2) + k * max(0, x - 2.5) * max(0, x - 2.5)' },
+	]}
+	caption="Healthy: both fall with a small, stable gap. Overfitting: train keeps falling while validation turns upward; the best checkpoint is at the bottom of the validation curve. (Shapes are illustrative, not data.)"
+/>
+
+<Added>
+**Four patterns from my evaluation notes:** *healthy* (smooth decrease, small stable gap, no big spikes); *overfitting* (validation stops falling then rises, gap widens, best checkpoint already passed); *unstable* (spikes, often tied to bad batches or LR); *dead* (both losses flat, gradient norm near zero: LR far too low, frozen parameters, or the data format/labels are wrong).
+</Added>
+
+## A worked example: a smooth run that underperforms
+
+Training is smooth, no spikes, train and validation track closely (small gap), but the final loss is worse than a comparable published model at the same scale and tokens. Walk the discipline: no instability, no overfitting signature → the leading hypothesis is a **too-conservative learning rate** (or undertraining), not regularisation. Compare with the reference recipe's LR for this scale and rerun a short segment at a higher LR before touching weight decay. If spikes and a widening gap appeared together, fix the instability first: unstable runs make every other diagnosis unreliable.
+
+## Code: what to log
+
+```python
+for step, batch in enumerate(loader):
+    loss = model(**batch).loss
+    loss.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)   # returns the pre-clip norm
+    optimizer.step(); scheduler.step(); optimizer.zero_grad()
+    log({"loss": loss.item(), "grad_norm": grad_norm.item(),
+         "clipped": float(grad_norm > 1.0), "lr": scheduler.get_last_lr()[0]})
+    if step % eval_every == 0:
+        log({"val_loss": evaluate(model, val_loader)})     # fine-tuning: every 50–200 steps
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Reading a patient's chart: a temperature reading means little until you know the normal range, when it started, and what the heart rate did at the same time.
+</TabItem>
+<TabItem label="🏭 Production">
+Log loss, gradient norm (global and per layer group), clip fraction, actual LR, throughput and validation loss; alert on NaN, on gradient-norm growth and on step-0 loss outside ±10% of $\ln V$. For fine-tunes, also track task metrics: loss says nothing about whether outputs parse.
+</TabItem>
+<TabItem label="🎤 Interview">
+Recite the symptom table by time window, mention gradient norm unprompted, and say which baseline (pretraining vs fine-tuning) you are assuming.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Loss improves, outputs break">
+My evaluation notes' example: a JSON fine-tune reaches validation loss 1.8 (better than baseline), yet 30% of outputs fail to parse. A missing quote or extra comma costs only a few tokens' worth of loss but breaks the parser. Track format/task metrics alongside loss.
+</Callout>
+
+<Callout variant="gotcha" title="Over-smoothing">
+Heavy exponential smoothing hides short spikes and delays trend changes. Plot raw and smoothed curves together.
+</Callout>

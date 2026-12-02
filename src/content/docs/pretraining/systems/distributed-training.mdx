@@ -1,0 +1,200 @@
+---
+title: Distributed Training (Data, Tensor, Pipeline, Context Parallelism)
+description: How training is split across many GPUs — data parallelism and its all-reduce, tensor parallelism inside a node, pipeline parallelism and its bubble, sequence/context parallelism for long inputs — how they combine into 3D/4D parallelism, and how to debug distributed runs.
+tags: [pretraining, systems, distributed]
+level: advanced
+prerequisites: [pretraining/systems/training-memory-budget]
+related: [pretraining/systems/zero-fsdp, pretraining/systems/gradient-accumulation, transformers/architecture/mixture-of-experts, pretraining/scaling/long-context-training]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+tldr:
+  - "Large models do not fit on one GPU (70B ≈ 1.1 TB of training state), and one GPU is too slow: training is split across hundreds to thousands."
+  - "**Data parallel (DP):** each GPU has a full replica and a slice of the batch; gradients are all-reduced every step. Scales throughput, not memory (fix with ZeRO/FSDP)."
+  - "**Tensor parallel (TP):** split each weight matrix across GPUs; communication in every layer, so keep it inside a node (NVLink). **Pipeline parallel (PP):** split layers across GPUs; idle 'bubble' $(p-1)/(m+p-1)$, shrunk by many micro-batches."
+  - "**Context/sequence parallel:** split long sequences across GPUs; **expert parallel** for MoE."
+  - "Production combines them by interconnect speed: TP inside nodes, PP across a few nodes, DP/FSDP outermost (LLaMA-3 405B: TP 8 × PP 16 × CP × DP on 16K H100s)."
+key_formulas:
+  - label: Pipeline bubble (GPipe / 1F1B)
+    tex: '\text{bubble}=\frac{p-1}{m+p-1}'
+  - label: Ring all-reduce traffic per GPU
+    tex: '2\,\frac{n-1}{n}\times\text{gradient bytes}'
+quick_gotchas:
+  - "DP alone never fixes 'model does not fit', however many GPUs you add."
+  - "TP across nodes is usually slower than not using TP."
+  - "Seeds must be set per worker; floating-point reduction order makes multi-GPU runs not bit-reproducible by default."
+coverage:
+  covered: [definition, motivation, tradeoffs, failure-modes, interview]
+  added: [math, visual, code, cost, production]
+  thin: []
+sources:
+  - LLM_Training/Chapter_03/lesson_03.md § 1–4, § 6–7
+  - Issues_and_Debugging/07_infra.md § G1 Non-deterministic training / distributed bugs
+references:
+  - title: Shoeybi et al. (2019). Megatron-LM — Training Multi-Billion Parameter Language Models Using Model Parallelism
+    url: https://arxiv.org/abs/1909.08053
+  - title: Huang et al. (2019). GPipe — Efficient Training of Giant Neural Networks using Pipeline Parallelism
+    url: https://arxiv.org/abs/1811.06965
+  - title: Narayanan et al. (2021). Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM (PTD-P, interleaved 1F1B)
+    url: https://arxiv.org/abs/2104.04473
+  - title: Korthikanti et al. (2022). Reducing Activation Recomputation in Large Transformer Models (sequence parallelism)
+    url: https://arxiv.org/abs/2205.05198
+  - title: Meta (2024). The Llama 3 Herd of Models (§3.3 infrastructure, 4D parallelism)
+    url: https://arxiv.org/abs/2407.21783
+  - title: Hugging Face (2025). The Ultra-Scale Playbook — Training LLMs on GPU Clusters
+    url: https://huggingface.co/spaces/nanotron/ultrascale-playbook
+practice:
+  recall:
+    - q: What does data parallelism do and not do?
+      a: "Each GPU holds a full model copy, processes a different shard of the batch, and gradients are averaged with an all-reduce before every optimizer step, so all replicas stay identical. It increases throughput but every GPU still needs the whole model and optimizer state, so it does not solve the memory problem."
+    - q: Why is tensor parallelism kept within a node?
+      a: "It splits individual matrix multiplies, so partial results must be combined (all-reduce) inside every layer of every forward and backward pass. That needs NVLink-class bandwidth; over inter-node networks the communication dominates."
+    - q: What is the pipeline bubble and how is it reduced?
+      a: "With layers split into p stages, early stages idle while waiting for later ones (and vice versa in backward). Splitting the batch into m micro-batches overlaps stages; the idle fraction is (p − 1)/(m + p − 1). Use m ≫ p, and interleaved schedules (several smaller stages per GPU) to shrink it further."
+  grill:
+    - q: Why this nesting — TP inside nodes, PP across a few, DP outermost?
+      a: "Match communication intensity to link speed: TP communicates every layer (fastest links), PP sends activations between neighbouring stages (moderate), DP/FSDP all-reduces or reduce-scatters gradients once per step and can overlap with compute (slowest, widest links)."
+    - q: Two identical runs on 64 GPUs end with different accuracy. What do you check?
+      a: "Run the same config on one device several times: if those match but multi-GPU runs diverge, the cause is distributed nondeterminism (reduction order, non-deterministic kernels, async data loading, seeds not set per worker). Quantify the baseline run-to-run noise before blaming a code change; enable deterministic algorithms and per-worker seeding when exact reproducibility matters."
+  runit:
+    - prompt: "Pipeline with p = 4 stages. What fraction of time is the bubble with m = 16 micro-batches? (2 decimals)"
+      code: |
+        def bubble(p, m):
+            return (p - 1) / (m + p - 1)
+        for p, m in [(4, 1), (4, 4), (4, 16), (16, 16), (16, 64)]:
+            print(f"p={p:2d} m={m:2d}: bubble {bubble(p, m):.2f}")
+        print(round(bubble(4, 16), 2))
+      answer: 0.16
+      tolerance: 0.01
+      explain: "3 / 19 ≈ 0.16. With a single micro-batch 75% of the time is idle; more stages need proportionally more micro-batches (p = 16 with m = 64 is back to ~19%)."
+changelog:
+  - date: 2026-12-02
+    summary: Merged LT chapter 3 lesson 3 (§1–4, §6–7) and debugging §G1; added the bubble formula, Megatron TP communication pattern, sequence/context and expert parallelism, LLaMA-3's 4D layout and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+With Adam, training needs ~16 bytes per parameter of state plus activations ([memory budget](/pretraining/systems/training-memory-budget/)): 7B ≈ 112 GB, 70B ≈ 1.1 TB. No single GPU holds that, and even if it did, pretraining on trillions of tokens would take years on one device. Training must be split, first to make it **fit**, then to make it **fast**.
+
+## The key idea
+
+There are a few independent ways to split the work: copy the model and split the **data**, split each **matrix**, split the **layers**, split the **sequence**, or split the **experts**. Each has its own communication pattern, so production runs combine them according to how fast each link between GPUs is.
+
+## How it works
+
+### Data parallelism (DP)
+
+<Mermaid
+	client:visible
+	caption="Each GPU: full replica, different data; all-reduce averages gradients so every replica applies the same update."
+	chart={`flowchart LR
+    B["Global batch"] --> S1["shard 1"] --> G1["GPU 1: full model"]
+    B --> S2["shard 2"] --> G2["GPU 2: full model"]
+    B --> S3["shard 3"] --> G3["GPU 3: full model"]
+    G1 --> AR["All-reduce gradients"]
+    G2 --> AR
+    G3 --> AR
+    AR --> U["Identical optimizer step everywhere"]`}
+/>
+
+Communication: one gradient all-reduce per step (a ring all-reduce sends about $2\frac{n-1}{n}$ × the gradient size per GPU), overlapped with the backward pass. Limit: every GPU holds everything, so it does nothing for memory. [ZeRO / FSDP](/pretraining/systems/zero-fsdp/) removes that redundancy.
+
+### Tensor parallelism (TP)
+
+Split individual weight matrices. Megatron-LM's layout for an FFN: split $W_1$ by **columns** (each GPU computes part of the hidden units, no communication needed), split $W_2$ by **rows** (each GPU produces a partial sum), then one **all-reduce** combines them. Attention is split by heads the same way. That is 2 all-reduces per layer forward and 2 backward, inside every layer, so TP stays within a node on NVLink (typically TP ≤ 8).
+
+**Sequence parallelism** (Korthikanti et al.) additionally splits the LayerNorm/dropout regions along the sequence across the TP group, cutting activation memory by the TP degree.
+
+### Pipeline parallelism (PP)
+
+Split the layers: GPU 0 holds layers 1–8, GPU 1 layers 9–16, and so on; activations flow forward and gradients backward between neighbours. Naively only one stage works at a time. Splitting each batch into $m$ micro-batches overlaps the stages; the remaining idle fraction is
+
+$$
+\text{bubble}=\frac{p-1}{m+p-1}
+$$
+
+<Calculator
+	client:visible
+	title="Pipeline bubble"
+	inputs={[
+		{ id: 'p', label: 'Pipeline stages p', min: 1, max: 64, value: 8 },
+		{ id: 'm', label: 'Micro-batches per step m', min: 1, max: 512, value: 32, log: true },
+		{ id: 'v', label: 'Interleaved chunks per GPU v', min: 1, max: 8, value: 1 },
+	]}
+	outputs={[
+		{ label: 'Idle fraction (p−1)/(v·m + p−1)', expr: '(p-1)/(v*m + p - 1)', format: 'pct', main: true },
+	]}
+	caption="1F1B scheduling keeps the same bubble as GPipe but limits stored activations to p micro-batches; interleaving v model chunks per GPU divides the bubble by about v at the cost of more communication."
+/>
+
+### Context and expert parallelism
+
+<Added>
+- **Context parallelism** (ring attention and variants): split one very long sequence across GPUs, passing key/value blocks around a ring so each GPU attends its queries to the whole sequence. Essential for 128K+ training ([long-context training](/pretraining/scaling/long-context-training/)).
+- **Expert parallelism:** place different [MoE](/transformers/architecture/mixture-of-experts/) experts on different GPUs; tokens travel to their experts and back with two all-to-all exchanges per MoE layer.
+</Added>
+
+### Putting it together
+
+<Mermaid
+	client:visible
+	caption="Nest the parallelisms by link speed: the chattiest inside the fastest links."
+	chart={`flowchart TB
+    DP["Data parallel / FSDP — across many node groups<br/>(once per step, overlappable)"] --> PP["Pipeline parallel — across a few nodes<br/>(activations between neighbours)"]
+    PP --> CP["Context parallel — split long sequences"]
+    CP --> TP["Tensor parallel — inside one node over NVLink<br/>(every layer)"]`}
+/>
+
+LLaMA-3 405B trained on 16K H100s with **4D parallelism**: TP 8 inside each node, PP 16, context parallelism for long-context phases, and FSDP-style DP outermost, at roughly 38–43% model FLOP utilisation.
+
+## A worked example: placing a 70B model
+
+70B parameters, 1.1 TB of state, 64 nodes × 8 GPUs (80 GB each):
+
+1. TP 8 inside each node: each GPU holds 1/8 of every layer.
+2. PP 4 across 4 nodes: each GPU now holds 1/32 of the model ≈ 35 GB of state. Fits, with room for activations.
+3. DP 16 across the 16 groups of 4 nodes, with ZeRO-1 to shard optimizer state further.
+4. Choose $m\ge4p$ micro-batches per step so the bubble stays under ~16%; use gradient accumulation to reach the target global batch.
+
+## Diagnosis
+
+From my notes and debugging chapter:
+
+- **Low GPU utilisation, GPUs waiting on each other** with PP → too few micro-batches (bubble).
+- **Model does not fit even with many GPUs** → DP alone shards nothing; add ZeRO-2/3 or TP/PP.
+- **Memory fine but slow, high network traffic** → TP accidentally spans nodes, or DP communication is not overlapped.
+- **Same script, same seed, different results across runs** → run on one device to isolate distributed nondeterminism (reduction order, non-deterministic kernels, unseeded data-loader workers). Establish the run-to-run noise floor before blaming a code change.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Writing an encyclopedia with many authors: give each author different chapters to research but have them share notes at the end of each day (DP); split each page across several authors who must talk constantly, so seat them at the same desk (TP); run an assembly line where each team handles a few volumes in turn (PP).
+</TabItem>
+<TabItem label="💾 Cost">
+DP: one gradient all-reduce per step. TP: 4 all-reduces per layer per step on activations. PP: point-to-point activations plus the bubble. Measure **MFU** (model FLOP utilisation): 35–55% is typical for large dense runs.
+</TabItem>
+<TabItem label="🏭 Production">
+Frameworks: Megatron-LM / Megatron-Core, DeepSpeed, PyTorch FSDP2 + DTensor (TorchTitan), NeMo, Nanotron. For fine-tuning ≤ 70B, FSDP (or ZeRO-3) plus activation checkpointing is usually enough; TP/PP matter at pretraining scale.
+</TabItem>
+<TabItem label="🎤 Interview">
+"Why can't DP alone train a model that doesn't fit?" Every replica holds everything. "Why TP within a node?" Communication every layer. "PP's problem?" The bubble; micro-batches and interleaving. "How do they combine?" By link speed, 3D/4D parallelism.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="One global seed">
+Setting `torch.manual_seed` in the main process does not seed data-loader workers or every rank consistently. Seed per rank and per worker, and use a distributed sampler with the epoch set each epoch.
+</Callout>
+
+<Callout variant="gotcha" title="Global batch changes silently">
+Changing the number of GPUs changes the global batch (micro-batch × accumulation × DP size) and therefore the effective learning rate. Recompute accumulation steps when you rescale a job.
+</Callout>

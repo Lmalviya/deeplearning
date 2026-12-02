@@ -1,0 +1,291 @@
+---
+title: Batch Size, Tokens per Step and LR Scaling
+description: Batch size sets how noisy each gradient estimate is. Why bigger batches allow bigger learning rates, where that stops (the critical batch size), and the sharp-minima story.
+tags: [optimization, training, hyperparameters]
+level: intermediate
+prerequisites: [foundations/optimization/learning-rate-schedules]
+related: [pretraining/systems/gradient-accumulation, pretraining/systems/distributed-training, pretraining/scaling/scaling-laws, foundations/optimization/loss-landscape]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 6
+tldr:
+  - "A mini-batch gradient is an *estimate* of the true gradient; its variance shrinks like $1/B$. Batch size is a statistics knob, not just a memory knob."
+  - "**Linear scaling rule** (SGD): multiply batch by k → multiply LR by k, with warmup. For Adam the **square-root rule** (LR × √k) is often closer."
+  - "Both stop working past the **critical batch size**: once noise is no longer the bottleneck, bigger batches buy wall-clock speed but no fewer tokens."
+  - "For LLMs count **tokens per step** = GPUs × per-GPU batch × accumulation × sequence length. 64 × 8 × 2 × 4,096 = 4.2M tokens."
+  - "'Large batch generalises worse' is mostly an *un-scaled LR* problem. Rule that out before blaming sharp minima."
+key_formulas:
+  - label: Gradient noise shrinks with batch size
+    tex: '\mathrm{Var}\big[\hat g_B\big]=\frac{\sigma^2}{B}'
+  - label: Steps and data trade-off around the noise scale B_noise
+    tex: '\frac{S}{S_{min}}=1+\frac{B_{noise}}{B},\qquad \frac{E}{E_{min}}=1+\frac{B}{B_{noise}}'
+quick_gotchas:
+  - "Two runs with the same 'batch size 512' are not comparable if their sequence lengths differ; compare tokens per step."
+  - "Changing GPU count changes the global batch unless you adjust per-GPU batch or accumulation."
+  - "A badly shuffled data loader looks exactly like 'too much gradient noise'. Check shuffling first."
+coverage:
+  covered: [definition, motivation, math, code, failure-modes, interview, tradeoffs]
+  added: [visual, intuition, production]
+  thin: []
+sources:
+  - LLM_Training/Chapter_03/lesson_06.md
+  - Issues_and_Debugging/01_optimization.md § A2 Batch size effects & sharp minima, § A8 Gradient noise from small batches
+  - Issues_and_Debugging/08_debugging.md § Scenario 6 Bigger batch size made training faster but worse
+  - re/Optimizer/Chapter_1.md § 1 (sharp vs flat minima)
+references:
+  - title: Goyal et al. (2017). Accurate, Large Minibatch SGD — Training ImageNet in 1 Hour (linear scaling + warmup)
+    url: https://arxiv.org/abs/1706.02677
+  - title: McCandlish et al. (2018). An Empirical Model of Large-Batch Training (gradient noise scale, critical batch)
+    url: https://arxiv.org/abs/1812.06162
+  - title: Keskar et al. (2017). On Large-Batch Training for Deep Learning — Generalization Gap and Sharp Minima
+    url: https://arxiv.org/abs/1609.04836
+  - title: Hoffer, Hubara & Soudry (2017). Train longer, generalize better (large-batch gap closes with tuning)
+    url: https://arxiv.org/abs/1705.08741
+  - title: Malladi et al. (2022). On the SDEs and Scaling Rules for Adaptive Gradient Algorithms (square-root rule for Adam)
+    url: https://arxiv.org/abs/2205.10287
+  - title: Foret et al. (2021). Sharpness-Aware Minimization (SAM)
+    url: https://arxiv.org/abs/2010.01412
+practice:
+  recall:
+    - q: Why can a larger batch tolerate a larger learning rate?
+      a: "The batch gradient is an average of B per-example gradients, so its variance falls like σ²/B. A less noisy direction can safely take a bigger step without the noise throwing training off, so the LR can grow while keeping the signal-to-step balance."
+    - q: State the linear scaling rule and its limit.
+      a: "Batch × k → LR × k (with warmup). It holds in a moderate range for SGD; beyond the critical batch size, gradient noise is no longer the bottleneck, so bigger batches give little per-step benefit and linear LR scaling causes instability. For Adam, LR × √k is often a better rule."
+    - q: How do you compute tokens per step?
+      a: "GPUs × per-GPU micro-batch × gradient-accumulation steps × sequence length. For example 64 × 8 × 2 × 4,096 = 4,194,304 ≈ 4M tokens."
+    - q: What is the critical batch size?
+      a: "The batch size around the gradient noise scale B_noise. Below it, doubling the batch nearly halves the steps needed (same data). Above it, doubling the batch barely reduces steps but doubles the data and compute used."
+  grill:
+    - q: "We 8× the GPU count. How do you adjust hyperparameters?"
+      a: "More GPUs → larger global batch at the same per-GPU batch → lower-variance gradients → room for a larger LR (×8 linear for SGD, ~×√8 for Adam), plus re-checked warmup. But check the new tokens per step against the critical batch size for this model; near or past it, LR scaling will not transfer cleanly, so run a short LR sweep at the new batch before committing the full run."
+    - q: "Batch went 256 → 8,192, nothing else changed, validation got worse. Sharp minima?"
+      a: "First suspect the un-scaled LR: a 32× bigger batch with the same LR takes 32× fewer steps with the same step size, so it is badly under-trained per epoch. Re-run with a scaled LR and warmup. Only if a gap remains, measure sharpness (perturb weights, see how much loss rises) for both runs before reaching for SAM or extra regularisation."
+  breakit:
+    - title: Jagged loss that differs wildly between seeds
+      symptoms: "A classifier's loss curve is very spiky step to step even on a moving average, and final accuracy varies by 4 points between runs with the same hyperparameters. Batch size is 64."
+      postmortem: "The data loader read a file sorted by class and only shuffled within a small buffer, so consecutive batches contained mostly one class: systematically non-representative batches, not ordinary noise. Fix the shuffle (global shuffle or a large buffer). Only after that, if curves are still noisy, increase batch size with a re-tuned LR."
+      root_cause: Shuffling bug producing non-representative batches.
+  runit:
+    - prompt: "32 GPUs, 4 sequences per GPU, sequence length 8,192, 4 gradient-accumulation steps. How many tokens per optimizer step?"
+      code: |
+        def tokens_per_step(gpus, per_gpu, seq_len, accum=1):
+            return gpus * per_gpu * accum * seq_len
+        print("example from the lesson:", tokens_per_step(64, 8, 4096, 2))
+        print(tokens_per_step(32, 4, 8192, 4))
+      answer: 4194304
+      tolerance: 0.001
+      explain: "32 × 4 × 4 = 512 sequences per step, × 8,192 tokens = 4,194,304 ≈ 4.2M tokens, the same as 64 GPUs × 8 × 2 accumulation × 4,096. Different hardware layouts, identical statistics."
+  explain:
+    prompt: Explain how batch size and learning rate interact, in two minutes.
+    script: |
+      Each training step estimates the true gradient from one batch. The bigger the batch, the less noisy that estimate: the variance falls like one over the batch size. A less noisy direction can take a bigger step safely, which is the reason behind the linear scaling rule: multiply the batch by k, multiply the learning rate by k, and warm up. For Adam a square-root rule often fits better.
+
+      It stops working past the critical batch size. Below it, doubling the batch nearly halves the steps you need. Above it, noise is no longer the problem, so a bigger batch barely cuts the steps but doubles the data per step. You still gain wall-clock time from parallelism, but not efficiency, and scaling the learning rate further makes training unstable.
+
+      For language models we talk in tokens per step: GPUs times per-GPU batch times accumulation times sequence length, typically a few million tokens. And when someone says a bigger batch hurt generalisation, my first question is whether they scaled the learning rate; most of the classic large-batch gap disappears once they do.
+changelog:
+  - date: 2026-12-02
+    summary: Merged the batch-size lesson, debugging sections A2 and A8 and Scenario 6; added the square-root rule for Adam, the critical-batch model and plot, and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Mermaid from '../../../../components/viz/Mermaid';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Batch size looks like a memory setting: how many examples fit on the GPU. But it also decides the **quality of every gradient**. Change it and the right learning rate changes, the number of steps you need changes, and sometimes generalisation changes. Teams that scale up hardware often change the batch size without realising they changed the optimisation problem too.
+
+## The key idea
+
+The gradient of a mini-batch is an **average of per-example gradients**, so it is a statistical estimate of the true gradient. Averaging more examples shrinks its variance like $1/B$. A cleaner estimate tolerates a bigger step. That one fact explains the scaling rules, and also why they eventually stop working.
+
+## How it works
+
+### Batch size controls gradient noise
+
+If per-example gradients have variance $\sigma^2$ around the true gradient $g$, the batch average $\hat g_B$ has
+
+$$
+\mathbb E[\hat g_B]=g,\qquad \mathrm{Var}[\hat g_B]=\frac{\sigma^2}{B}
+$$
+
+Small batches give noisy directions. A little noise is useful: it helps escape saddle points and sharp basins. Too much makes each step only loosely related to the true descent direction, and training becomes erratic.
+
+### The linear scaling rule
+
+**If you multiply the batch size by $k$, multiply the learning rate by $k$** (Goyal et al., 2017), and use warmup because the larger learning rate is risky early. The reasoning: one step at batch $kB$ averages the same examples as $k$ steps at batch $B$. With small steps, $k$ small steps of size $\eta$ in nearly the same direction are about one step of size $k\eta$.
+
+```
+batch 256,   peak LR 3e-4
+batch 1024 (4×)  → peak LR ≈ 1.2e-3 (linear) or 6e-4 (square-root)
+```
+
+<Added>
+For **Adam**, the step is already normalised by gradient scale, so the linear rule over-scales. Analysis of Adam as a stochastic differential equation (Malladi et al., 2022) gives a **square-root rule**: multiply the learning rate by $\sqrt k$ (and adjust β's). In LLM practice, peak learning rates are usually re-swept rather than scaled by either formula.
+</Added>
+
+### Where it stops: the critical batch size
+
+Bigger batches only help while **noise** is what limits progress. McCandlish et al. (2018) model this with the *gradient noise scale* $B_{noise}$: training needs
+
+$$
+\frac{S}{S_{min}}=1+\frac{B_{noise}}{B}\ \text{steps},\qquad \frac{E}{E_{min}}=1+\frac{B}{B_{noise}}\ \text{examples}
+$$
+
+Below $B_{noise}$, doubling the batch nearly halves the steps for the same data: perfect scaling. Above it, doubling the batch barely reduces the steps but doubles the data and compute. Past that **critical batch size**, a bigger batch still buys wall-clock speed through parallelism, but no efficiency, and scaling the learning rate further only causes instability. For large LLMs it is typically in the range of a few million tokens per step, and it grows as the loss falls during training.
+
+<FunctionPlot
+	client:visible
+	logX
+	logY
+	title="Steps and data needed vs. batch size"
+	x={[0.01, 100]}
+	y={[1, 120]}
+	xLabel="batch size / gradient noise scale (B / B_noise)"
+	yLabel="relative to the minimum"
+	curves={[
+		{ label: 'Optimizer steps S / S_min', expr: '1 + 1/x' },
+		{ label: 'Examples processed E / E_min', expr: '1 + x' },
+	]}
+	marks={[{ x: '1', label: 'critical batch' }]}
+	caption="Left of the critical batch, more batch = fewer steps at almost no extra data. Right of it, steps stop falling but data cost keeps rising. At B = B_noise both are 2× their minimum."
+/>
+
+### Tokens per step
+
+For LLM pretraining the number of sequences is the wrong unit, because sequence length varies between setups. What sets gradient quality and compute is **tokens per step**:
+
+$$
+\text{tokens/step}=\text{GPUs}\times\text{per-GPU batch}\times\text{accumulation steps}\times\text{sequence length}
+$$
+
+Published recipes report it this way ("4M tokens per batch"), and it is the unit that connects to [scaling laws](/pretraining/scaling/scaling-laws/). Gradient accumulation reaches a large effective batch without the memory ([gradient accumulation](/pretraining/systems/gradient-accumulation/)).
+
+<Calculator
+	client:visible
+	title="Effective batch and scaled learning rate"
+	inputs={[
+		{ id: 'g', label: 'GPUs', min: 1, max: 1024, value: 64, log: true },
+		{ id: 'b', label: 'Sequences per GPU', min: 1, max: 64, value: 8, log: true },
+		{ id: 'a', label: 'Accumulation steps', min: 1, max: 32, value: 2, log: true },
+		{ id: 'L', label: 'Sequence length', min: 512, max: 32768, value: 4096, log: true },
+		{ id: 'k', label: 'Batch multiplier vs. tuned baseline', min: 1, max: 64, value: 4, log: true },
+	]}
+	outputs={[
+		{ label: 'Sequences per step', expr: 'g*b*a', format: 'int' },
+		{ label: 'Tokens per step', expr: 'g*b*a*L', format: 'tokens', main: true },
+		{ label: 'LR × (linear rule, SGD)', expr: 'k', format: 'x' },
+		{ label: 'LR × (square-root rule, Adam)', expr: 'sqrt(k)', format: 'x' },
+	]}
+	caption="64 GPUs × 8 sequences × 2 accumulation × 4,096 tokens = 4.2M tokens per step, a typical LLM pretraining batch."
+/>
+
+### Large batches and sharp minima
+
+My notes picture the loss landscape as wide flat valleys and narrow canyons. Both are low points, but only the wide valley generalises: a slightly different test input moves you a little and you are still in a good region. Low-noise large-batch gradients can walk straight into the nearest minimum, including narrow ones, while small-batch noise tends to knock the optimizer out of them (Keskar et al., 2017).
+
+The practical lesson, though, is about order of operations. Much of the classic "large batch generalises worse" gap disappears once the learning rate and warmup are scaled correctly and the run is given enough steps (Hoffer et al., 2017). Sharpness is also not a clean measure: rescaling a network's weights can change it without changing the function. So treat sharp minima as the *second* hypothesis.
+
+<Mermaid
+	client:visible
+	caption="Diagnosing a large-batch generalisation gap (from my debugging notes)."
+	chart={`flowchart TD
+    A["Train loss good, validation worse<br/>than the smaller-batch run"] --> B{"Was the LR scaled<br/>with the batch size?"}
+    B -- No --> C["Scale LR (linear / √) + warmup.<br/>Gap closes?"]
+    C -- Yes --> D["It was an LR-scaling issue"]
+    C -- No --> E["Measure sharpness:<br/>perturb weights, compare loss rise"]
+    B -- "Yes, scaled" --> E
+    E --> F{"Large-batch minimum<br/>clearly sharper?"}
+    F -- Yes --> G["Sharp minima: try SAM,<br/>regularisation, smaller batch"]`}
+/>
+
+### Too little batch: noise and shuffling bugs
+
+The opposite problem shows up as a very jagged loss that does not smooth out even on a moving average, and final results that vary a lot between seeds. Before treating that as genuine gradient noise, **check the shuffling**: a data loader that reads data sorted by class or document produces systematically non-representative batches, which look exactly like noise. If shuffling is fine, increase the batch size (re-tuning the learning rate), use gradient accumulation, or average the weights over time (EMA / Polyak averaging).
+
+## A worked example
+
+Scaling from a 7B run on 8 nodes to a 70B run with 8× more GPUs:
+
+1. More GPUs → at the same per-GPU batch, the global batch grows 8×.
+2. Larger batch → lower-variance gradients.
+3. Lower variance → room for a larger learning rate (×8 for SGD, ~×2.8 for Adam).
+4. Check: is the new tokens per step still below the critical batch for this model? If it is close, the scaling rule will not transfer cleanly, so run a short LR sweep at the new batch before committing the full run.
+
+This four-step chain, not "bigger batch, bigger LR", is what a strong answer sounds like.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Noise temperature.** For SGD near a minimum, the parameters fluctuate with a spread that grows with $\eta/B$. Keeping $\eta/B$ constant (the linear rule) keeps the "temperature" of training constant. The square-root rule for Adam comes from the fact that Adam's update is normalised by the gradient's scale, so its noise behaves differently.
+
+**Gradient noise scale.** $B_{simple}=\mathrm{tr}(\Sigma)/\lVert g\rVert^2$: per-example gradient variance divided by the squared true gradient. Large when the signal is weak compared to the noise, which happens late in training, so the useful batch size grows as training progresses.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Asking for directions: one stranger (batch 1) might be wrong; asking 50 people and averaging (batch 50) is reliable, so you can walk further before asking again. But after asking 1,000 people, asking 10,000 more does not make the answer much better; you are just spending time asking.
+</TabItem>
+<TabItem label="💾 Cost">
+Activation memory grows linearly with per-GPU batch × sequence length. When the target global batch does not fit, use gradient accumulation (same statistics, more passes, no extra memory) or more data-parallel GPUs (same statistics, more hardware, less time).
+</TabItem>
+<TabItem label="🏭 Production">
+- LLM pretraining: 1–4M tokens per step for 7B–70B models (LLaMA-2: 4M), sometimes ramping the batch up during training.
+- Fine-tuning: global batch 16–128 sequences is common; small datasets need small batches to get enough steps.
+- Always log tokens per step, not just "batch size".
+- When the GPU count changes, decide explicitly whether to keep the global batch (adjust per-GPU batch or accumulation) or re-tune the learning rate.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why do batch size and learning rate go together?"** Batch size sets gradient variance (∝ 1/B). Lower variance tolerates bigger steps, so LR scales up with batch (linearly for SGD, roughly √ for Adam), with warmup, until the critical batch size where noise is no longer the bottleneck.
+
+**"Two runs both use batch 512 and behave differently. First question?"** What is the sequence length, i.e. tokens per step, and how many GPUs and accumulation steps make up that batch?
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+def training_config(gpus, per_gpu_batch, seq_len, accum=1, base_tokens=None, base_lr=None, rule="sqrt"):
+    seqs = gpus * per_gpu_batch * accum
+    tokens = seqs * seq_len
+    cfg = {"sequences_per_step": seqs, "tokens_per_step": tokens}
+    if base_tokens and base_lr:
+        k = tokens / base_tokens
+        cfg["lr"] = base_lr * (k if rule == "linear" else k ** 0.5)
+    return cfg
+
+print(training_config(64, 8, 4096, accum=2))
+print(training_config(64, 8, 4096, accum=2, base_tokens=1_048_576, base_lr=3e-4))
+```
+
+Expected output: `{'sequences_per_step': 1024, 'tokens_per_step': 4194304}`, then the same plus `'lr': 0.0006` (4× the batch, √4 = 2× the learning rate).
+
+## Trade-offs and comparisons
+
+| | Small batch | Large batch (below critical) | Very large batch (above critical) |
+| --- | --- | --- | --- |
+| Gradient noise | High | Low | Very low |
+| Steps needed | Many | Fewer, nearly proportional | Barely fewer |
+| Data / compute efficiency | Best | Good | Wasteful |
+| Wall-clock with many GPUs | Poor utilisation | Good | Fastest per step |
+| Generalisation risk | Noise can help | Fine with LR scaled | Watch for gaps; tune LR |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Scaling the batch but not the learning rate">
+A 32× bigger batch at the same LR takes 32× fewer steps of the same size: it is simply under-trained. Scale the LR (and warmup) before concluding anything about sharp minima.
+</Callout>
+
+<Callout variant="gotcha" title="Comparing 'batch size' across sequence lengths">
+512 sequences of 512 tokens and 512 sequences of 8,192 tokens are a 16× difference in tokens per step. Report tokens.
+</Callout>
+
+<Callout variant="gotcha" title="Blaming noise for a shuffling bug">
+Spiky curves and seed-to-seed variance can come from sorted data and a small shuffle buffer. Inspect a few consecutive batches before tuning anything.
+</Callout>

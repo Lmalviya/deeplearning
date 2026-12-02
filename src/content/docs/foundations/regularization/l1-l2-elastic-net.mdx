@@ -1,0 +1,216 @@
+---
+title: L1, L2 and Elastic Net Regularization
+description: Penalise the size of the weights. L2 shrinks everything smoothly (weight decay); L1 pushes small weights to exactly zero (sparsity, feature selection); elastic net mixes both.
+tags: [regularization, basics, linear-models]
+level: beginner
+prerequisites: [foundations/regularization/bias-variance]
+related: [foundations/optimization/adamw, foundations/regularization/early-stopping, foundations/losses/regression-losses]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 21
+sidebar:
+  order: 2
+tldr:
+  - "**L2** adds $\\tfrac\\lambda2\\sum w^2$: gradient $\\lambda w$, so every step multiplies weights by $(1-\\eta\\lambda)$ — 'weight decay'. Small weights, none exactly zero. Gaussian prior."
+  - "**L1** adds $\\lambda\\sum|w|$: constant pull $\\lambda\\,\\mathrm{sign}(w)$ whatever the size, so small weights hit **exactly zero** — automatic feature selection. Laplace prior."
+  - "Geometry: the L1 ball is a diamond with corners on the axes; loss contours usually touch it at a corner, where some weights are 0."
+  - "**Elastic net** = L1 + L2: sparsity plus stable selection among correlated features, and more than n features can survive when p > n."
+  - "In deep learning, L2 is applied as decoupled weight decay (AdamW); L1 is rare."
+key_formulas:
+  - label: L2 and L1 penalised objectives
+    tex: 'L_{L2}=L+\tfrac{\lambda}{2}\sum_j w_j^2,\qquad L_{L1}=L+\lambda\sum_j|w_j|'
+  - label: Elastic net
+    tex: 'L_{EN}=L+\lambda_1\sum_j|w_j|+\lambda_2\sum_jw_j^2'
+quick_gotchas:
+  - "L2 through Adam's gradient is not real weight decay; use AdamW."
+  - "With correlated features, pure L1 keeps one arbitrarily; use elastic net if you need stable selection."
+  - "Standardise features before L1/L2 on linear models, or the penalty hits features unevenly by their units."
+coverage:
+  covered: [definition, math, intuition, tradeoffs, interview, code]
+  added: [visual, failure-modes, production]
+  thin: []
+sources:
+  - re/Regularization/Chapter_1.md § 2 L2, § 3 L1 and sparsity, § 4 Elastic net, § 8–9
+references:
+  - title: Tibshirani (1996). Regression Shrinkage and Selection via the Lasso
+  - title: Zou & Hastie (2005). Regularization and variable selection via the elastic net
+  - title: scikit-learn docs — Ridge, Lasso, ElasticNet, LogisticRegression (default penalty 'l2')
+    url: https://scikit-learn.org/stable/modules/linear_model.html
+practice:
+  recall:
+    - q: Why does L2 regularisation equal weight decay for SGD?
+      a: "Its gradient is λw, so the update is w − η(g + λw) = (1 − ηλ)w − ηg: every step multiplies the weight by (1 − ηλ) before the gradient step."
+    - q: Why does L1 produce exactly-zero weights and L2 not?
+      a: "L1's pull towards zero has constant size λ however small the weight, so small weights are pushed all the way to 0 (and stay, since the subgradient at 0 can balance a small data gradient). L2's pull λw weakens as w shrinks, so weights approach zero but never reach it. Geometrically the L1 ball has corners on the axes where the optimum often lands."
+    - q: What priors do L2 and L1 correspond to?
+      a: "L2: a zero-mean Gaussian prior on weights (variance 1/λ). L1: a Laplace prior, sharply peaked at zero with heavy tails. The regularised optimum is the MAP estimate."
+    - q: What problems of L1 does elastic net fix?
+      a: "With correlated features L1 keeps one arbitrarily (unstable selection), and with p > n it can select at most n features. The L2 part groups correlated features (kept or dropped together) while L1 still gives sparsity."
+  grill:
+    - q: 10,000 features, 500 samples. L1 or L2?
+      a: "L1 or, more safely, elastic net. With p ≫ n most features are noise; L1 zeroes them (feature selection), L2 would keep all 10,000 with small weights. Real high-dimensional features are usually correlated, which is elastic net's strength. Standardise features first and pick λ by cross-validation."
+  runit:
+    - prompt: "Synthetic regression: 100 samples, 50 features, only 5 informative. With alpha = 1.0, how many of the 50 Lasso (L1) coefficients are exactly zero? (Ridge gives 0.)"
+      code: |
+        import numpy as np
+        from sklearn.linear_model import Lasso, Ridge, ElasticNet
+        from sklearn.datasets import make_regression
+        X, y = make_regression(n_samples=100, n_features=50, n_informative=5, noise=5, random_state=0)
+        for m in (Ridge(alpha=1.0), ElasticNet(alpha=1.0, l1_ratio=0.5)):
+            print(type(m).__name__, int((np.abs(m.fit(X, y).coef_) < 1e-8).sum()))
+        print(int((np.abs(Lasso(alpha=1.0).fit(X, y).coef_) < 1e-8).sum()))
+      answer: 44
+      tolerance: 0.001
+      explain: "Lasso zeroes 44 of 50 coefficients, keeping roughly the informative ones; Ridge keeps all 50 (none exactly zero); elastic net at l1_ratio 0.5 zeroes only 3. Needs scikit-learn, which Pyodide can load; if it is unavailable, the expected answer is 44."
+changelog:
+  - date: 2026-12-02
+    summary: Page created from the L2, L1 and elastic-net sections of the regularization chapter; corrected the sklearn default claim; added the shrinkage plot and a verified sparsity experiment.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+Large weights let a model make sharp, wiggly decision boundaries that fit the training set's noise. Smaller weights mean the output changes less when the input changes: a smoother function with lower [variance](/foundations/regularization/bias-variance/). The simplest regularisers therefore add a penalty on the **size of the weights** to the loss. The question is which notion of size, and the two common answers behave very differently.
+
+## The key idea
+
+**L2** penalises squared size, so its pull towards zero is proportional to the weight: big weights are pulled hard, tiny ones barely. **L1** penalises absolute size, so its pull is the same for every weight: tiny weights get pushed all the way to zero. L2 gives small, dense weights; L1 gives **sparse** weights and does feature selection for free.
+
+## How it works
+
+### L2 (ridge, weight decay)
+
+$$
+L_{\text{total}}=L+\frac\lambda2\sum_jw_j^2,\qquad \frac{\partial L_{\text{total}}}{\partial w_j}=\frac{\partial L}{\partial w_j}+\lambda w_j
+$$
+
+$$
+w_j\leftarrow w_j-\eta\Big(\frac{\partial L}{\partial w_j}+\lambda w_j\Big)=(1-\eta\lambda)\,w_j-\eta\frac{\partial L}{\partial w_j}
+$$
+
+Every step shrinks every weight by the factor $(1-\eta\lambda)$ before the gradient step, which is why L2 is also called **weight decay**. Because the pull $\lambda w$ weakens as $w$ shrinks, weights get small but **never exactly zero**: L2 keeps all features. In Bayesian terms it is a zero-mean **Gaussian prior** on the weights with variance $1/\lambda$, and the regularised optimum is the MAP estimate. In adaptive optimizers, apply it as decoupled decay ([AdamW](/foundations/optimization/adamw/)), not through the gradient.
+
+### L1 (lasso)
+
+$$
+L_{\text{total}}=L+\lambda\sum_j|w_j|,\qquad \frac{\partial L_{\text{total}}}{\partial w_j}=\frac{\partial L}{\partial w_j}+\lambda\,\mathrm{sign}(w_j)
+$$
+
+The pull has constant size $\lambda$. A weight of 0.001 gets the same push towards zero as a weight of 10, so small weights reach **exactly zero**, and stay there unless the data gradient exceeds λ (at 0 the subgradient can be anything in $[-\lambda,\lambda]$). In Bayesian terms L1 is a **Laplace prior**: a sharp peak at zero (most weights should be zero) and heavy tails (a few can be large).
+
+<FunctionPlot
+	client:visible
+	title="Where a weight ends up after N penalty-only steps"
+	x={[-3, 3]}
+	y={[-3, 3]}
+	xLabel="starting weight w₀"
+	yLabel="weight after N steps"
+	params={[
+		{ id: 'N', label: 'Steps N', min: 0, max: 200, step: 1, value: 100 },
+		{ id: 'el', label: 'η·λ per step', min: 0.001, max: 0.02, step: 0.001, value: 0.01 },
+	]}
+	curves={[
+		{ label: 'No penalty', expr: 'x', dash: true },
+		{ label: 'L2: w₀(1 − ηλ)^N', expr: 'x*pow(1-el, N)' },
+		{ label: 'L1: sign(w₀)·max(|w₀| − Nηλ, 0)', expr: 'sign(x)*max(abs(x) - N*el, 0)' },
+	]}
+	caption="L2 scales every weight by the same factor, so small weights stay small but non-zero. L1 subtracts the same amount from every weight's size, so everything smaller than Nηλ lands exactly on zero: the flat segment in the middle is the sparsity."
+/>
+
+### The geometric picture
+
+Penalised training is equivalent to minimising the loss inside a constraint region: $\lVert w\rVert_2\le t$ (a circle or sphere) for L2, $\lVert w\rVert_1\le t$ (a diamond, or cross-polytope) for L1. The solution is where the loss contours first touch the region. A circle is smooth, so the touching point almost never lies exactly on an axis. A diamond has **corners on the axes**, and the contours usually touch a corner first, where one or more weights are exactly zero. That is sparsity.
+
+### What sparsity buys
+
+- **Feature selection:** zeroed weights mean ignored features.
+- **Interpretability:** a model that uses 12 features is easier to explain than one that uses 10,000.
+- **Efficiency:** sparse weights store and compute cheaply.
+- **Typical use:** high-dimensional data where most features are irrelevant (genomics, bag-of-words text).
+
+### Elastic net
+
+$$
+L_{\text{total}}=L+\lambda_1\sum_j|w_j|+\lambda_2\sum_jw_j^2
+$$
+
+Pure L1 has two practical problems. With **correlated features**, it keeps one and zeroes the others more or less arbitrarily, and which one survives depends on small data fluctuations. And with more features than samples ($p>n$), it can select **at most $n$** features. The L2 part fixes both: correlated features are kept or dropped together, while L1 still produces zeros.
+
+| Situation | Choice |
+| --- | --- |
+| Independent features, want sparsity | L1 |
+| Correlated features, want sparsity | Elastic net |
+| Want small, smooth weights, keep all features | L2 |
+
+<Callout variant="corrected" title="Elastic net is not scikit-learn's default" source="scikit-learn linear_model docs">
+My notes say "Elastic Net is the default regularizer in sklearn's linear models". It is not: `LogisticRegression` defaults to an L2 penalty, `LinearRegression` has no penalty, and ridge, lasso and elastic net are separate estimators (`Ridge`, `Lasso`, `ElasticNet`). The underlying advice (real data has correlated features, so elastic net is often a good choice) stands.
+</Callout>
+
+## A worked example
+
+100 samples, 50 features, only 5 of which actually drive the target. With penalty strength 1.0:
+
+| Model | Coefficients exactly 0 (of 50) |
+| --- | --- |
+| Ridge (L2) | 0 |
+| Elastic net (L1 ratio 0.5) | 3 |
+| Lasso (L1) | 44 |
+
+Lasso keeps about six features, close to the true five. Ridge keeps all fifty, each small.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Proximal view.** One L1 penalty step is soft-thresholding: $w\leftarrow\mathrm{sign}(w)\max(|w|-\eta\lambda,0)$. One L2 step is scaling: $w\leftarrow w/(1+\eta\lambda)$ (or $(1-\eta\lambda)w$ to first order). That is exactly the plot above, repeated $N$ times.
+
+**Closed form for ridge.** $w^*=(X^\top X+\lambda I)^{-1}X^\top y$: the $\lambda I$ also makes an ill-conditioned or singular $X^\top X$ invertible.
+</TabItem>
+<TabItem label="🧠 Intuition">
+L2 is a proportional tax: everyone pays a percentage, the rich pay more, nobody is wiped out. L1 is a flat fee: everyone pays the same amount, and anyone who earns less than the fee drops out entirely.
+</TabItem>
+<TabItem label="🏭 Production">
+- Deep networks: L2 as decoupled weight decay (AdamW, λ ≈ 0.01–0.1), usually not on biases or norm gains. L1 is rare, but appears in pruning and sparse autoencoders.
+- Linear and logistic models: standardise features, then choose λ (and the L1 ratio) by cross-validation (`LassoCV`, `ElasticNetCV`).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why does L1 give sparse weights but L2 doesn't?"** L1's penalty gradient is a constant ±λ, so even tiny weights get a full push and reach zero; L2's is λw, which fades as w shrinks. Geometrically, the L1 ball's corners sit on the axes and the loss contours usually touch it at a corner.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+model = torch.nn.Linear(100, 1)
+x, y = torch.randn(32, 100), torch.randn(32, 1)
+mse = torch.nn.functional.mse_loss(model(x), y)
+
+lam = 1e-3
+l2 = 0.5 * lam * sum(p.pow(2).sum() for p in model.parameters())
+l1 = lam * sum(p.abs().sum() for p in model.parameters())
+loss = mse + l1                     # or mse + l2, or both for elastic net
+loss.backward()
+```
+
+Note the factor ½ in the L2 term: with it, the gradient is exactly $\lambda w$. Many code snippets omit it, which doubles the effective λ.
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Unscaled features">
+A feature measured in thousands gets small coefficients naturally and is barely penalised; one measured in fractions gets large coefficients and is penalised hard. Standardise before L1/L2 on linear models.
+</Callout>
+
+<Callout variant="gotcha" title="Expecting L2 to select features">
+L2 never zeroes weights. If you need a sparse model, use L1 or elastic net, or prune afterwards.
+</Callout>
+
+<Callout variant="gotcha" title="Over-regularising">
+Very large λ drives all weights towards zero and the model towards a constant: underfitting. Pick λ by validation performance.
+</Callout>

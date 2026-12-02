@@ -1,0 +1,168 @@
+---
+title: Multilingual Capability (Diagnosis and Adaptation)
+description: Why models are weaker in some languages — tokenizer coverage (fertility and the "token tax"), pretraining data volume, and cross-lingual transfer — how to tell them apart, and what each costs to fix, from choosing a better-tokenized model to tokenizer extension, continued pretraining and target-language SFT.
+tags: [fine-tuning, multilingual, tokenization]
+level: intermediate
+prerequisites: [fine-tuning/foundations/capability-gap-diagnosis, nlp/tokenization/subword-tokenization]
+related: [fine-tuning/objectives/domain-adaptation, fine-tuning/objectives/instruction-tuning]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 30
+tldr:
+  - "Three separable causes: **tokenizer coverage** (fertility), **data volume** in the language, and **cross-lingual transfer** from related or high-resource languages."
+  - "Fertility ratios depend heavily on the tokenizer: measured Hindi vs English is 6.2× with GPT-2's tokenizer, 4.3× with cl100k, 1.1× with o200k. High fertility shrinks effective context, raises cost, and hurts fluency."
+  - "If fertility is normal, compare against related languages: performance above what raw data volume predicts means transfer is helping, and a moderate amount of target data goes far."
+  - "Fixes by cost: pick a model with a better tokenizer and more of the language → target-language SFT → tokenizer extension + continued pretraining (most expensive, for large, lasting needs)."
+  - "Whitespace word counts break for Chinese, Japanese and Thai; use characters or bytes per token instead."
+key_formulas:
+  - label: Cross-language fertility ratio
+    tex: '\rho_\ell=\frac{\text{tokens/word in language }\ell}{\text{tokens/word in English (same content)}}'
+quick_gotchas:
+  - "Compare fertility on parallel (translated) text, otherwise you are comparing content, not tokenizers."
+  - "SFT data that is all English teaches the model to answer in English even when asked in another language."
+coverage:
+  covered: [definition, motivation, failure-modes, tradeoffs, interview]
+  added: [math, code, cost]
+  thin: [visual, production]
+sources:
+  - LLM_Training/Chapter_05/lesson_08.md (all; §2 fertility also merged into the tokenization page)
+references:
+  - title: Petrov et al. (2023). Language Model Tokenizers Introduce Unfairness Between Languages
+    url: https://arxiv.org/abs/2305.15425
+  - title: Conneau et al. (2020). Unsupervised Cross-lingual Representation Learning at Scale (XLM-R, curse of multilinguality)
+    url: https://arxiv.org/abs/1911.02116
+  - title: Marchisio et al. (2024). Understanding and Mitigating Language Confusion in LLMs
+    url: https://arxiv.org/abs/2406.20052
+practice:
+  recall:
+    - q: Name the three factors behind multilingual capability.
+      a: "Tokenizer coverage (how many tokens a language needs per word), the amount of that language in pretraining, and cross-lingual transfer (skills and representations shared from related or high-resource languages)."
+    - q: How do you separate a data-volume gap from transfer?
+      a: "With fertility ruled out, compare performance with related, higher-resource languages. If the target language does better than its raw data share predicts (close to a related language), transfer is helping and moderate target-language data will go far; if it is uniformly poor with no related-language benefit, it's a genuine low-data, low-transfer gap that needs much more data."
+  grill:
+    - q: A support bot is worse in Swahili than English or French. Plan the diagnosis.
+      a: "1) Fertility on parallel Swahili/English text with this tokenizer: a moderate increase means a partial tokenizer contribution. 2) Transfer check: compare with related or overlapping languages and with what its data share predicts. 3) Check answer language and SFT coverage (all-English SFT teaches English replies). If transfer is partial: moderate tokenizer extension plus targeted Swahili SFT/continued pretraining; consider a model with better African-language coverage first."
+    - q: "\"Hindi is 2–4× more expensive to tokenize than English.\" True?"
+      a: "Depends on the tokenizer. On the same translated sentence I measured 6.2× with GPT-2's tokenizer, 4.3× with cl100k and 1.1× with o200k. Petrov et al. found premiums up to ~15× for some languages and tokenizers. Always measure on parallel text with the tokenizer you will use."
+  runit:
+    - prompt: "Using my measured fertilities, how many times more tokens does Hindi need than English with GPT-2's tokenizer? (2 decimals)"
+      code: |
+        fert = {"gpt2":   {"English": 1.06, "German": 1.93, "Turkish": 3.89, "Hindi": 6.60},
+                "cl100k": {"English": 1.06, "German": 1.20, "Turkish": 2.78, "Hindi": 4.53},
+                "o200k":  {"English": 1.06, "German": 1.07, "Turkish": 1.67, "Hindi": 1.20}}
+        ctx = 8192
+        for tok, f in fert.items():
+            ratio = f["Hindi"] / f["English"]
+            print(f"{tok:7s} Hindi/English {ratio:4.2f}x  -> {ctx/f['Hindi']:5.0f} Hindi words vs {ctx/f['English']:5.0f} English words in {ctx} tokens")
+        print(round(fert["gpt2"]["Hindi"] / fert["gpt2"]["English"], 2))
+      answer: 6.23
+      tolerance: 0.01
+      explain: "6.23× with GPT-2's tokenizer: an 8K context holds ~1,240 Hindi words vs ~7,730 English ones, and every Hindi request costs ~6× more. The same text costs only 1.13× with o200k, so choosing a model with a better tokenizer is the cheapest multilingual fix."
+changelog:
+  - date: 2026-12-02
+    summary: Built from LT chapter 5 lesson 8; resolved the '2–4×' fertility claim with measured numbers; corrected the Swahili loanword history; added token-tax, curse-of-multilinguality and language-confusion references and a fix-cost ladder.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+The same model that answers fluently in English is clumsy, wordy or wrong in Swahili, Hindi or Amharic, and conversations in those languages hit the context limit sooner and cost more. "The model doesn't know this language" hides three different causes with very different fixes.
+
+## The key idea
+
+Separate **tokenizer coverage**, **data volume** and **cross-lingual transfer**, measure each, and buy the cheapest fix for the cause you find.
+
+## How it works
+
+### 1. Tokenizer coverage: fertility across languages
+
+Measure tokens per word on **parallel** text (the same content translated), relative to English:
+
+| Tokenizer | English | German | Turkish | Hindi |
+| --- | --- | --- | --- | --- |
+| GPT-2 (50K) | 1.06 | 1.93 | 3.89 | 6.60 |
+| cl100k (100K) | 1.06 | 1.20 | 2.78 | 4.53 |
+| o200k (200K) | 1.06 | 1.07 | 1.67 | 1.20 |
+
+(Measured on the [tokenization page](/nlp/tokenization/subword-tokenization/).)
+
+<Callout variant="conflict" title="How large is the 'token tax'?" source="My measurements; Petrov et al. (2023)">
+My lesson says English-centric tokenizers show "fertility ratios of 2–4× or higher" for Hindi, Thai or Amharic. The size depends almost entirely on the tokenizer: Hindi vs English is **6.2×** with GPT-2's tokenizer, 4.3× with cl100k and **1.1×** with o200k on the same sentence. Petrov et al. measured premiums up to ~15× for some language/tokenizer pairs. Always measure with the tokenizer you will deploy.
+</Callout>
+
+<Calculator
+	client:visible
+	title="What fertility does to context and cost"
+	inputs={[
+		{ id: 'c', label: 'Context window (tokens)', min: 1024, max: 200000, value: 8192, log: true },
+		{ id: 'e', label: 'English tokens per word', min: 1, max: 2, value: 1.06 },
+		{ id: 't', label: 'Target-language tokens per word', min: 1, max: 15, value: 6.6, log: true },
+	]}
+	outputs={[
+		{ label: 'Token tax (× English)', expr: 't/e', format: 'x', main: true },
+		{ label: 'English words that fit', expr: 'c/e', format: 'int' },
+		{ label: 'Target-language words that fit', expr: 'c/t', format: 'int' },
+	]}
+	caption="A 6× tax means one-sixth of the effective context, six times the price per word, and more positions for the model to assemble each word from fragments."
+/>
+
+**Caveat:** whitespace word-splitting doesn't work for Chinese, Japanese or Thai; compare characters (or UTF-8 bytes) per token on parallel text instead.
+
+### 2. Data volume vs transfer
+
+<Mermaid
+	client:visible
+	caption="My chapter-5 flowchart."
+	chart={`flowchart TD
+    A["Underperforms in language L"] --> Q1{"Fertility much higher<br/>than a reference language?"}
+    Q1 -->|Yes| F1["Tokenizer coverage gap<br/>(contributes regardless of content)"]
+    Q1 -->|No| Q2{"Performance closer to a related<br/>higher-resource language, or<br/>uniformly poor across relatives?"}
+    Q2 -->|"Close to relative"| F2["Transfer is helping →<br/>moderate target-language data goes far"]
+    Q2 -->|"Uniformly poor"| F3["Low data + low transfer →<br/>most expensive to close"]`}
+/>
+
+<Added>
+**Curse of multilinguality.** At fixed model size, adding more languages helps low-resource languages through transfer up to a point, then hurts every language as capacity is shared thinly (Conneau et al., 2020). Bigger models push that point out.
+
+**Language confusion.** Models often answer in English (or mix languages) when asked in another language, especially after English-only SFT (Marchisio et al., 2024). Include target-language instructions **and** responses in SFT, and measure answer-language accuracy as its own metric.
+</Added>
+
+### 3. Fixes by cost
+
+| Fix | Addresses | Cost |
+| --- | --- | --- |
+| Choose a model with better tokenizer and language coverage | Tokenizer + data | Lowest |
+| Translate-in / translate-out pipeline | Data (as a stopgap) | Low; loses nuance |
+| Target-language SFT (instructions + answers) | Behaviour, answer language | Moderate |
+| Tokenizer extension + [continued pretraining](/fine-tuning/objectives/domain-adaptation/) | Tokenizer + data | High; for large, lasting needs |
+
+## A worked example
+
+My notes' Swahili support case: (1) moderate fertility increase vs English, a partial tokenizer contribution; (2) performance better than its small data share predicts, i.e. some transfer. Diagnosis: moderate tokenizer gap plus a data gap partly offset by transfer. Plan: moderate tokenizer extension and targeted (not massive) Swahili data, rather than the expensive no-transfer path.
+
+<Callout variant="corrected" title="Where Swahili's loanwords come from">
+My lesson attributes Swahili's Arabic and English vocabulary overlap to "colonial-era loanwords". Arabic loanwords came mainly through many centuries of Indian Ocean trade and cultural contact on the East African coast, long before colonial rule; English (and some German and Portuguese) loans are the later, colonial-era layer. The diagnostic point, that lexical overlap can aid transfer, stands.
+</Callout>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Reading a language through a keyhole: a poor tokenizer shows the model a few letters at a time; little data means it rarely practised; transfer is the help it gets from a sibling language it knows well.
+</TabItem>
+<TabItem label="🎤 Interview">
+Name the three factors, measure fertility on parallel text, use related-language comparisons to detect transfer, and rank fixes by cost (better base model first).
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Evaluating with translated English benchmarks only">
+Machine-translated test sets miss culturally specific knowledge and contain translation artefacts. Use native benchmarks where they exist and native-speaker review for the product's key flows.
+</Callout>

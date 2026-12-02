@@ -1,0 +1,287 @@
+---
+title: KV Cache
+description: Store each token's keys and values once so generation does not recompute them — why it is valid, prefill vs decode, the exact memory formula with real model sizes, and the ways to shrink it.
+tags: [transformers, inference, memory]
+level: intermediate
+prerequisites: [transformers/attention/multi-head-attention, transformers/attention/attention-masking]
+related: [transformers/efficient-attention/mqa-gqa, transformers/efficient-attention/multi-head-latent-attention, transformers/long-context-attention/sliding-window-attention, transformers/long-context-attention/attention-sinks, transformers/efficient-attention/flash-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 1
+tldr:
+  - "Generating token $t$ needs keys and values of tokens $1..t$. Under a **causal mask** those never change once computed, so store them: compute K, V for the new token only."
+  - "**Prefill** (the prompt, all at once) is compute-bound; **decode** (one token per step) is memory-bandwidth-bound: each step reads all weights plus the whole cache for ~1 FLOP per byte."
+  - "Size = $2\\cdot L\\cdot H_{kv}\\cdot d_{head}\\cdot S\\cdot B\\cdot$ bytes. LLaMA-2-7B (MHA): 512 KB/token; LLaMA-2-70B and LLaMA-3-8B/70B (GQA-8): 320 / 128 / 320 KB/token."
+  - "At serving batch sizes the cache, not the weights, limits how many requests fit: 50 × 2K-token requests on LLaMA-2-7B need 50 GB of cache vs 13.5 GB of weights."
+  - "Shrink it with fewer KV heads (MQA/GQA), latent compression (MLA), KV quantization, windows/eviction (sliding window, StreamingLLM, H2O), and manage it with paging and prefix caching."
+key_formulas:
+  - label: KV cache size
+    tex: '\text{bytes}=2\cdot L\cdot H_{kv}\cdot d_{head}\cdot S\cdot B\cdot b'
+  - label: One decode step (per layer and head)
+    tex: 'o_t=\mathrm{softmax}\!\left(\frac{q_t\,[K_{1..t}]^\top}{\sqrt{d}}\right)[V_{1..t}]'
+quick_gotchas:
+  - "Only valid for causal attention; a bidirectional encoder's K and V change when tokens are added."
+  - "Keys are cached after RoPE; changing positions or RoPE scaling invalidates the cache."
+  - "The cache saves recomputing projections and past layers, not attention itself; each step still reads all t keys."
+coverage:
+  covered: [definition, motivation, math, code, cost, tradeoffs, interview]
+  added: [visual, production, failure-modes]
+  thin: []
+sources:
+  - re/Attention_and_Position/kv_cache_reduce/Lesson_2_2.md (all)
+  - Fine_Tuning/11_Inference_Optimization/Lesson_11_2.md § The Problem Without KV Cache, § The Exact Memory Cost, § GQA
+  - llm_basic/04_attention.ipynb § KV Cache
+references:
+  - title: Pope et al. (2022). Efficiently Scaling Transformer Inference
+    url: https://arxiv.org/abs/2211.05102
+  - title: Kwon et al. (2023). Efficient Memory Management for LLM Serving with PagedAttention (vLLM)
+    url: https://arxiv.org/abs/2309.06180
+  - title: Zhang et al. (2023). H2O — Heavy-Hitter Oracle for Efficient Generative Inference
+    url: https://arxiv.org/abs/2306.14048
+  - title: Xiao et al. (2023). Efficient Streaming Language Models with Attention Sinks
+    url: https://arxiv.org/abs/2309.17453
+  - title: Hooper et al. (2024). KVQuant — Towards 10 Million Context Length LLM Inference with KV Cache Quantization
+    url: https://arxiv.org/abs/2401.18079
+practice:
+  recall:
+    - q: Why can K and V be cached but not Q?
+      a: "Under a causal mask, the hidden state of token j at every layer depends only on tokens 1..j, so its K and V never change when later tokens are added. Q is needed only for the token being generated; past queries are never used again."
+    - q: Write the KV cache size formula and explain each factor.
+      a: "2 (K and V) × L layers × H_kv KV heads × d_head × S tokens × B sequences × bytes per element. Example: LLaMA-3-8B, BF16: 2 × 32 × 8 × 128 × 2 = 131,072 bytes = 128 KB per token; 8K tokens ≈ 1.07 GB."
+    - q: Contrast prefill and decode.
+      a: "Prefill processes the whole prompt in one pass with N×N attention and large matrix multiplies: compute-bound; it determines time-to-first-token. Decode generates one token per step, a matrix-vector product that must read all weights and the whole cache from HBM: memory-bandwidth-bound; it determines time per output token."
+  grill:
+    - q: Why is decode memory-bound?
+      a: "At batch 1, each decode step does about 2 FLOPs per weight but must read every weight (2 bytes in FP16) plus the KV cache: ~1 FLOP per byte. An A100 needs ~156 FLOPs per byte (312 TFLOPS / 2 TB/s) to be compute-bound, so the cores wait on memory. Batching raises intensity for the weights, but each sequence's KV cache is read only for that sequence."
+    - q: How big is LLaMA-2-70B's KV cache per token?
+      a: "It uses GQA with 8 KV heads: 2 × 80 layers × 8 × 128 × 2 bytes = 320 KB per token (1.25 GiB at 4K). With full MHA (64 KV heads) it would be 2.5 MB per token, 8× more."
+    - q: Does the KV cache make generation linear in N?
+      a: "It removes recomputation of past tokens' projections and layers, so each step costs O(d²) for the new token's projections plus O(t·d) attention over the cache. Total attention work is still Σt = O(N²·d), and each step must read the whole cache. Without the cache each step would rerun the full prefix: O(t·d²) + O(t²·d) per step."
+  breakit:
+    - title: Batch size stuck at 6 on an 80 GB GPU
+      symptoms: "A LLaMA-2-13B (FP16, 26 GB) chatbot with 8K-token contexts can only run 6 concurrent requests before running out of memory; GPU compute utilisation is ~15%."
+      postmortem: "Each request's KV cache is 800 KB/token × 8,192 = 6.25 GiB, so 6 requests ≈ 37.5 GiB plus weights and activations fill the GPU. The model is memory-bound on cache, not on weights. Fixes: a GQA model (8× smaller cache), FP8/INT8 KV cache (2×), PagedAttention to avoid reserving max length per request, prefix caching for the shared system prompt, or shorter max context."
+      root_cause: KV cache memory, not weights, limits batch size.
+  runit:
+    - prompt: "KV cache per token for LLaMA-2-70B (80 layers, 8 KV heads with GQA, head dim 128, BF16), in KB?"
+      code: |
+        def kv_bytes_per_token(layers, kv_heads, d_head, bytes_=2):
+            return 2 * layers * kv_heads * d_head * bytes_
+        for name, cfg in {"LLaMA-2-7B": (32, 32, 128), "LLaMA-2-70B": (80, 8, 128),
+                          "LLaMA-3-8B": (32, 8, 128), "70B if MHA": (80, 64, 128)}.items():
+            b = kv_bytes_per_token(*cfg)
+            print(f"{name:12s} {b/1024:7.0f} KB/token   4K tokens: {b*4096/2**30:5.2f} GiB")
+        print(kv_bytes_per_token(80, 8, 128) / 1024)
+      answer: 320
+      tolerance: 0.5
+      explain: "2 × 80 × 8 × 128 × 2 = 327,680 bytes = 320 KB per token. With 64 KV heads (MHA) it would be 2,560 KB: GQA saves 8×."
+  explain:
+    prompt: Explain the KV cache and why it dominates LLM serving, in two minutes.
+    script: |
+      A decoder generates one token at a time, and each new token attends to every earlier token's keys and values. Because of the causal mask, a token's keys and values never change after they are computed, so instead of rerunning the whole prefix at every step, we store them: the KV cache. Each step computes the new token's query, key and value, appends the key and value, and attends over the cache.
+
+      This splits inference into two phases. Prefill runs the whole prompt at once with big matrix multiplies, which is compute-bound and sets the time to first token. Decode produces one token per step: a tiny matrix-vector product that has to read all weights and the entire cache from GPU memory, so it is bandwidth-bound.
+
+      The cache's size is two times layers times KV heads times head size times tokens times batch times bytes. For LLaMA-2-7B that is half a megabyte per token, so fifty requests of two thousand tokens need fifty gigabytes, more than the model. That is why modern models use grouped-query or latent attention, why servers quantize the cache and page it like virtual memory, and why the cache, not compute, usually limits batch size.
+changelog:
+  - date: 2026-12-02
+    summary: Merged the KV-cache lesson, the inference lesson's memory section and the notebook; corrected LLaMA-2-70B (GQA, 320 KB/token), the 'own embedding' justification and the per-step cost claims; added arithmetic-intensity numbers, a size calculator and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+A decoder-only model generates one token at a time. To produce token $t$ it runs attention over tokens $1..t$ in every layer. Done naively, every step recomputes keys and values for the whole prefix:
+
+```
+Token 1:  compute K1,V1
+Token 2:  compute K1,V1 (again), K2,V2
+Token 3:  compute K1,V1, K2,V2 (again), K3,V3
+...
+Token N:  K1 has now been computed N times
+```
+
+For a 500-token answer that is $1+2+\dots+500$ prefix recomputations: the total work grows quadratically just from redoing finished work.
+
+## The key idea
+
+Compute each token's keys and values **once**, store them, and reuse them at every later step. Each step then computes $q$, $k$, $v$ for the **new token only**, appends $k$ and $v$ to the cache, and attends with $q$ over the cache.
+
+<Stepper
+	title="Decoding token 7 with a KV cache"
+	steps={[
+		{ title: 'Cache from earlier steps', body: 'k₁…k₆ and v₁…v₆ were computed when tokens 1–6 were processed and stored, in every layer.' },
+		{ title: 'New token only', body: 'Run token 7 through the layer: compute q₇, k₇, v₇ (one row each, not seven).' },
+		{ title: 'Append', body: 'Add k₇, v₇ to the cache. The cache now holds 7 keys and 7 values per head.' },
+		{ title: 'Attend', body: 'scores = q₇ · [k₁…k₇]ᵀ / √d (a 1 × 7 row), softmax, weighted sum of [v₁…v₇]. Pass the output on to the next layer, which does the same with its own cache.' },
+	]}
+/>
+
+### Why it is valid
+
+<Callout variant="corrected" title="K and V depend on more than the token's own embedding" source="Causal attention; Vaswani et al. (2017)">
+My notebook justifies caching with "K and V depend only on the token's own embedding", and my lesson says the same. That is only true in the **first** layer. In layer 5, token $j$'s key comes from its layer-4 hidden state, which mixed in information from tokens $1..j$ through attention. The real reason caching is valid is the **causal mask**: token $j$'s hidden states depend only on tokens $1..j$, so adding token $j+1$ cannot change them. For a bidirectional encoder (BERT), adding a token changes every earlier token's keys and values, and a KV cache would be wrong.
+</Callout>
+
+$Q$ is not cached because only the newest token's query is ever needed; past queries already produced their outputs.
+
+## How it works
+
+### Prefill and decode
+
+<Mermaid
+	client:visible
+	caption="Two phases with opposite bottlenecks."
+	chart={`flowchart LR
+    subgraph P["Prefill (once per request)"]
+        P1["All prompt tokens at once"] --> P2["Full N×N causal attention,<br/>big matrix multiplies"] --> P3["Write K,V for every prompt token"]
+    end
+    subgraph D["Decode (once per output token)"]
+        D1["1 new token"] --> D2["q vs whole cache:<br/>matrix–vector work"] --> D3["Append k,v"] --> D1
+    end
+    P --> D`}
+/>
+
+| | Prefill | Decode |
+| --- | --- | --- |
+| Tokens per pass | The whole prompt | 1 per sequence |
+| Attention shape | $N\times N$ | $1\times t$ |
+| Bottleneck | Compute (FLOPs) | Memory bandwidth (reading weights + cache) |
+| User-facing metric | Time to first token | Time per output token |
+
+<Added>
+**Why decode is memory-bound, in numbers.** At batch 1, generating one token with a 6.7B-parameter FP16 model costs about $2\times6.7\text{B}$ FLOPs and requires reading all $2\times6.7\text{B}$ bytes of weights: about **1 FLOP per byte**, before the cache is even read. An A100 needs about 156 FLOPs per byte (312 TFLOPS ÷ 2 TB/s) to keep its cores busy; an H100 about 295. Decode therefore runs at a few percent of peak compute. Batching many sequences shares each weight read across them, but every sequence still reads its **own** cache, which is why the cache becomes the limit at high batch sizes.
+</Added>
+
+### Memory
+
+$$
+\text{bytes}=2\cdot L\cdot H_{kv}\cdot d_{head}\cdot S\cdot B\cdot b
+$$
+
+2 for K and V; $L$ layers; $H_{kv}$ key/value heads ($=H$ for MHA, fewer for GQA/MQA); $d_{head}$ head size; $S$ tokens (prompt + generated); $B$ sequences; $b$ bytes per element (2 for FP16/BF16).
+
+| Model | Attention | KV per token (BF16) | 4K tokens | Tokens in 40 GB |
+| --- | --- | --- | --- | --- |
+| LLaMA-2-7B | MHA, 32 heads | 512 KB | 2.0 GiB | ~76K |
+| LLaMA-2-13B | MHA, 40 heads | 800 KB | 3.1 GiB | ~49K |
+| LLaMA-2-70B | **GQA, 8 KV heads** | **320 KB** | 1.25 GiB | ~122K |
+| LLaMA-3-8B, Mistral-7B | GQA, 8 KV heads | 128 KB | 0.5 GiB | ~305K |
+| LLaMA-3-70B | GQA, 8 KV heads | 320 KB | 1.25 GiB | ~122K |
+
+<Callout variant="corrected" title="LLaMA-2-70B uses GQA" source="Touvron et al. (2023), LLaMA 2 §2.2; model config (num_key_value_heads = 8)">
+My inference lesson's table gives LLaMA-2-70B "2 MB per token" and "~20,000 tokens" in 40 GB, which assumes full multi-head attention. LLaMA-2-70B (unlike the 7B and 13B models) uses **grouped-query attention with 8 KV heads**: 2 × 80 × 8 × 128 × 2 bytes = **320 KB per token**, so about 122,000 tokens fit in 40 GB. With 64 KV heads it would be 2.5 MB per token.
+</Callout>
+
+**A DeepSeek-sized example.** With 61 layers, 128 heads of size 128 and full MHA, a single 32K-token sequence would need $2\times61\times128\times128\times32{,}768\times2\approx$ **131 GB**. That is the motivation for the whole line of KV-reduction work; DeepSeek-V3 actually uses [MLA](/transformers/efficient-attention/multi-head-latent-attention/), which caches 576 numbers per token per layer: about **2.3 GB** for the same sequence.
+
+<Calculator
+	client:visible
+	title="KV cache size"
+	inputs={[
+		{ id: 'L', label: 'Layers L', min: 1, max: 128, value: 32 },
+		{ id: 'H', label: 'KV heads H_kv', min: 1, max: 128, value: 8 },
+		{ id: 'd', label: 'Head dim', min: 32, max: 256, step: 32, value: 128 },
+		{ id: 'S', label: 'Tokens per sequence S', min: 128, max: 1048576, value: 8192, log: true },
+		{ id: 'B', label: 'Concurrent sequences B', min: 1, max: 512, value: 1, log: true },
+		{ id: 'b', label: 'Bytes per element', min: 0.5, max: 4, step: 0.5, value: 2 },
+	]}
+	outputs={[
+		{ label: 'Per token', expr: '2*L*H*d*b', format: 'bytes' },
+		{ label: 'Total cache', expr: '2*L*H*d*S*B*b', format: 'bytes', main: true },
+	]}
+	caption="Defaults: LLaMA-3-8B at 8K tokens, BF16 ≈ 1.07 GB. Try B = 50, S = 2,048 with H = 32 (LLaMA-2-7B): 50 GB of cache for a 13.5 GB model."
+/>
+
+### What it does and does not save
+
+<Callout variant="corrected" title="The cache does not make each step O(d) or total work linear" source="Operation counts">
+My notebook's table lists compute per step as "O(t × d) without cache, O(d) with cache", and my inference lesson says total work becomes "O(N) — linear". With the cache, each step still computes the new token's projections ($O(d^2)$ per layer) **and** attends over all $t$ cached keys and values ($O(t\cdot d)$), so total attention work over $N$ tokens is still $O(N^2d)$. What the cache removes is rerunning the whole prefix through every layer at every step ($O(t\,d^2+t^2d)$ per step), which is the dominant waste. The step cost grows with $t$, which is visible as slower tokens late in long generations.
+</Callout>
+
+## Shrinking and managing the cache
+
+| Technique | Idea | Saving | Cost |
+| --- | --- | --- | --- |
+| [MQA / GQA](/transformers/efficient-attention/mqa-gqa/) | Fewer K/V heads shared by query heads | $H/H_{kv}$ (4–8× typical) | Small quality loss (MQA more) |
+| [MLA](/transformers/efficient-attention/multi-head-latent-attention/) | Cache a low-rank latent, up-project when needed | ~57× vs MHA in DeepSeek-V3 | Extra compute; RoPE workaround |
+| KV quantization | Store K, V in FP8/INT8 (2×) or INT4 (4×) | 2–4× | Outliers in K need per-channel scaling or rotation |
+| [Sliding window](/transformers/long-context-attention/sliding-window-attention/) | Keep only the last $W$ tokens | Cache capped at $W$ | Loses direct access to older tokens |
+| [StreamingLLM](/transformers/long-context-attention/attention-sinks/) | Keep the first few "sink" tokens + a recent window | Fixed size | Middle tokens forgotten |
+| H2O | Keep the "heavy hitters" with the most accumulated attention + recent tokens | Fixed budget | Heuristic; may drop needed facts |
+| PagedAttention | Store the cache in fixed-size blocks, allocate on demand | Removes fragmentation (near-zero waste) | Indirection in the kernel |
+| Prefix caching | Reuse the cache of a shared prompt prefix across requests | Skips prefill for the prefix | Cache management |
+
+## A worked example
+
+A LLaMA-2-7B chat service (FP16 weights 13.5 GB) serves 50 users with 2K-token conversations:
+
+1. Per token: $2\times32\times32\times128\times2=524{,}288$ bytes = 512 KB.
+2. Per conversation: $512\text{ KB}\times2{,}048=1$ GiB.
+3. All 50: **50 GiB** of cache, nearly 4× the weights.
+
+Switching to a GQA model with 8 KV heads (LLaMA-3-8B-style) cuts this to 12.5 GiB; an FP8 cache halves it again.
+
+## Code
+
+```python
+import torch
+
+class KVCache:
+    """Per-layer cache for a batch of sequences: (B, H_kv, S_max, d)."""
+    def __init__(self, B, H_kv, S_max, d, dtype=torch.bfloat16, device="cuda"):
+        self.k = torch.empty(B, H_kv, S_max, d, dtype=dtype, device=device)
+        self.v = torch.empty_like(self.k)
+        self.len = 0
+
+    def append(self, k_new, v_new):            # (B, H_kv, n_new, d), already RoPE-rotated
+        n = k_new.size(2)
+        self.k[:, :, self.len:self.len + n] = k_new
+        self.v[:, :, self.len:self.len + n] = v_new
+        self.len += n
+        return self.k[:, :, :self.len], self.v[:, :, :self.len]
+
+# decode step for one layer:
+#   q, k, v = project(x_t)                    # x_t: (B, 1, d_model)
+#   q, k = apply_rope(q, k, position=cache.len)
+#   K, V = cache.append(k, v)
+#   out = F.scaled_dot_product_attention(q, K, V)   # no causal mask needed: 1 query, all past keys
+```
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+Taking notes in a meeting. Without notes, each time someone speaks you would replay the whole meeting from the start. With notes (the cache) you only listen to the new speaker and glance over your notes; the notebook fills up as the meeting goes on.
+</TabItem>
+<TabItem label="💾 Cost">
+Memory grows linearly in sequence length and batch size and usually exceeds the weights at serving scale. Each decode step reads the whole cache, so long contexts also slow every token down. Prefill is unaffected by the cache: a long prompt still costs $O(N^2)$ attention up front.
+</TabItem>
+<TabItem label="🏭 Production">
+- vLLM, TGI, TensorRT-LLM and SGLang all page the cache, batch continuously, and offer FP8 KV caches and prefix caching.
+- Capacity planning: (GPU memory − weights − activations) ÷ KV bytes per token = tokens in flight across all requests.
+- Long system prompts shared by many requests are ideal for prefix caching.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why not cache Q?"** Only the newest query is ever needed. **"KV size for LLaMA-3-8B at 8K?"** $2\times32\times8\times128\times8192\times2\approx1.07$ GB. **"Prefill vs decode?"** Compute-bound vs bandwidth-bound. **"What limits batch size?"** The cache.
+</TabItem>
+</Tabs>
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Reserving the maximum length up front">
+Pre-allocating a contiguous `max_len` cache per request wastes most of it for short answers (internal fragmentation) and blocks other requests. Paged allocation fixes this.
+</Callout>
+
+<Callout variant="gotcha" title="Mismatched positions">
+Cached keys were rotated with their original positions. When appending, the new token's position must continue from `cache.len`, and left-padded batches need per-sequence positions. Off-by-one positions do not crash; they quietly degrade output.
+</Callout>

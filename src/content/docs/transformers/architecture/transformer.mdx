@@ -1,35 +1,278 @@
 ---
 title: Transformer
-description: A sequence model built entirely from attention and feed-forward blocks, with residual connections and layer norm.
-tags: [deep-learning, nlp, transformers]
-level: advanced
-prerequisites: [transformers/attention/scaled-dot-product-attention]
-related: []
+description: The full architecture end to end — embeddings, position, a stack of pre-LN blocks (attention + feed-forward, each with a residual), the LM head — with a from-scratch decoder block, the backward pass, parameter counts, and the encoder/decoder difference.
+tags: [transformers, architecture]
+level: intermediate
+prerequisites: [transformers/attention/multi-head-attention, transformers/attention/attention-masking, foundations/normalization/pre-ln-vs-post-ln]
+related: [transformers/architecture/architecture-families, transformers/architecture/llama-mistral, transformers/position/rope, foundations/building-blocks/residual-connections, foundations/building-blocks/swiglu, foundations/building-blocks/backpropagation]
 created: 2026-11-20
-last_reviewed: 2026-11-24
-review_interval_days: 7
+last_reviewed: 2026-12-02
+review_interval_days: 14
 sidebar:
-  order: 3
+  order: 1
 tldr:
-  - "A stack of blocks, each `x + MHA(LN(x))` followed by `x + FFN(LN(x))` (pre-LN form)."
-  - "No recurrence, so positions must be injected (sinusoidal, learned, RoPE or ALiBi)."
-  - "Encoder: bidirectional self-attention. Decoder: causal self-attention, plus cross-attention when there is an encoder."
-  - "Cost is dominated by attention's $O(n^2 d)$ for long inputs and by the FFN's $O(n d^2)$ for short ones."
+  - "Pipeline: token ids → embedding → (position) → N identical blocks → final norm → linear LM head → logits → loss."
+  - "Modern (pre-LN) block: $x\\leftarrow x+\\mathrm{Attn}(\\mathrm{LN}(x))$, then $x\\leftarrow x+\\mathrm{FFN}(\\mathrm{LN}(x))$. Attention mixes tokens; the FFN transforms each token independently."
+  - "Encoder block vs decoder-only block: the **causal mask** is the only difference. Encoder–decoder decoders add a cross-attention sub-layer."
+  - "Residuals give every layer an identity path for gradients ($\\partial(x+f(x))/\\partial x=I+\\partial f/\\partial x$); with pre-LN they make 100-layer stacks trainable."
+  - "Parameters ≈ $12Ld^2$ (+ embeddings): 4d² attention + 8d² FFN per layer. LLaMA-2-7B: 32 × 12 × 4,096² ≈ 6.4B + 0.26B embeddings."
+key_formulas:
+  - label: Pre-LN block
+    tex: 'h=x+\mathrm{Attn}(\mathrm{LN}(x)),\qquad y=h+\mathrm{FFN}(\mathrm{LN}(h))'
+  - label: Original (post-LN) block
+    tex: 'h=\mathrm{LN}(x+\mathrm{Attn}(x)),\qquad y=\mathrm{LN}(h+\mathrm{FFN}(h))'
+  - label: Parameters per layer (FFN width 4d)
+    tex: '\underbrace{4d^2}_{\text{attention}}+\underbrace{8d^2}_{\text{FFN}}=12d^2'
+quick_gotchas:
+  - "Only decoder-only vs encoder blocks differ by just the mask; T5/BART decoder blocks also have cross-attention."
+  - "With RoPE nothing is added to the embeddings; position enters inside attention."
+  - "Pre-LN models need a final LayerNorm before the LM head; post-LN models do not."
+coverage:
+  covered: [definition, motivation, math, code, failure-modes, interview]
+  added: [visual, cost, tradeoffs, production]
+  thin: []
+sources:
+  - existing site page deep-learning/transformers.mdx (stub, merged)
+  - LLM_Training/Chapter_03/lesson_01.md (all)
+  - llm_basic/04_tranformer.ipynb (reading links)
+references:
+  - title: Vaswani et al. (2017). Attention Is All You Need
+    url: https://arxiv.org/abs/1706.03762
+  - title: Xiong et al. (2020). On Layer Normalization in the Transformer Architecture
+    url: https://arxiv.org/abs/2002.04745
+  - title: Jay Alammar. The Illustrated Transformer
+    url: https://jalammar.github.io/illustrated-transformer/
+  - title: Andrej Karpathy. Let's build GPT — from scratch, in code (video)
+    url: https://www.youtube.com/watch?v=kCc8FmEb1nY
+practice:
+  recall:
+    - q: List the steps inside one pre-LN decoder block and where the residuals attach.
+      a: "LayerNorm → causal multi-head self-attention → add the block input (residual 1) → LayerNorm → feed-forward network → add the result of residual 1 (residual 2)."
+    - q: What is the structural difference between an encoder block and a decoder-only block?
+      a: "Only the causal mask: decoder self-attention masks future positions, encoder self-attention does not. Norms, residuals, FFN and multi-head projections are identical. Decoders in encoder–decoder models additionally have a cross-attention sub-layer."
+    - q: What does loss.backward() do, and what does optimizer.step() do?
+      a: "backward() runs reverse-mode autodiff from the scalar loss through every operation, filling param.grad = ∂loss/∂param for every parameter. step() uses those gradients (and, for AdamW, running first/second-moment estimates and weight decay) to update the parameters in place; zero_grad() clears them before the next batch."
+    - q: How many parameters per layer, and why 12d²?
+      a: "Attention: Q, K, V, O projections, 4d². FFN with hidden width 4d: d×4d + 4d×d = 8d². Total 12d² per layer (biases and norms are negligible); embeddings and the LM head add V·d each (once if tied)."
+  grill:
+    - q: Why do Transformers need residual connections?
+      a: "The derivative of x + f(x) is I + ∂f/∂x, so every block has an identity path that carries gradients (and the input signal) straight through, however poorly conditioned f is; deep stacks of pure attention also collapse to rank-1 without them. In practice residuals plus normalisation are what make 30–100+ layer models trainable; each mechanism alone is not enough."
+    - q: Why pre-LN instead of the original post-LN?
+      a: "Post-LN puts LayerNorm after the residual sum, so gradients to early layers pass through every norm and are badly scaled at initialisation, requiring careful warm-up; pre-LN keeps a clean residual stream and trains stably at depth with larger learning rates. Cost: the residual stream can grow with depth, so a final norm is needed."
+    - q: Where does compute go in a forward pass?
+      a: "Per token, the matrix multiplies cost about 2 × parameters FLOPs (24d² per layer); attention scores and mixing add about 4·N·d per layer for context length N. For N below ~6d the dense matmuls dominate; beyond that attention does."
+    - q: An interviewer asks how you train the model. Give a complete answer that covers every layer.
+      a: "Signpost five layers, give a why for each, then hand back control. Forward: embeddings, N causal decoder blocks (attention + FFN, residuals, norms), output projection to logits. Loss: next-token cross-entropy, labels free from the corpus. Backward: autograd applies the chain rule from the scalar loss to every parameter (residuals keep gradients flowing). Optimizer: AdamW with warmup then decay, warmup because Adam's moment estimates are unreliable early. Systems: BF16 matmuls with FP32 master weights and loss; data/tensor/pipeline parallelism and ZeRO because ~16 bytes/param of state does not fit on one GPU. Then ask which layer to go deeper on."
+  runit:
+    - prompt: "Estimate LLaMA-2-7B's parameters with 12·L·d² plus input and output embeddings (L = 32, d = 4,096, vocab 32,000, untied). Billions, 2 decimals."
+      code: |
+        L, d, V = 32, 4096, 32000
+        blocks = 12 * L * d * d
+        emb = 2 * V * d
+        print(f"blocks {blocks/1e9:.2f}B  embeddings {emb/1e9:.2f}B  total {(blocks + emb)/1e9:.2f}B")
+        print(round((blocks + emb) / 1e9, 2))
+      answer: 6.70
+      tolerance: 0.02
+      explain: "6.44B in the blocks plus 0.26B for embedding and LM head ≈ 6.70B; the official 6.74B differs because LLaMA's SwiGLU FFN (3 × 4,096 × 11,008 per layer) is slightly bigger than 8d² and there are RMSNorm weights."
+  explain:
+    prompt: Walk an interviewer through a decoder-only Transformer's forward and backward pass in two minutes.
+    script: |
+      Token ids are looked up in an embedding table, giving one vector per token. Then come N identical blocks. Each block normalises its input, runs causal multi-head self-attention, where each token mixes information from itself and earlier tokens, and adds the result back to the input: a residual connection. Then it normalises again, runs a feed-forward network on every token independently, and adds that back too. Position is handled inside attention with RoPE, which rotates queries and keys. After the last block, a final normalisation and a linear layer produce logits over the vocabulary for every position, and the loss is the cross-entropy of predicting each next token.
+
+      The backward pass starts from that scalar loss. Autograd applies the chain rule backwards through every operation, so every weight gets a gradient: how much the loss would change if that weight moved slightly. The residual connections matter here because the derivative of x plus f of x contains the identity, so gradients reach the early layers. Finally the optimizer, usually AdamW, uses those gradients to update every weight, and the gradients are cleared for the next batch.
+
+      The only difference in an encoder block, like BERT's, is that attention has no causal mask.
+changelog:
+  - date: 2026-12-02
+    summary: Replaced the stub with a full page from the LT decoder-block lesson; corrected the 'only difference is the mask' scope and the embedding-scaling comment; measured residual gradient flow with and without residuals; added parameter counts, post-LN vs pre-LN and practice.
+    sections: []
 ---
 
-import RelatedTopics from '../../../../components/RelatedTopics.astro';
-import Backlinks from '../../../../components/Backlinks.astro';
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Stepper from '../../../../components/Stepper.astro';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-:::note[Stub]
-This note is a short stub. It exists so that linking, backlinks and the knowledge graph have something to connect to.
-:::
+## The problem
 
-## Overview
+Recurrent networks read a sequence one step at a time, so training cannot be parallelised across positions and information between distant tokens must survive many steps. Vaswani et al. (2017) asked whether a sequence model could be built from [attention](/transformers/attention/scaled-dot-product-attention/) alone: every token reads from every other token in one step, all positions are processed in parallel, and depth comes from stacking identical blocks.
 
-The Transformer (Vaswani et al., 2017) replaces recurrence with [multi-head attention](/transformers/attention/scaled-dot-product-attention/#multi-head-attention). Each layer lets every token read from every other token in one step. A position-wise feed-forward network then transforms each token independently. Attention weights come from a [softmax](/foundations/building-blocks/softmax/) over scaled dot products, which is why the temperature of those scores matters so much in practice.
+## The key idea
 
-## Connections
+Alternate two kinds of layers, each wrapped in a residual connection and a normalisation:
 
-<RelatedTopics />
+- **attention** mixes information **between** tokens;
+- a **feed-forward network** (FFN) transforms each token **on its own**.
 
-<Backlinks />
+Stack $N$ such blocks. Because attention has no notion of order, add [position information](/transformers/position/positional-encoding/).
+
+## How it works
+
+### The whole pipeline
+
+<Mermaid
+	client:visible
+	caption="A decoder-only Transformer (GPT, LLaMA). Dashed arrows: the backward pass."
+	chart={`flowchart TB
+    A["Token ids (B, T)"] --> B["Embedding lookup (B, T, d)"]
+    B --> D["Block 1 … Block N"]
+    D --> E["Final norm"]
+    E --> F["LM head: linear d → vocab"]
+    F --> G["Logits (B, T, V)"]
+    G --> H["Cross-entropy vs next tokens"]
+    H -.->|"backward"| D
+    H -.->|"backward"| B`}
+/>
+
+<Mermaid
+	client:visible
+	caption="Inside one pre-LN decoder block. The two residual additions keep a clean 'residual stream' running through the whole stack."
+	chart={`flowchart TB
+    X["x"] --> N1["LayerNorm / RMSNorm"] --> AT["Causal multi-head self-attention<br/>(RoPE on q, k)"] --> P1(("+"))
+    X --> P1
+    P1 --> N2["LayerNorm / RMSNorm"] --> FF["FFN (GELU or SwiGLU)"] --> P2(("+"))
+    P1 --> P2
+    P2 --> Y["to next block"]`}
+/>
+
+### Embeddings and position
+
+`nn.Embedding(vocab, d)` turns ids $(B,T)$ into vectors $(B,T,d)$: vocab 32,000, $d=512$, batch 2 × 10 tokens gives a $(2,10,512)$ tensor. The original Transformer **added** sinusoidal position vectors here (and scaled embeddings by $\sqrt d$ so they were not drowned by them). Modern decoders use [RoPE](/transformers/position/rope/): nothing is added to the embeddings; queries and keys are rotated inside every attention layer.
+
+<Callout variant="corrected" title="Embedding scaling is not tied to RoPE" source="Vaswani et al. (2017) §3.4; LLaMA and Gemma code">
+My lesson's embedding class multiplies by $\sqrt{d}$ "to keep embedding magnitude comparable to the positional signal added next", then uses RoPE, where no positional signal is added. The $\sqrt d$ scale belongs to the original additive-sinusoid design; LLaMA does not use it, while Gemma keeps it as an initialisation choice. Either way it is unrelated to RoPE.
+</Callout>
+
+### Causal self-attention
+
+[Multi-head attention](/transformers/attention/multi-head-attention/) with a [causal mask](/transformers/attention/attention-masking/): each position attends to itself and earlier positions.
+
+<Stepper
+	title="My lesson's 4-token example: masking then softmax"
+	steps={[
+		{ title: 'Raw scaled scores', body: 'One head, four positions. Rows are queries.', grids: [{ rowLabels: ['p0', 'p1', 'p2', 'p3'], colLabels: ['p0', 'p1', 'p2', 'p3'], rows: [[0.5, 0.3, 0.8, 0.1], [0.2, 0.9, 0.4, 0.6], [0.1, 0.3, 0.7, 0.5], [0.4, 0.2, 0.6, 0.9]], heat: true }] },
+		{ title: 'Causal mask', body: 'Entries above the diagonal are set to −∞ (shown here as −9).', grids: [{ rowLabels: ['p0', 'p1', 'p2', 'p3'], colLabels: ['p0', 'p1', 'p2', 'p3'], rows: [[0.5, -9, -9, -9], [0.2, 0.9, -9, -9], [0.1, 0.3, 0.7, -9], [0.4, 0.2, 0.6, 0.9]], heat: true }] },
+		{ title: 'Row softmax', body: 'Future positions get exactly 0. Position 0 can only attend to itself (weight 1).', grids: [{ rowLabels: ['p0', 'p1', 'p2', 'p3'], colLabels: ['p0', 'p1', 'p2', 'p3'], rows: [[1, 0, 0, 0], [0.332, 0.668, 0, 0], [0.247, 0.302, 0.451, 0], [0.213, 0.175, 0.26, 0.352]], heat: true }] },
+	]}
+/>
+
+### Feed-forward network
+
+$\mathrm{FFN}(x)=W_2\,\phi(W_1x)$ with hidden width $d_{ff}=4d$ (an empirical capacity/compute choice). GELU in GPT-2; [SwiGLU](/foundations/building-blocks/swiglu/) with $d_{ff}\approx\tfrac83d$ in LLaMA-style models. It touches each token separately, so its cost is linear in sequence length.
+
+### The block in code
+
+```python
+import torch, torch.nn as nn, torch.nn.functional as F
+
+class DecoderBlock(nn.Module):
+    def __init__(self, d, n_heads, d_ff):
+        super().__init__()
+        self.h, self.dh = n_heads, d // n_heads
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.out = nn.Linear(d, d, bias=False)
+        self.ffn = nn.Sequential(nn.Linear(d, d_ff), nn.GELU(), nn.Linear(d_ff, d))
+
+    def attn(self, x, cos, sin):
+        B, T, D = x.shape
+        q, k, v = (t.view(B, T, self.h, self.dh).transpose(1, 2) for t in self.qkv(x).split(D, -1))
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)        # see the RoPE page
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)    # mask + softmax + mix
+        return self.out(y.transpose(1, 2).reshape(B, T, D))
+
+    def forward(self, x, cos, sin):
+        x = x + self.attn(self.ln1(x), cos, sin)    # residual 1
+        x = x + self.ffn(self.ln2(x))               # residual 2
+        return x
+```
+
+The full model: embedding → blocks → final norm → `nn.Linear(d, vocab)` (often tied to the embedding matrix).
+
+### Encoder vs decoder
+
+| | Encoder block (BERT) | Decoder-only block (GPT, LLaMA) | Decoder block of an encoder–decoder (T5) |
+| --- | --- | --- | --- |
+| Self-attention mask | None (bidirectional) | Causal | Causal |
+| Cross-attention | — | — | Yes, to the encoder output |
+| Training objective | Masked tokens | Next token | Next token given the source |
+| Norms, residuals, FFN | Same | Same | Same |
+
+<Callout variant="corrected" title="When the mask is the only difference" source="Vaswani et al. (2017), Fig. 1">
+My lesson states that "the only structural difference between an encoder block and a decoder block is the causal mask". That is exactly right for **encoder vs decoder-only** blocks. In encoder–decoder models (the original Transformer, T5, BART), each decoder block also has a [cross-attention](/transformers/attention/cross-attention/) sub-layer between self-attention and the FFN.
+</Callout>
+
+### Pre-LN vs post-LN
+
+The original Transformer normalised **after** each residual sum ($\mathrm{LN}(x+f(x))$). GPT-2 onwards normalise **before** each sub-layer ($x+f(\mathrm{LN}(x))$), leaving the residual stream untouched. Pre-LN trains stably at depth without long warm-ups, at the cost of a residual stream whose magnitude can grow, hence the final norm before the LM head. Details and a measured gradient comparison: [Pre-LN vs Post-LN](/foundations/normalization/pre-ln-vs-post-ln/).
+
+### The backward pass
+
+1. The loss is a scalar: mean cross-entropy over positions and batch.
+2. `loss.backward()` walks the computation graph backwards applying the chain rule at each operation (matmul, softmax, norm, residual add), producing $\partial\mathcal L/\partial\theta$ for every parameter (stored in `.grad`).
+3. `optimizer.step()` (AdamW) updates each parameter from its gradient and running moment estimates; `zero_grad()` clears gradients for the next batch.
+
+For a residual block, $\frac{\partial}{\partial x}\big(x+f(x)\big)=I+\frac{\partial f}{\partial x}$: an identity path through every block, so the gradient reaching layer 1 is never only a product of 48 Jacobians.
+
+<Added>
+**Measured, at initialisation** (48 pre-LN blocks, $d=64$): the gradient norm on block 1's FFN weights is 2.6 with residuals and 0.70 without, versus 0.90 and 0.16 at block 48. Because each block also normalises its input, removing residuals did not make gradients vanish outright here. Residuals matter for more than this one number: they carry the input signal itself through depth (pure attention stacks collapse towards rank-1 outputs, Dong et al. 2021), they make each block learn a small update to the stream, and they keep optimisation well conditioned as training proceeds. Residuals and normalisation together are what make very deep Transformers trainable.
+</Added>
+
+## A worked example: counting parameters
+
+Per layer: attention $4d^2$ ($W_Q,W_K,W_V,W_O$) + FFN $2\cdot d\cdot4d=8d^2$ = $12d^2$. Add embeddings $Vd$ and the LM head $Vd$ (unless tied).
+
+<Calculator
+	client:visible
+	title="Transformer size from its shape"
+	inputs={[
+		{ id: 'L', label: 'Layers', min: 1, max: 128, value: 32 },
+		{ id: 'd', label: 'Width d', min: 256, max: 16384, value: 4096, log: true },
+		{ id: 'V', label: 'Vocabulary', min: 1000, max: 260000, value: 32000, log: true },
+	]}
+	outputs={[
+		{ label: 'Blocks 12·L·d²', expr: '12*L*d*d', format: 'params' },
+		{ label: 'Embedding + LM head 2·V·d', expr: '2*V*d', format: 'params' },
+		{ label: 'Total', expr: '12*L*d*d + 2*V*d', format: 'params', main: true },
+		{ label: 'Training FLOPs per token ≈ 6 × params', expr: '6*(12*L*d*d + 2*V*d)', format: 'flops' },
+	]}
+	caption="LLaMA-2-7B shape: ≈ 6.70B (official 6.74B). GPT-2 small (L = 12, d = 768, V = 50,257) shows 162M here; its LM head is tied to the embedding, so subtract V·d (38.6M) and add 0.8M learned positions: ≈ 124M."
+/>
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A residual stream flows through the model like a shared notebook. Each attention layer lets tokens read each other's notes and append what they learned; each FFN lets every token think privately and append its conclusions. Nothing is erased; layers only add.
+</TabItem>
+<TabItem label="💾 Cost">
+Training ≈ 6 FLOPs per parameter per token (2 forward, 4 backward), plus attention's $O(N^2d)$. Inference ≈ 2 FLOPs per parameter per token plus attention over the [KV cache](/transformers/efficient-attention/kv-cache/).
+</TabItem>
+<TabItem label="🏭 Production">
+Modern LLMs keep this skeleton and swap parts: RMSNorm for LayerNorm, SwiGLU FFN, RoPE, GQA, no biases, sometimes MoE FFNs. See [LLaMA and Mistral](/transformers/architecture/llama-mistral/) and [architecture families](/transformers/architecture/architecture-families/).
+</TabItem>
+<TabItem label="🎤 Interview">
+Draw the pipeline, then one block with both residuals; say "pre-LN"; state that the causal mask is the decoder-only difference; explain backward as chain rule → `.grad` → optimizer update; give $12Ld^2$.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | RNN / LSTM | Transformer |
+| --- | --- | --- |
+| Parallel over positions in training | No | Yes |
+| Path between distant tokens | $O(N)$ steps | 1 step |
+| Cost in sequence length | $O(N)$ | $O(N^2)$ attention |
+| Inference memory | Fixed state | KV cache grows with $N$ |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Describing the wrong block">
+The classic interview slip (the one my lesson was written to fix): explaining an "encoder" forward pass but drawing a causal mask, or vice versa. Decide first which model you are describing.
+</Callout>
+
+<Callout variant="gotcha" title="Forgetting the final norm or the shift">
+In a pre-LN model, dropping the final norm destabilises the logits. And the LM loss compares logits at position $t$ with the token at $t+1$; forgetting the shift trains the model to copy its input.
+</Callout>

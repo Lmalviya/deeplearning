@@ -121,7 +121,15 @@ function RunCard({ card }: { card: PracticeCard }) {
 		setValue(null);
 	}, [card.id]);
 
+	const needsLocal = /^\s*(import|from)\s+(torch|transformers|tiktoken|sentence_transformers)\b/m.test(card.code ?? '');
+
 	async function run() {
+		if (needsLocal) {
+			setOut('This snippet needs PyTorch (or another library the in-browser Python cannot load). Run it locally; the stored answer is shown below.');
+			setValue(null);
+			setStatus('done');
+			return;
+		}
 		setStatus('loading');
 		try {
 			const { runPython } = await import('../lib/pyodide');
@@ -154,7 +162,7 @@ function RunCard({ card }: { card: PracticeCard }) {
 					<input type="number" step="any" value={guess} onChange={(e) => setGuess(e.target.value)} />
 				</label>
 				<button type="button" className="btn btn-run" onClick={run} disabled={status === 'loading' || guess.trim() === ''}>
-					{status === 'loading' ? 'Running… (first run loads Python, ~10 s)' : '▶ Run and compare'}
+					{status === 'loading' ? 'Running… (first run loads Python, ~10 s)' : needsLocal ? 'Reveal answer (run locally)' : '▶ Run and compare'}
 				</button>
 			</div>
 			{guess.trim() === '' && status === 'idle' && <p className="pr-muted">Commit to a number first. Guessing is the point.</p>}
@@ -163,8 +171,8 @@ function RunCard({ card }: { card: PracticeCard }) {
 					<pre className="pr-out">{out || '(no output)'}</pre>
 					{target !== null && (
 						<p className={`pr-verdict is-${verdict}`}>
-							Actual: <strong>{target.toLocaleString(undefined, { maximumSignificantDigits: 6 })}</strong>
-							{card.unit ? ` ${card.unit}` : ''}. Your guess: {g?.toLocaleString(undefined, { maximumSignificantDigits: 6 })}.{' '}
+							Actual: <strong>{target.toLocaleString('en-US', { maximumSignificantDigits: 6 })}</strong>
+							{card.unit ? ` ${card.unit}` : ''}. Your guess: {g?.toLocaleString('en-US', { maximumSignificantDigits: 6 })}.{' '}
 							{verdict === 'close' ? 'Spot on.' : verdict === 'near' ? 'In the right ballpark.' : 'Off by a lot: work out which step you got wrong.'}
 						</p>
 					)}

@@ -1,0 +1,280 @@
+---
+title: Adam
+description: Momentum on the gradient plus RMSProp-style per-parameter scaling, with bias correction. The default optimizer for deep learning — and why its two moment buffers cost 8 bytes per parameter.
+tags: [optimization, training, memory]
+level: intermediate
+prerequisites: [foundations/optimization/sgd-and-momentum, foundations/optimization/adagrad-rmsprop]
+related: [foundations/optimization/adamw, pretraining/systems/training-memory-budget, fine-tuning/peft/paged-optimizers, foundations/numerics/mixed-precision-training]
+created: 2026-12-01
+last_reviewed: 2026-12-01
+review_interval_days: 7
+sidebar:
+  order: 3
+tldr:
+  - "**Adam** keeps two running averages per parameter: $m$ (mean gradient, momentum) and $v$ (mean squared gradient, scale). Step: $-\\eta\\,\\hat m/(\\sqrt{\\hat v}+\\epsilon)$."
+  - "**Bias correction** $\\hat m=m/(1-\\beta_1^t)$, $\\hat v=v/(1-\\beta_2^t)$ undoes the zero initialisation. For β₂ = 0.999 it matters for thousands of steps, not just a few (still 10× at t = 100)."
+  - "Defaults: β₁ = 0.9, β₂ = 0.999, ε = 1e−8, η = 1e−3. **LLM pretraining uses β₂ = 0.95** (shorter memory, fewer loss spikes)."
+  - "**Optimizer state = 8 bytes/param** (two FP32 buffers): 56 GB for a 7B model, more than the BF16 weights (14 GB). This is what ZeRO, 8-bit Adam, paged optimizers and PEFT attack."
+  - "Each step is roughly η in size whatever the gradient scale, which is why Adam is robust across layers with very different gradients (Transformers)."
+  - "Use **AdamW** (decoupled weight decay), not Adam + L2."
+key_formulas:
+  - label: Adam update
+    tex: 'm_t=\beta_1m_{t-1}+(1-\beta_1)g_t,\quad v_t=\beta_2v_{t-1}+(1-\beta_2)g_t^2,\quad \theta_t=\theta_{t-1}-\eta\,\frac{m_t/(1-\beta_1^t)}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon}'
+  - label: Optimizer-state memory with FP32 moments
+    tex: '\text{Adam state}=2\times4\ \text{bytes}\times P\ \ (=56\ \text{GB for }P=7\text{B})'
+quick_gotchas:
+  - "Adam's first step is ±η for every parameter (m̂ = g, v̂ = g²), so a too-large η hurts immediately; warmup exists partly because of this."
+  - "Adam + weight_decay in torch.optim.Adam is L2-through-the-gradient, not decoupled decay. Use AdamW."
+  - "1e-3 is far too high for fine-tuning a pretrained model; full fine-tuning uses ~1e-5 to 5e-5."
+coverage:
+  covered: [definition, motivation, math, tradeoffs, interview, failure-modes]
+  added: [visual, intuition, code, cost, production]
+  thin: []
+sources:
+  - re/Optimizer/Chapter_1.md § 6 Adam, § 8–11
+  - LLM_Training/Chapter_04/lesson_01.md § 2 (β1, β2, ε) and § 4 (worked update)
+  - LLM_Training/Chapter_04/lesson_02.md § 4 Why β2 = 0.95
+  - Issues_and_Debugging/01_optimization.md § A6 Optimizer mismatch
+references:
+  - title: Kingma & Ba (2015). Adam — A Method for Stochastic Optimization
+    url: https://arxiv.org/abs/1412.6980
+  - title: Wilson et al. (2017). The Marginal Value of Adaptive Gradient Methods in Machine Learning
+    url: https://arxiv.org/abs/1705.08292
+  - title: Dettmers et al. (2022). 8-bit Optimizers via Block-wise Quantization
+    url: https://arxiv.org/abs/2110.02861
+  - title: Shazeer & Stern (2018). Adafactor — Adaptive Learning Rates with Sublinear Memory Cost
+    url: https://arxiv.org/abs/1804.04235
+  - title: Brown et al. (2020) and Touvron et al. (2023) — GPT-3 and LLaMA use β₂ = 0.95
+    url: https://arxiv.org/abs/2302.13971
+  - title: Wortsman et al. (2023). Small-scale proxies for large-scale Transformer training instabilities (ε and update-size effects)
+    url: https://arxiv.org/abs/2309.14322
+practice:
+  recall:
+    - q: Write the Adam update with bias correction.
+      a: "$m=\\beta_1m+(1-\\beta_1)g$, $v=\\beta_2v+(1-\\beta_2)g^2$, $\\hat m=m/(1-\\beta_1^t)$, $\\hat v=v/(1-\\beta_2^t)$, $\\theta\\leftarrow\\theta-\\eta\\,\\hat m/(\\sqrt{\\hat v}+\\epsilon)$."
+    - q: Why does Adam need bias correction?
+      a: "m and v start at 0, so early averages are biased towards 0 (at t = 1, m = 0.1g). Dividing by 1 − β^t rescales them to unbiased estimates. Without it, v would be tiny early on and the first steps would be far too large."
+    - q: How much memory do Adam's states take for a 7B-parameter model?
+      a: "Two FP32 buffers (m and v) = 8 bytes per parameter = 56 GB. With BF16 weights (14 GB), BF16 grads (14 GB) and FP32 master weights (28 GB), full mixed-precision training needs about 112 GB before activations."
+    - q: Why do LLMs use β₂ = 0.95 instead of 0.999?
+      a: "β₂ = 0.999 averages squared gradients over roughly the last 1,000 steps. If gradient scale changes suddenly (a rare large gradient after a quiet stretch), that stale, small v gives a huge update and a loss spike. With 0.95 (about 20 steps of memory) v adapts quickly. Large batches already average out noise, so the long memory is not needed. GPT-3 and LLaMA use 0.95."
+    - q: What does ε do in Adam?
+      a: "It prevents division by zero and caps the largest step at about η/ε when √v̂ is tiny. If it is too large relative to √v̂, it damps updates for parameters with small gradients, turning Adam into scaled SGD for them."
+  grill:
+    - q: "In my notes' worked AdamW step (t = 100, β₂ = 0.999) bias correction was called 'negligible'. Is it?"
+      a: "No. 1 − 0.9¹⁰⁰ ≈ 1, so m̂ ≈ m, but 1 − 0.999¹⁰⁰ ≈ 0.095, so v̂ is about 10.5× larger than v and √v̂ about 3.2× larger. The actual update is about 1.6e−4, not 5e−4. With β₂ = 0.999 the correction matters for a few thousand steps (0.63 at t = 1,000, 0.95 at t = 3,000)."
+    - q: Can Adam generalise worse than SGD?
+      a: "Yes, observed especially on image classification (Wilson et al., 2017): adaptive scaling can converge to solutions that generalise worse than SGD with momentum and a tuned schedule. For Transformers adaptive methods work reliably and SGD trains poorly, so the trade-off goes the other way."
+    - q: Name three ways to cut Adam's memory.
+      a: "Shard it across GPUs (ZeRO stage 1 / FSDP); quantise the states (8-bit Adam via bitsandbytes, ~2 B/param); use a factored or momentum-free optimizer (Adafactor stores row and column statistics instead of a full v). Or train far fewer parameters (LoRA), so the state is tiny. Paged optimizers move states to CPU memory when the GPU runs short."
+  breakit:
+    - title: Transformer won't train with SGD
+      symptoms: "A new attention variant trains very slowly and unstably with SGD + momentum at every learning rate tried. The team concludes the architecture is broken."
+      postmortem: "Optimizer mismatch. Transformers have hugely different gradient scales across embeddings, attention and output layers; one global step size cannot suit them all. Swapping only the optimizer to AdamW (same LR search) trains smoothly. Optimizer is cheaper to test than architecture — check it first."
+      root_cause: Using a non-adaptive optimizer on a model with very non-uniform gradient scales.
+  runit:
+    - prompt: "Adam at t = 100 with β₂ = 0.999. By what factor is v̂ larger than v because of bias correction?"
+      code: |
+        b1, b2, t = 0.9, 0.999, 100
+        print("first-moment correction 1/(1-b1^t):", round(1 / (1 - b1**t), 5))
+        for T in (10, 100, 1000, 3000):
+            print(T, round(1 / (1 - b2**T), 3))
+        print(round(1 / (1 - b2**t), 2))
+      answer: 10.5
+      tolerance: 0.02
+      explain: "1 − 0.999¹⁰⁰ = 0.0952, so v̂ = 10.5 v and the denominator √v̂ is 3.2× larger than √v. The first-moment correction is already ≈ 1. With β₂ = 0.95 the correction would be gone by step 100."
+  explain:
+    prompt: Explain Adam and its memory cost in two minutes.
+    script: |
+      Adam combines two ideas. Momentum: keep a running average of the gradient, m, so noise cancels and consistent directions build up. And RMSProp: keep a running average of the squared gradient, v, and divide by its square root, so every parameter gets its own step size. The step is m over root v, times the learning rate, so each parameter moves by roughly the learning rate whatever its gradient scale. That is why Adam works across the very different layers of a Transformer.
+
+      Both averages start at zero, so early on they are biased low; Adam divides them by one minus beta to the t. With beta-two 0.999 that correction lasts thousands of steps. Large language models use beta-two 0.95, so the variance estimate adapts quickly and rare big gradients do not cause spikes.
+
+      The cost is memory: m and v are two FP32 numbers per parameter, 8 bytes, 56 gigabytes for a 7-billion-parameter model, four times the BF16 weights. Sharding with ZeRO, 8-bit optimizer states, Adafactor or training only LoRA adapters are the ways around it. And always use AdamW for weight decay.
+changelog:
+  - date: 2026-12-01
+    summary: Merged the Adam sections of the optimizer chapter, hyperparameter lessons and optimizer-mismatch notes; corrected the bias-correction-at-t=100 claim and ε's role; added optimizer-state memory (missing concept), 8-bit Adam, Adafactor, β₂ plot and race.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import OptimizerRace from '../../../../components/viz/OptimizerRace';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+import Calculator from '../../../../components/viz/Calculator';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+[Momentum](/foundations/optimization/sgd-and-momentum/) smooths the direction of the steps but uses one step size for every parameter. [RMSProp](/foundations/optimization/adagrad-rmsprop/) gives every parameter its own step size but follows the raw, noisy gradient. Transformers need both: their gradients are noisy, and their scales differ by orders of magnitude between embeddings, attention projections and the output head. My debugging notes say it plainly: for Transformers, per-parameter adaptivity "isn't a minor tweak, it's often load-bearing".
+
+## The key idea
+
+Track two running averages per parameter. The **first moment** $m$ is the average gradient: it gives direction, like momentum. The **second moment** $v$ is the average squared gradient: it gives the typical scale. Step along $m$, divided by $\sqrt v$. Then fix one technical problem, that both averages start at zero, with **bias correction**. The name is "Adaptive Moment Estimation".
+
+## How it works
+
+### The update
+
+$$
+\begin{aligned}
+m_t&=\beta_1m_{t-1}+(1-\beta_1)\,g_t &&\text{first moment (momentum)}\\
+v_t&=\beta_2v_{t-1}+(1-\beta_2)\,g_t^2 &&\text{second moment (scale)}\\
+\hat m_t&=\frac{m_t}{1-\beta_1^t},\qquad \hat v_t=\frac{v_t}{1-\beta_2^t} &&\text{bias correction}\\
+\theta_t&=\theta_{t-1}-\eta\,\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}
+\end{aligned}
+$$
+
+Defaults from the paper: $\beta_1=0.9$, $\beta_2=0.999$, $\epsilon=10^{-8}$, $\eta=10^{-3}$. The ratio $\hat m/\sqrt{\hat v}$ is roughly "average gradient divided by typical gradient size", a number between about −1 and 1. So **each parameter moves by roughly η per step**, whether its gradients are $10^{-6}$ or $10^{3}$. That scale-invariance is the whole point.
+
+### Why bias correction
+
+$m$ and $v$ start at 0. At step 1, $m_1=(1-\beta_1)g_1=0.1\,g_1$ and $v_1=0.001\,g_1^2$: both far too small. Dividing by $1-\beta^t$ fixes this exactly: $\hat m_1=g_1$, $\hat v_1=g_1^2$, so the first step is $\eta\,g_1/|g_1|=\pm\eta$ for **every** parameter. As $t$ grows, $\beta^t\to0$ and the correction fades.
+
+How fast it fades depends on β. For $\beta_1=0.9$ it is gone after a few dozen steps. For $\beta_2=0.999$ it takes **thousands**:
+
+<FunctionPlot
+	client:visible
+	title="Bias-correction factor 1/(1 − βᵗ) over training steps"
+	x={[1, 5000]}
+	logX
+	logY
+	y={[1, 1000]}
+	xLabel="step t"
+	yLabel="correction factor"
+	curves={[
+		{ label: 'β₁ = 0.9', expr: '1/(1 - pow(0.9, x))' },
+		{ label: 'β₂ = 0.999', expr: '1/(1 - pow(0.999, x))' },
+		{ label: 'β₂ = 0.95', expr: '1/(1 - pow(0.95, x))' },
+	]}
+	caption="With β₂ = 0.999, v̂ is still 10.5× larger than v at step 100 and 1.6× at step 1,000. With β₂ = 0.95 (common for LLMs) the correction is negligible after about 100 steps."
+/>
+
+<Callout variant="corrected" title="Bias correction is not negligible at t = 100 for β₂ = 0.999" source="Kingma & Ba (2015); direct calculation">
+My hyperparameter lesson traced one AdamW step at $t=100$ with $\beta_2=0.999$ and said "bias correction ≈ negligible at t = 100", giving an update of ≈ 5.0×10⁻⁴. That is true for $\beta_1$ ($1-0.9^{100}\approx1$) but not for $\beta_2$: $1-0.999^{100}\approx0.095$, so $\hat v\approx10.5\,v$ and $\sqrt{\hat v}\approx3.2\sqrt v$. Redoing the step ($\theta=0.5$, $g=0.02$, $m_{t-1}=0.01$, $v_{t-1}=0.0005$, $\eta=10^{-3}$, weight decay 0.01): $\hat m=0.011$, $\sqrt{\hat v}=0.0725$, update $=10^{-3}(0.152+0.005)\approx1.57\times10^{-4}$, so $\theta\to0.49984$. The lesson's point, that per-step changes are tiny and need FP32 master weights, still holds.
+</Callout>
+
+### Choosing β₁, β₂ and ε
+
+**β₁ = 0.9** is almost never changed: it averages the direction over about 10 steps.
+
+**β₂** sets how long the scale estimate remembers: about $1/(1-\beta_2)$ steps, so 1,000 steps for 0.999 and 20 for 0.95. Large-scale LLM training (GPT-3, LLaMA, most open recipes) uses **β₂ = 0.95**. Two reasons, which reinforce each other. With huge batches, each gradient already averages millions of tokens, so long temporal smoothing adds little. And a long memory reacts slowly: if a parameter has had small gradients for a long stretch and then gets a large one, the stale, small $v$ produces a very large step, which shows up as a loss spike. A shorter memory adapts within a few steps.
+
+**ε** prevents division by zero and caps the largest possible step at about $\eta/\epsilon$. It is rarely tuned, but if it is large compared with $\sqrt{\hat v}$ (parameters whose gradients are tiny, or late in long runs when gradients shrink), it dominates the denominator and Adam silently turns into scaled SGD for those parameters. Some large-scale recipes lower ε to 1e−15 or similar for this reason.
+
+<Callout variant="corrected" title="ε caps the step; it is not a floor on the learning rate" source="Kingma & Ba (2015) update rule">
+My optimizer chapter says ε "acts as a floor on the effective lr". It is the other way round: ε puts a **ceiling** on the step size. When $\sqrt{\hat v}\ll\epsilon$, the update is $\eta\hat m/\epsilon$, so the effective learning rate is limited to $\eta/\epsilon$ (and, if ε is too big, made smaller than intended).
+</Callout>
+
+<OptimizerRace
+	client:visible
+	surface="rosenbrock"
+	optimizers={['sgd', 'momentum', 'rmsprop', 'adam']}
+	caption="On the curved Rosenbrock valley, SGD needs a tiny learning rate to stay stable and barely moves. Momentum helps along the valley. RMSProp adapts the scale but wanders. Adam combines both and reaches the minimum at (1, 1) within the 150 steps."
+/>
+
+### The memory cost: optimizer states
+
+<Added>
+Adam's adaptivity is paid for in memory. Each parameter carries **two extra FP32 numbers**, $m$ and $v$: 8 bytes per parameter. For a 7B model that is **56 GB of optimizer state**, four times the 14 GB of BF16 weights. In standard mixed-precision training the full budget is 2 (BF16 weights) + 2 (BF16 gradients) + 4 (FP32 master weights) + 8 (Adam states) = **16 bytes per parameter**, 112 GB for 7B before any activations (see the [training memory budget](/pretraining/systems/training-memory-budget/)). That is why "Adam states" is the first thing every memory-saving technique attacks:
+
+- **Shard them** across GPUs: ZeRO stage 1 / FSDP ([ZeRO and FSDP](/pretraining/systems/zero-fsdp/)).
+- **Quantise them**: 8-bit Adam (bitsandbytes, Dettmers et al.) stores $m$ and $v$ in block-wise 8-bit, ≈ 2 bytes per parameter, with almost no quality loss.
+- **Factor them**: Adafactor stores only row and column averages of $v$ for each matrix and drops $m$, giving sub-linear memory.
+- **Page them**: [paged optimizers](/fine-tuning/peft/paged-optimizers/) move states to CPU RAM when GPU memory spikes.
+- **Avoid them**: train only a small adapter ([LoRA](/fine-tuning/peft/lora/)), so the state is a few hundred MB.
+</Added>
+
+<Calculator
+	client:visible
+	title="Optimizer-state memory"
+	inputs={[{ id: 'P', label: 'Trainable parameters (billions)', min: 0.01, max: 70, step: 0.01, value: 7 }]}
+	outputs={[
+		{ label: 'Adam / AdamW (FP32 m, v)', expr: 'P*8', format: 'gb', main: true },
+		{ label: '8-bit Adam', expr: 'P*2', format: 'gb' },
+		{ label: 'SGD + momentum (FP32)', expr: 'P*4', format: 'gb' },
+		{ label: 'Full mixed-precision training (16 B/param)', expr: 'P*16', format: 'gb' },
+	]}
+	caption="7B full fine-tuning with AdamW: 56 GB of states alone. LoRA on q and v at rank 16 trains about 0.0084B parameters: 0.07 GB of states."
+/>
+
+## A worked example
+
+One parameter, three steps with gradients $g=[0.5,\ 0.4,\ -0.2]$, $\eta=0.1$, default betas.
+
+| Step | $m$ | $v$ | $\hat m$ | $\sqrt{\hat v}$ | Step $\eta\hat m/\sqrt{\hat v}$ |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0.0500 | 0.000250 | 0.500 | 0.500 | 0.100 |
+| 2 | 0.0850 | 0.000410 | 0.447 | 0.453 | 0.0988 |
+| 3 | 0.0565 | 0.000449 | 0.208 | 0.387 | 0.0538 |
+
+Step 1 moves exactly $\eta$, as predicted. When the gradient flips sign at step 3, the momentum in $m$ keeps the step positive but smaller: the average direction has weakened.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="📐 Math">
+**Sign-like behaviour.** If gradients are consistent, $\hat m\approx g$ and $\sqrt{\hat v}\approx|g|$, so the step is $\approx\eta\,\mathrm{sign}(g)$. Adam is close to "sign SGD with momentum", which explains its insensitivity to gradient scale and also why it reaches a fixed step size near minima instead of slowing down. That is one reason learning-rate decay matters for Adam.
+
+**Signal-to-noise view.** $\hat m/\sqrt{\hat v}$ is roughly the gradient mean over its root-mean-square. Noisy coordinates (mean small relative to spread) take small steps automatically; consistent coordinates take full steps.
+</TabItem>
+<TabItem label="🧠 Intuition">
+Momentum is a car that keeps rolling. RMSProp is a driver who drives slowly on bumpy roads and fast on smooth ones. Adam is both, with a fuel gauge that reads correctly from the first minute (bias correction) instead of starting on empty.
+</TabItem>
+<TabItem label="💾 Cost">
+- **Memory**: 8 B/param of FP32 state (see above). With master weights and gradients: 16 B/param for mixed-precision training.
+- **Compute**: about 10 element-wise operations per parameter per step; small compared with the forward and backward passes, but it is pure memory-bandwidth work. Fused implementations (`fused=True` in PyTorch) read and write each buffer once.
+</TabItem>
+<TabItem label="🏭 Production">
+- Use `torch.optim.AdamW(..., fused=True)` on CUDA.
+- LLM pretraining: β₁ = 0.9, β₂ = 0.95, ε = 1e−8 (sometimes smaller), weight decay 0.1, gradient clipping at 1.0.
+- Fine-tuning: lower learning rates (full fine-tuning ~1e−5–5e−5; LoRA ~1e−4–2e−4), keep β₂ at 0.999 or 0.95 as the base recipe did.
+- Memory-limited fine-tuning: `bitsandbytes` 8-bit or paged AdamW (`optim="paged_adamw_8bit"` in Hugging Face Trainer).
+</TabItem>
+<TabItem label="🎤 Interview">
+**"Why β₂ = 0.999 vs β₁ = 0.9?"** The second moment is a noisy scale estimate that benefits from long averaging; the direction can adapt faster. For large-batch LLM training, β₂ is lowered to 0.95 so the scale estimate reacts quickly and stale estimates do not cause loss spikes.
+
+**"Why does Adam use 8 bytes per parameter?"** Two FP32 buffers, the first and second moments. For a 7B model that is 56 GB, the largest single memory item in full fine-tuning.
+</TabItem>
+</Tabs>
+
+## Code
+
+```python
+import torch
+
+p = torch.nn.Parameter(torch.tensor([1.0]))
+opt = torch.optim.Adam([p], lr=0.1)            # betas=(0.9, 0.999), eps=1e-8
+for g in [0.5, 0.4, -0.2]:
+    opt.zero_grad()
+    p.grad = torch.tensor([g])
+    before = p.item()
+    opt.step()
+    st = opt.state[p]
+    print(f"step={int(st['step'])}  m={st['exp_avg'].item():.4f}  v={st['exp_avg_sq'].item():.6f}  update={before - p.item():.4f}")
+```
+
+Expected output: updates of `0.1000`, `0.0988`, `0.0538`, with m and v matching the table above.
+
+## Trade-offs and comparisons
+
+| | SGD + momentum | Adam | AdamW | 8-bit AdamW | Adafactor |
+| --- | --- | --- | --- | --- | --- |
+| State per param | 4 B | 8 B | 8 B | ≈ 2 B | sub-linear |
+| Per-parameter scaling | No | Yes | Yes | Yes | Yes (factored) |
+| Weight decay | Correct | Coupled (L2) | **Decoupled** | Decoupled | Configurable |
+| Typical use | CNNs | Older recipes | **Default** | Memory-limited fine-tuning | T5-style, TPU training |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Plain Adam with weight_decay">
+`torch.optim.Adam(weight_decay=…)` adds L2 to the gradient, which then gets divided by √v̂, so heavily-updated weights are barely regularised. Use [AdamW](/foundations/optimization/adamw/).
+</Callout>
+
+<Callout variant="gotcha" title="The default learning rate when fine-tuning">
+1e−3 can wreck a pretrained model in a few steps. Use ~1e−5–5e−5 for full fine-tuning and ~1e−4 for LoRA.
+</Callout>
+
+<Callout variant="gotcha" title="Resuming without optimizer state">
+Restarting from a checkpoint that saved weights but not $m$, $v$ and the step count resets bias correction and momentum: expect a loss spike. Save and load the optimizer state.
+</Callout>

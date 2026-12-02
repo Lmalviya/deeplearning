@@ -1,0 +1,286 @@
+---
+title: Mixture of Experts (MoE)
+description: Replace each dense feed-forward layer with many expert FFNs and a router that sends each token to a few of them — top-k routing, load-balancing losses, expert capacity and token dropping, total vs active parameters, and how MoE changes training and serving.
+tags: [transformers, architecture, moe, scaling]
+level: advanced
+prerequisites: [transformers/architecture/transformer, foundations/building-blocks/softmax]
+related: [transformers/architecture/architecture-families, transformers/architecture/llama-mistral, transformers/efficient-attention/multi-head-latent-attention]
+created: 2026-12-02
+last_reviewed: 2026-12-02
+review_interval_days: 14
+sidebar:
+  order: 4
+tldr:
+  - "An MoE layer has $N$ expert FFNs and a linear **router**; each token goes to its **top-$K$** experts and their outputs are mixed by the renormalised router probabilities."
+  - "**Total** parameters (memory) and **active** parameters (compute per token) separate: Mixtral 8×7B has 46.7B total, 12.9B active (2 of 8 experts)."
+  - "Routers collapse onto a few experts unless pushed: auxiliary loss $\\alpha N\\sum_i f_iP_i$ (value 1 when balanced), router z-loss, noise; DeepSeek-V3 balances with a per-expert bias instead."
+  - "Training kernels give each expert a **capacity** $C=\\lfloor TK/N\\cdot\\mathrm{cf}\\rfloor$; overflow tokens are **dropped** and pass through the residual. Modern 'dropless' kernels avoid this."
+  - "Costs: all experts must sit in memory, expert parallelism needs all-to-all communication, and new hyperparameters ($N$, $K$, cf, α) appear. Quality lands between a dense model of the active size and one of the total size."
+key_formulas:
+  - label: Router and top-k gating
+    tex: 'p=\mathrm{softmax}(W_r^\top x),\quad g_i=\frac{p_i\,\mathbb 1[i\in\mathrm{TopK}(p)]}{\sum_{j\in\mathrm{TopK}}p_j},\quad y=\sum_i g_i\,E_i(x)'
+  - label: Load-balancing loss
+    tex: '\mathcal L_{aux}=\alpha\,N\sum_{i=1}^Nf_i\,P_i'
+  - label: Expert capacity
+    tex: 'C=\Big\lfloor\frac{T\cdot K}{N}\cdot\mathrm{cf}\Big\rfloor'
+quick_gotchas:
+  - "All experts must be loaded even though only K run per token; MoE saves compute, not memory."
+  - "The aux loss is ≥ 1 by construction (times α); a logged value near zero means a bug or that α is already applied."
+  - "Batch-size-1 decoding touches only K experts per token but different tokens touch different experts, so memory bandwidth savings are smaller than the FLOP savings."
+coverage:
+  covered: [definition, motivation, math, code, cost, tradeoffs, failure-modes, interview, production]
+  added: [visual]
+  thin: []
+sources:
+  - llm_basic/06_llm_architecture_comparision.ipynb § Mistral and Mixture of Experts, § MoE core concepts (routing, collapse and aux loss, capacity and overflow, sparse vs active)
+  - LLM_Training/01_PreTraining/lesson_04.md (all)
+  - Fine_Tuning/5_Training_Objectives/Lesson_5_7 § Mixture of Experts — the bridge
+references:
+  - title: Shazeer et al. (2017). Outrageously Large Neural Networks — The Sparsely-Gated Mixture-of-Experts Layer
+    url: https://arxiv.org/abs/1701.06538
+  - title: Fedus, Zoph & Shazeer (2022). Switch Transformers — Scaling to Trillion Parameter Models with Simple and Efficient Sparsity
+    url: https://arxiv.org/abs/2101.03961
+  - title: Zoph et al. (2022). ST-MoE — Designing Stable and Transferable Sparse Expert Models (router z-loss)
+    url: https://arxiv.org/abs/2202.08906
+  - title: Jiang et al. (2024). Mixtral of Experts
+    url: https://arxiv.org/abs/2401.04088
+  - title: Dai et al. (2024). DeepSeekMoE — Towards Ultimate Expert Specialization
+    url: https://arxiv.org/abs/2401.06066
+  - title: DeepSeek-AI (2024). DeepSeek-V3 Technical Report (auxiliary-loss-free balancing)
+    url: https://arxiv.org/abs/2412.19437
+  - title: Gale et al. (2023). MegaBlocks — Efficient Sparse Training with Mixture-of-Experts
+    url: https://arxiv.org/abs/2211.15841
+practice:
+  recall:
+    - q: How does top-k routing work?
+      a: "A linear router scores each expert, s = W_rᵀx; softmax gives probabilities; keep the top K, renormalise them to sum to 1, run only those K experts on the token, and return the gate-weighted sum of their outputs."
+    - q: What are total and active parameters?
+      a: "Total: every weight in the model, including all experts; it sets memory, since all experts must be loaded. Active: the weights one token actually uses (attention, shared parts, K experts); it sets FLOPs per token. Mixtral 8×7B: 46.7B total, 12.9B active."
+    - q: Why does MoE need a load-balancing loss, and how does it work?
+      a: "Routing is self-reinforcing: experts that get more tokens improve, so the router sends them more, until a few experts do everything (collapse). The aux loss αN Σ f_i P_i multiplies each expert's actual token fraction f_i (not differentiable) by its mean router probability P_i (differentiable); it is smallest (1 before α) when both are uniform and pushes probability away from overloaded experts."
+    - q: What are expert capacity and token dropping?
+      a: "For efficient parallel dispatch each expert gets a fixed buffer C = ⌊T·K/N · cf⌋. Tokens routed to a full expert are dropped for that expert: they skip it and continue through the residual (still processed by their other expert if K = 2)."
+  grill:
+    - q: Your MoE's aux loss reads ~0, yet 2 of 8 experts get almost no tokens. What do you check?
+      a: "N Σ f_i P_i equals 1 under perfect balance and grows with imbalance, so a value near 0 cannot be the unscaled loss: either the logged number already includes a tiny α, or the loss is broken (computed on detached tensors, over the wrong axis, masked, or α = 0). Check the implementation and per-expert token counts; also look at router logits for the dead experts (stuck far below the others) and at capacity/dispatch bugs. Fixes: correct the loss, router z-loss, noise or bias-based balancing, re-initialise dead experts."
+    - q: Is MoE quality equal to a dense model of the same total size?
+      a: "Usually not; it lands between a dense model of the active size and one of the total size, closer to the latter at large scale. Mixtral 8×7B (12.9B active) matched or beat LLaMA-2-70B on many benchmarks, but per total parameter a dense model is typically stronger. MoE buys quality per FLOP, paying in memory."
+    - q: Why K = 2 rather than 1?
+      a: "Two experts give each token a blend and more experts get gradient each step, which helps stability and specialisation (Shazeer 2017, Mixtral). But K = 1 works: Switch Transformer trained trillion-parameter models with top-1 routing, halving router compute and communication. K is a trade-off, not a rule."
+  breakit:
+    - title: MoE pretraining loss plateaus early and experts look identical
+      symptoms: "A 16-expert MoE trains fine for 2,000 steps, then loss improvement slows. Dashboards show experts 3 and 11 receive 70% of tokens; several experts receive under 0.5%. The logged aux loss is 0.004."
+      postmortem: "Router collapse with an ineffective balancing loss: the logged 0.004 was α·L_aux with α = 0.001, so the unscaled loss was ≈ 4, far from the balanced value 1, but α was too small to matter. Fix: raise α to ~0.01, add router z-loss, check that f_i/P_i are computed over all tokens in the global batch (not per device only), consider bias-based balancing; restart or re-initialise starved experts."
+      root_cause: Load-balancing loss too weak to prevent routing collapse.
+  runit:
+    - prompt: "Router logits for one token over 4 experts are [2.1, 0.4, 3.5, 1.0]. With top-2 routing, what gate weight does the best expert get after renormalisation? (2 decimals)"
+      code: |
+        import numpy as np
+        logits = np.array([2.1, 0.4, 3.5, 1.0])
+        p = np.exp(logits) / np.exp(logits).sum()
+        top2 = np.argsort(p)[-2:][::-1]
+        g = p[top2] / p[top2].sum()
+        print("softmax:", p.round(3), "| experts:", top2 + 1, "| gates:", g.round(3))
+        print(round(g[0], 2))
+      answer: 0.80
+      tolerance: 0.01
+      explain: "Softmax gives [0.180, 0.033, 0.728, 0.060]; top-2 are E3 and E1; renormalised gates 0.728/0.908 = 0.80 and 0.20."
+changelog:
+  - date: 2026-12-02
+    summary: Merged the notebook's MoE core concepts, LT lesson 4 and the FT MoE note; corrected the router softmax example, the K = 1 claim and 'at 46B quality'; added aux-loss floor reasoning, DeepSeek-style balancing, dropless kernels, calculators and practice.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Added from '../../../../components/Added.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import Calculator from '../../../../components/viz/Calculator';
+import Stepper from '../../../../components/Stepper.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## The problem
+
+In a dense [Transformer](/transformers/architecture/transformer/), every parameter works on every token, so making the model bigger (more knowledge) makes every token more expensive. The feed-forward layers hold about two thirds of the parameters. Could a model have far more FFN parameters but use only a few of them per token?
+
+## The key idea
+
+Replace each FFN with $N$ **expert** FFNs and a tiny **router**. For each token, the router picks the $K$ most relevant experts; only those run. Total parameters (capacity) grow with $N$; compute per token grows only with $K$.
+
+<Mermaid
+	client:visible
+	caption="An MoE layer replaces the dense FFN inside each block; attention is unchanged."
+	chart={`flowchart TB
+    T["token x (after attention + norm)"] --> R["router: softmax(W_r x)"]
+    R -->|"top-1: g = 0.80"| E3["Expert 3"]
+    R -->|"top-2: g = 0.20"| E1["Expert 1"]
+    R -.->|"skipped"| E2["Expert 2"]
+    R -.->|"skipped"| E4["Expert 4"]
+    E3 --> S["y = 0.80·E3(x) + 0.20·E1(x)"]
+    E1 --> S`}
+/>
+
+## How it works
+
+### Top-k routing
+
+1. Scores $s=W_r^\top x$, one per expert ($W_r\in\mathbb R^{d\times N}$).
+2. Probabilities $p=\mathrm{softmax}(s)$.
+3. Keep the top $K$, zero the rest, renormalise: $g_i=p_i/\sum_{j\in\mathrm{TopK}}p_j$.
+4. Output $y=\sum_ig_iE_i(x)$: only $K$ experts are computed.
+
+**Worked example** (4 experts, logits $[2.1, 0.4, 3.5, 1.0]$): softmax $[0.180, 0.033, 0.728, 0.060]$. Top-1 sends the token to E3 with weight 0.728 (Switch-style, not renormalised). Top-2 sends it to E3 and E1 with gates **0.80** and **0.20**.
+
+<Callout variant="corrected" title="The router example's softmax" source="Recomputed">
+My lesson lists the softmax of $[2.1, 0.4, 3.5, 1.0]$ as $[0.19, 0.04, 0.63, 0.07]$; these do not sum to 1 (0.93). The correct values are $[0.180, 0.033, 0.728, 0.060]$, and the top-2 gates are 0.80 / 0.20.
+</Callout>
+
+**Why $K=2$?** Blending two experts gives each token two perspectives and sends gradient to more experts per step, which helps balance and stability; Mixtral uses top-2 of 8. Tokens from many sequences are flattened into one dispatch, so similar tokens (say, code) from different documents tend to land on the same experts, which is one source of imbalance.
+
+<Callout variant="corrected" title="Top-1 routing works" source="Fedus et al. (2022), Switch Transformers">
+My notebook says $K=1$ makes training unstable and leads to collapse. Switch Transformer trained models up to 1.6T parameters with **top-1** routing, using a load-balancing loss, careful initialisation and selective float32 in the router; it halves router computation and communication. Top-2 is a common default, not a requirement.
+</Callout>
+
+### Collapse and load balancing
+
+Routing reinforces itself: an expert that happens to be slightly better gets more tokens, trains more, improves, gets even more, until one or two experts handle everything and the rest are wasted memory. The standard fix (Switch Transformer) adds
+
+$$
+\mathcal L_{aux}=\alpha\,N\sum_{i=1}^Nf_i\,P_i,\qquad\mathcal L=\mathcal L_{LM}+\mathcal L_{aux}
+$$
+
+- $f_i$: fraction of the batch's tokens actually routed to expert $i$ (a hard count, no gradient);
+- $P_i$: mean router probability for expert $i$ (differentiable);
+- $\alpha\approx0.01$: strong enough to prevent collapse, weak enough not to hurt language modelling.
+
+The product is large when an overloaded expert is still favoured, so the gradient through $P_i$ pushes probability away from it. Under perfect balance $f_i=P_i=1/N$ and $N\sum f_iP_i=1$; if two of eight experts take everything, it rises to 4.
+
+<Added>
+**Other balancing tools.** Router **z-loss** (ST-MoE) penalises large router logits, keeping the softmax from saturating. **Noisy top-k** (Shazeer 2017) adds noise early to encourage exploration. **DeepSeek-V3** drops most of the auxiliary loss: each expert gets a bias added to its routing score only for selection, nudged up when the expert is underused and down when overused, so balancing does not fight the LM loss. DeepSeekMoE also uses many **fine-grained** experts plus always-on **shared** experts.
+</Added>
+
+### Capacity and token dropping
+
+Parallel training dispatches tokens to experts on different devices in fixed-size buffers. Each expert accepts at most
+
+$$
+C=\Big\lfloor\frac{T\cdot K}{N}\cdot\mathrm{cf}\Big\rfloor
+$$
+
+tokens per batch ($T$ tokens, capacity factor cf ≈ 1.0–1.5). Overflow tokens are **dropped** for that expert: they skip it and continue through the residual connection.
+
+<Stepper
+	title="My notebook's hand calculation: T = 12, K = 2, N = 4, cf = 1.0"
+	steps={[
+		{ title: 'Capacity', body: 'C = ⌊12 × 2 / 4 × 1.0⌋ = 6 tokens per expert; 24 assignments in total.' },
+		{ title: 'Routed counts', body: 'Expert 1 receives 8 tokens, Expert 2 receives 7, Expert 3 receives 4, Expert 4 receives 5.', grids: [{ rowLabels: ['tokens routed', 'capacity'], colLabels: ['E1', 'E2', 'E3', 'E4'], rows: [[8, 7, 4, 5], [6, 6, 6, 6]], heat: true, highlight: [[0, 0], [0, 1]] }] },
+		{ title: 'Overflow', body: 'E1 drops t9 and t11; E2 drops t12. Each still reaches its other expert (t9 → E2, t11 → E3, t12 → E4). If both of a token\'s experts were full it would bypass the layer entirely through the residual.' },
+	]}
+/>
+
+| Capacity factor | Overflow | Wasted padding | Quality |
+| --- | --- | --- | --- |
+| 1.0 | High | None | Lower |
+| 1.25 | Low | Moderate | Good |
+| 1.5–2.0 | Minimal | High | Best |
+
+Modern "dropless" implementations (MegaBlocks-style grouped matmuls) give each expert exactly the tokens routed to it, so nothing is dropped; inference engines generally do not drop tokens.
+
+<Calculator
+	client:visible
+	title="Expert capacity"
+	inputs={[
+		{ id: 'T', label: 'Tokens per batch T', min: 64, max: 1048576, value: 512, log: true },
+		{ id: 'K', label: 'Experts per token K', min: 1, max: 8, value: 2 },
+		{ id: 'N', label: 'Experts N', min: 2, max: 256, value: 8, log: true },
+		{ id: 'cf', label: 'Capacity factor', min: 1, max: 2, step: 0.05, value: 1.25 },
+	]}
+	outputs={[
+		{ label: 'Balanced load T·K/N', expr: 'T*K/N', format: 'fixed' },
+		{ label: 'Capacity C', expr: 'floor(T*K/N*cf)', format: 'int', main: true },
+		{ label: 'Fraction of expert params active per token', expr: 'K/N', format: 'pct' },
+	]}
+	caption="T = 512, K = 2, N = 8, cf = 1.25 gives C = 160: 128 for a perfectly balanced batch plus a 32-token safety margin."
+/>
+
+## A worked example: Mixtral 8×7B
+
+Each of 32 layers has 8 SwiGLU experts (4,096 → 14,336 → 4,096) and top-2 routing; attention (GQA, 32 query / 8 KV heads) is shared.
+
+<Calculator
+	client:visible
+	title="Total vs active parameters (Mixtral-like)"
+	inputs={[
+		{ id: 'L', label: 'Layers', min: 1, max: 128, value: 32 },
+		{ id: 'd', label: 'd_model', min: 512, max: 16384, value: 4096, log: true },
+		{ id: 'f', label: 'Expert hidden size', min: 512, max: 65536, value: 14336, log: true },
+		{ id: 'N', label: 'Experts', min: 1, max: 256, value: 8 },
+		{ id: 'K', label: 'Active experts', min: 1, max: 16, value: 2 },
+		{ id: 'a', label: 'Attention params per layer (M)', min: 1, max: 1000, value: 41.9 },
+	]}
+	outputs={[
+		{ label: 'Expert params (3·d·f each)', expr: 'L*N*3*d*f', format: 'params' },
+		{ label: 'Total (+ attention + 2 × 32K·d embeddings)', expr: 'L*N*3*d*f + L*a*1e6 + 2*32000*d', format: 'params', main: true },
+		{ label: 'Active per token', expr: 'L*K*3*d*f + L*a*1e6 + 2*32000*d', format: 'params' },
+	]}
+	caption="Defaults give ≈ 46.7B total and ≈ 12.9B active, Mixtral's published numbers. Memory pays for 46.7B; compute per token pays for 12.9B."
+/>
+
+<Callout variant="conflict" title="'13B cost at 46B quality'?">
+My fine-tuning lesson says Mixtral gives "inference cost ~13B at 46B model quality" and, two lines later, that it "sits between a 13B dense model and a 46B dense model on both metrics". The second is the safer statement. Mixtral matched or beat LLaMA-2-70B on many benchmarks, which shows how strong MoE is per FLOP, but in general an MoE is not equivalent to a dense model of its total size; per total parameter, dense models are usually stronger. And on memory it costs the full 46.7B, not 13B.
+</Callout>
+
+## How MoE changes training
+
+| Concern | Dense | MoE |
+| --- | --- | --- |
+| Learning rate | Standard rules | Router is sensitive; often more conservative, router in FP32 |
+| Batch size | Standard | Must be large enough that every expert sees enough tokens |
+| New hyperparameters | — | $N$, $K$, capacity factor, α (or bias update rate) |
+| Parameters to report | One number | Total and active |
+| Distributed training | Data/tensor/pipeline parallel | Plus **expert parallelism**: all-to-all token exchange between GPUs |
+
+**Reading MoE training signals** (from my training notes):
+
+- unscaled aux loss staying well above 1 → router not balancing: check α (too small to matter, or so big it hurts LM loss);
+- experts with near-zero token counts for many steps → collapse: router z-loss, noise, bias balancing, re-initialisation;
+- high drop rate → raise the capacity factor or investigate skew in the data mixture.
+
+## Angles
+
+<Tabs syncKey="angles">
+<TabItem label="🧠 Intuition">
+A hospital with many specialists and a triage nurse. Each patient sees the two most relevant specialists, not every doctor. The hospital can employ many specialists (capacity) while each visit stays short (compute), but every specialist needs an office (memory), and the nurse must not send everyone to the same two doctors (balance).
+</TabItem>
+<TabItem label="💾 Cost">
+FLOPs per token ≈ 2 × active parameters. Memory ≈ total parameters (plus KV cache). Expert parallelism adds all-to-all communication twice per MoE layer. At small batch sizes, decoding reads many experts' weights over a few tokens, so bandwidth savings are smaller than the FLOP savings.
+</TabItem>
+<TabItem label="🏭 Production">
+- Open MoE models: Mixtral 8×7B / 8×22B, DeepSeek-V2/V3/R1 (256 fine-grained + 1 shared expert, 8 active), Qwen MoE models, gpt-oss, Llama 4, Kimi K2.
+- Serving needs enough GPU memory for all experts (or offloading), expert-parallel inference and good batching; vLLM and SGLang support it.
+- Operational complexity is a real cost: a dense model your team can debug may beat an MoE it cannot.
+</TabItem>
+<TabItem label="🎤 Interview">
+**"47B total, 13B active — explain to a stakeholder."** It stores knowledge like a 47B model and needs memory like one, but each word costs about as much compute as a 13B model. **"Why aux loss?"** Routers collapse otherwise. **"Capacity factor?"** Buffer per expert; overflow dropped.
+</TabItem>
+</Tabs>
+
+## Trade-offs and comparisons
+
+| | Dense 13B | Dense 47B | Mixtral 8×7B |
+| --- | --- | --- | --- |
+| Total parameters | 13B | 47B | 46.7B |
+| Active per token | 13B | 47B | 12.9B |
+| Memory | Low | High | High |
+| Compute per token | Low | High | Low |
+| Quality | Medium | High | High (between, near the upper end) |
+| Operational complexity | Low | Low | High |
+
+## Gotchas and failure modes
+
+<Callout variant="gotcha" title="Balancing per device instead of globally">
+Computing $f_i$ and $P_i$ only over each GPU's local micro-batch lets the router be balanced locally but skewed globally (or vice versa). Know which your framework does; global-batch statistics usually give better specialisation.
+</Callout>
+
+<Callout variant="gotcha" title="Fine-tuning MoE models">
+Fine-tuning on a narrow dataset can re-collapse routing or overfit a few experts. Keep a balancing loss on, consider freezing the router, and monitor expert utilisation during fine-tuning too.
+</Callout>
