@@ -1,147 +1,664 @@
 ---
 title: DoRA (Weight-Decomposed Low-Rank Adaptation)
-description: Splitting each weight into a trainable per-output magnitude and a LoRA-adapted direction — the decomposition, what the DoRA paper actually found about LoRA's magnitude/direction updates, the cost, and when the small gain is worth it.
+description: LoRA with separate controls for how long each weight vector is and which way it points. The magnitude/direction evidence that motivated it, the decomposition, initialisation, the gradient analysis (scaling, projection, the radial/tangential split), the link to weight normalisation, cost, merging, limits and when to use it.
 tags: [fine-tuning, peft]
+format: learn
+sidebar:
+  order: 12
 level: advanced
 prerequisites: [fine-tuning/peft/lora]
-related: [fine-tuning/peft/peft-overview, foundations/math/distance-and-similarity]
+related: [fine-tuning/peft/rslora, fine-tuning/peft/qlora, foundations/math/distance-and-similarity]
 created: 2026-12-02
-last_reviewed: 2026-12-02
-review_interval_days: 30
-tldr:
-  - "DoRA writes each weight as **magnitude × direction**: $W=m\\cdot\\frac{V}{\\|V\\|}$. The magnitude vector $m$ (one value per output feature) is trained directly; the direction $V=W_0+BA$ is adapted with LoRA."
-  - "Init $m=\\|W_0\\|$, $B=0$, so the model starts exactly as pretrained. Extra parameters: one vector per adapted matrix."
-  - "Motivation (Liu et al. 2024): in full fine-tuning, magnitude and direction changes are **negatively** correlated (big turn, small rescale or vice versa); in LoRA they move together. Decoupling them makes LoRA's learning pattern closer to full FT."
-  - "Gains over LoRA of roughly 1–4 points on the paper's commonsense benchmarks, larger at low rank. Mergeable; training is somewhat slower and uses more memory (norm computation)."
-  - "Use as a drop-in (`use_dora=True`) when LoRA is close but not quite enough."
+last_reviewed: 2026-12-04
+review_interval_days: 14
 key_formulas:
+  - label: Weight decomposition
+    tex: 'W=m\odot\frac{V}{\lVert V\rVert_c}'
+    symbols:
+      - { s: 'm', m: 'magnitude vector: one length per weight vector (per output feature)' }
+      - { s: 'V', m: 'direction matrix; dividing by its norms leaves unit-length directions' }
+      - { s: '\lVert\cdot\rVert_c', m: 'norm of each weight vector (column-wise in the paper''s notation)' }
   - label: DoRA weight
-    tex: 'W''=m\odot\frac{W_0+\tfrac{\alpha}{r}BA}{\big\|W_0+\tfrac{\alpha}{r}BA\big\|}'
-quick_gotchas:
-  - "The norm is per output feature in PEFT's implementation; the paper writes it column-wise in its own notation."
-  - "DoRA costs extra training time and memory, so benchmark throughput before adopting it."
-coverage:
-  covered: [definition, motivation, math, code, tradeoffs, interview]
-  added: [visual, failure-modes]
-  thin: [production, cost]
-sources:
-  - Fine_Tuning/3_PEFT_Methods/Lesson_3_6.md § Why Methods After LoRA Exist (1), § DoRA
+    tex: 'W''=m\odot\frac{W_0+\tfrac{\alpha}{r}BA}{\lVert W_0+\tfrac{\alpha}{r}BA\rVert_c}'
+    symbols:
+      - { s: 'W_0', m: 'frozen pretrained weight, also the frozen direction base $V$' }
+      - { s: 'BA', m: 'LoRA update, applied to the direction only' }
+  - label: Gradients for one weight vector
+    tex: '\nabla_{v''}L=\frac{m}{\lVert v''\rVert}\Big(I-\frac{v''v''^{\top}}{\lVert v''\rVert^2}\Big)g,\qquad \nabla_m L=\frac{g\cdot v''}{\lVert v''\rVert}'
+    symbols:
+      - { s: 'g', m: 'gradient of the loss with respect to the effective weight vector $w''$' }
+      - { s: 'v''', m: 'the adapted direction vector $v+\Delta v$' }
+recall:
+  answer: |
+    DoRA writes each weight vector as a length times a unit direction. The length gets its own small trainable vector $m$; the direction is the frozen pretrained weight plus a LoRA update, normalised to unit length: $W' = m\odot (W_0+BA)/\lVert W_0+BA\rVert_c$. It starts with $m=\lVert W_0\rVert_c$ and $B=0$, so the model starts exactly as pretrained.
+
+    The motivation is empirical. In the paper's analysis, full fine-tuning's magnitude and direction changes were negatively correlated, while LoRA's moved together. Separate controls let DoRA behave more like full fine-tuning. In the gradients, the direction receives only the part of the gradient perpendicular to the weight, scaled by $m/\lVert v'\rVert$; the magnitude receives the part along it. The cost is one extra vector per adapted matrix (about 3% more trainable parameters) and slower training. It merges into one matrix, so there's no inference cost. Gains over LoRA were about 1–4 points in the paper, larger at low rank, but not guaranteed.
+  chains:
+    - claim: 'LoRA can change magnitude and direction.'
+      because: '$W_0+BA$ has a new length and a new direction. The issue is that both come from the same low-rank update, with no separate control.'
+    - claim: 'The normalisation is essential.'
+      because: 'without it, changing $V$ would change the length too. Dividing by $\lVert V''\rVert_c$ leaves a unit direction, so the length is set by $m$ alone.'
+    - claim: 'The direction gradient is perpendicular to the weight.'
+      because: 'the projection $I-uu^\top$ removes the component along $u$; that radial part goes to $m$ instead.'
+    - claim: 'A magnitude vector captures changes LoRA struggles with.'
+      because: 'rescaling every weight vector by a different factor, $W_0\,\mathrm{diag}(s)$, is a full-rank change. Low-rank $BA$ can''t represent it; $m$ does it with one number per vector.'
+    - claim: 'DoRA has no inference cost.'
+      because: 'after training, $m\odot(W_0+BA)/\lVert W_0+BA\rVert_c$ is computed once and stored as one ordinary matrix.'
+    - claim: 'Magnitude and direction are not fully independent.'
+      because: 'both build the same final weight and are trained on the same loss, so updating one affects the gradient of the other.'
+  numbers:
+    - { meaning: 'Correlation of magnitude vs direction change (paper''s VL-BART analysis): full fine-tuning, LoRA, DoRA', value: '−0.62, +0.83, −0.31' }
+    - { meaning: 'Extra trainable parameters vs LoRA, LLaMA-2-7B, r = 16, all linear layers', value: '+1.36M on 40.0M (≈ 3.4%)' }
+    - { meaning: 'Commonsense-reasoning average, LoRA → DoRA (LLaMA-7B; LLaMA-3 8B)', value: '74.7 → 78.4; 80.8 → 85.2 (gains +1.0 to +4.4 across four models)' }
+    - { meaning: 'Training-memory saving from detaching the norm (LLaMA; VL-BART)', value: '≈ 24%; ≈ 12%' }
+    - { meaning: 'Best rank-16 LoRA on a per-vector rescale of a 256×256 matrix: share of the change missed', value: '≈ 83% (DoRA''s magnitude: exact, 256 parameters)' }
+  traps:
+    - '"LoRA can only change direction" (or "only magnitude"). It changes both; they''re coupled, not impossible.'
+    - '"DoRA makes magnitude and direction independent." They''re separately parameterised, not independent.'
+    - '"A bigger magnitude means a more important weight vector." $m$ is just a length learned for the task; it isn''t an importance score.'
+    - '"DoRA slows inference." Merged, it''s one matrix like LoRA.'
+    - '"DoRA always beats LoRA." Gains were modest and depend on task, rank, targets and tuning.'
+  redraw: 'One weight vector as an arrow: split a gradient $g$ into the part along the arrow (goes to $m$) and the part perpendicular to it (goes to the direction, scaled by $m/\lVert v''\rVert$). Then the full formula $W''=m\odot(W_0+BA)/\lVert W_0+BA\rVert_c$ with what is frozen and what trains.'
 references:
-  - title: Liu et al. (2024). DoRA — Weight-Decomposed Low-Rank Adaptation
+  - title: Liu et al. (2024). DoRA — Weight-Decomposed Low-Rank Adaptation (ICML 2024)
     url: https://arxiv.org/abs/2402.09353
   - title: Salimans & Kingma (2016). Weight Normalization
     url: https://arxiv.org/abs/1602.07868
+  - title: NVIDIA Technical Blog — Introducing DoRA, a High-Performing Alternative to LoRA
+    url: https://developer.nvidia.com/blog/introducing-dora-a-high-performing-alternative-to-lora-for-fine-tuning/
+  - title: Hugging Face PEFT — LoRA developer guide (use_dora)
+    url: https://huggingface.co/docs/peft/main/en/developer_guides/lora
+  - title: Cosine similarity (Wikipedia)
+    url: https://en.wikipedia.org/wiki/Cosine_similarity
 practice:
   recall:
-    - q: Write DoRA's weight and say which parts train.
-      a: "W' = m ⊙ (W₀ + BA)/‖W₀ + BA‖. m (a vector, one magnitude per output feature) trains directly; A and B are a LoRA update to the direction; W₀ is frozen. Initialised with m = ‖W₀‖ and B = 0, so W' = W₀ at the start."
-    - q: What did the DoRA paper find about LoRA vs full fine-tuning?
-      a: "Decomposing the weight changes into magnitude and direction changes across checkpoints, full fine-tuning showed a negative correlation (it can make large direction changes with small magnitude changes and vice versa), while LoRA's were positively correlated: it tends to change both together. DoRA's separate magnitude lets it reproduce full FT's pattern."
+    - q: What is DoRA?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Weight-Decomposed Low-Rank Adaptation. It extends LoRA by splitting each pretrained weight vector into a magnitude and a direction: the magnitude is learned directly with a small vector $m$, and the direction is updated with LoRA and then normalised.
+
+        **Formula.** $W' = m\odot\dfrac{W_0+BA}{\lVert W_0+BA\rVert_c}$.
+
+        **Why.** Separate controls give a more flexible way to adapt, closer to how full fine-tuning changes weights, and can make optimisation more stable.
+    - q: Why does DoRA separate magnitude and direction?
+      type: why
+      level: 2
+      a: |
+        **Answer.** Because of an empirical finding about how LoRA and full fine-tuning change weights.
+
+        **Evidence.** In the paper's analysis, full fine-tuning showed a **negative** correlation between magnitude changes and direction changes (−0.62), while LoRA showed a **positive** one (+0.83): its two kinds of change moved together.
+
+        **Reasoning.** That suggested LoRA's single low-rank additive update constrains how magnitude and direction can be learned. DoRA gives them separate parameters; its correlation (−0.31) was closer to full fine-tuning.
+
+        **Catch.** These are observations from the paper's experiments, not a law for every model.
+    - q: Can LoRA change a weight's magnitude without changing its direction?
+      type: trap
+      level: 2
+      a: |
+        **Answer.** Yes. An update parallel to a weight vector changes its length only.
+
+        **The real limitation.** Not that it's impossible, but that magnitude and direction changes come from the same low-rank update, with no separate trainable controls.
+
+        **Follow-up:** *Is there anything LoRA genuinely can't do well here?* Rescaling every weight vector by a different factor, $W_0\,\mathrm{diag}(s)$, is a full-rank change. A low-rank $BA$ captures it poorly (the best rank-16 update misses about 83% on a 256×256 example); DoRA's $m$ does it exactly with 256 numbers.
+    - q: Does DoRA make magnitude and direction completely independent?
+      type: trap
+      level: 2
+      a: |
+        **Answer.** No. They're separately **parameterised**, but both contribute to the same final weight and are trained on the same loss, so changing one affects the gradient of the other.
+
+        **What DoRA does provide.** A dedicated magnitude parameter, a separately parameterised direction update, and a normalisation that stops the direction update from setting the final length.
+    - q: What does the normalisation in DoRA achieve?
+      type: why
+      level: 1
+      a: |
+        **Answer.** It makes the direction part unit-length, so the final length of each weight vector is controlled by $m$ alone.
+
+        **Without it.** Changing $V$ with LoRA would change both its direction and its length, and the two would be coupled again.
+    - q: Why does DoRA use LoRA for the direction update?
+      type: why
+      level: 1
+      a: |
+        **Answer.** Updating the whole direction matrix would need as many trainable parameters as full fine-tuning. A low-rank update $\Delta V = BA$ keeps LoRA's efficiency, while the magnitude, which needs only one number per vector, is learned directly.
+    - q: How is DoRA initialised, and why does that matter?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** $m = \lVert W_0\rVert_c$, $V = W_0$, and the usual LoRA initialisation ($A$ random, $B = 0$, so $BA = 0$).
+
+        **Result.** $W' = \lVert W_0\rVert_c\odot W_0/\lVert W_0\rVert_c = W_0$: the model starts exactly as pretrained.
+
+        **Trainable.** $m$, $A$, $B$. Frozen: $W_0$ (which is also the direction base $V$).
+    - q: Why is the directional gradient projected?
+      type: why
+      level: 2
+      a: |
+        **Answer.** The projection $I - uu^\top$ removes the part of the gradient that points along the current weight vector.
+
+        **Why.** A change along the vector (radial) only changes its length. A change perpendicular to it (tangential) turns it, to first order without changing the length. So the direction gets the perpendicular part, and the magnitude $m$ gets the radial part, $\nabla_m L = g\cdot u$.
+
+        **Also.** The direction gradient is scaled by $m/\lVert v'\rVert$.
+    - q: Explain the two operations in DoRA's direction gradient.
+      type: concept
+      level: 3
+      a: |
+        **Formula.** $\nabla_{v'}L = \dfrac{m}{\lVert v'\rVert}\Big(I - \dfrac{v'v'^\top}{\lVert v'\rVert^2}\Big)g$.
+
+        **Scaling.** $m/\lVert v'\rVert$ rescales the incoming gradient by the ratio of the learned length to the current direction vector's length.
+
+        **Projection.** $P = I - uu^\top$ (with $u = v'/\lVert v'\rVert$) keeps only the perpendicular part of $g$. It's an orthogonal projection: $Pu = 0$, $P^\top = P$, $P^2 = P$.
+
+        **Paper's claim.** Together, the two bring the gradient covariance closer to the identity, which can make optimisation more stable. That's a motivation, not a guarantee for every setup.
+    - q: How does the DoRA gradient reach the LoRA matrices?
+      type: concept
+      level: 2
+      a: |
+        **Answer.** $V' = V + \Delta V$, so $\nabla_{\Delta V}L = \nabla_{V'}L$, the projected and scaled gradient. Then, as in LoRA, $\nabla_B L = \nabla_{\Delta V}L\,A^\top$ and $\nabla_A L = B^\top\nabla_{\Delta V}L$ (orientation depends on the matrix convention).
+
+        **Point.** LoRA's matrices are trained on the projected, scaled gradient, not the raw weight gradient. That's how the decomposition changes LoRA's optimisation.
+    - q: How does DoRA differ from weight normalisation?
+      type: compare
+      level: 2
+      a: |
+        **Same idea.** Both write a weight as magnitude × unit direction.
+
+        **Difference.** Weight normalisation reparameterises weights trained from scratch, learning both parts fully. DoRA applies the decomposition to an **existing pretrained weight**: it initialises $m = \lVert W_0\rVert_c$ and $V = W_0$ so the pretrained weight is reproduced exactly, keeps the direction base frozen, learns $m$ directly, and updates the direction only through low-rank LoRA.
+    - q: Does DoRA add inference latency?
+      type: trap
+      level: 1
+      a: |
+        **Answer.** Not once merged. After training, compute $W_{\text{merged}} = m\odot(W_0+BA)/\lVert W_0+BA\rVert_c$ once and use it like any weight: no separate adapter, scaling or normalisation at inference.
+
+        **Catch.** If you serve many adapters unmerged and switch them dynamically, each request pays the adapter path, and DoRA's path includes the norm computation.
+    - q: What are DoRA's limitations?
+      type: concept
+      level: 2
+      a: |
+        - **More parameters:** one magnitude vector per adapted matrix (small: about 3% on top of LoRA for LLaMA-2-7B at $r=16$).
+        - **Slower training:** the norms and normalisation are recomputed every step.
+        - **Still low-rank:** the direction update is limited by $r$; it isn't full fine-tuning.
+        - **No guaranteed gain:** depends on model, task, rank, targets, learning rate, data and evaluation.
+        - **Magnitude isn't importance:** a large $m$ doesn't mean an important vector.
+    - q: LoRA vs DoRA, side by side.
+      type: compare
+      level: 1
+      a: |
+        **Representation.** LoRA: additive low-rank update. DoRA: magnitude × normalised (frozen base + low-rank update).
+
+        **Trainable.** LoRA: $A, B$. DoRA: $m, A, B$.
+
+        **Gradients.** LoRA: plain additive-update gradients. DoRA: the direction gets the scaled, projected gradient; $m$ gets the radial part.
+
+        **Cost.** DoRA trains slower and stores one extra vector per matrix. Both merge, with no inference overhead.
   grill:
-    - q: "\"LoRA can only change the direction of weights, not their magnitude.\" Correct?"
-      a: "No. W₀ + BA has a different norm as well as a different direction, so LoRA changes both. The issue is coupling and rank: changes that rescale many output features independently are full-rank (diag(s)·W₀), so low-rank LoRA represents them poorly, while DoRA's magnitude vector does it with d parameters."
+    - q: 'A weight vector $w_0=[3,4]$. LoRA adds $\Delta w=[1,0]$. What do LoRA and DoRA (with $m$ still 5) give?'
+      type: calculate
+      level: 2
+      a: |
+        **LoRA.** $w' = [4,4]$, length $\sqrt{32} \approx 5.66$: both the direction and the length changed.
+
+        **DoRA.** The direction is $[4,4]/5.66 = [0.707, 0.707]$, and the length stays $m = 5$: $w' \approx [3.54, 3.54]$. The update only turned the vector. To make it longer, DoRA changes $m$ (for example $m = 6$ gives $[4.24, 4.24]$).
+    - q: 'For $v'' = [3,4]$, $m = 5$ and incoming gradient $g = [1, 0]$, compute DoRA''s magnitude and direction gradients.'
+      type: calculate
+      level: 3
+      a: |
+        **Unit direction.** $u = [0.6, 0.8]$.
+
+        **Magnitude.** $\nabla_m L = g\cdot u = 0.6$.
+
+        **Split.** Radial part $(g\cdot u)u = [0.36, 0.48]$; perpendicular part $g_\perp = [0.64, -0.48]$.
+
+        **Direction.** $\nabla_{v'}L = \tfrac{m}{\lVert v'\rVert}g_\perp = \tfrac55[0.64,-0.48] = [0.64, -0.48]$. Check: $[0.64,-0.48]\cdot[3,4] = 0$, perpendicular as expected.
+    - q: Your LoRA run is close to full fine-tuning but a point or two short. When would you try DoRA, and what would you check first?
+      type: scenario
+      level: 3
+      a: |
+        **Check first.** Data quality, target modules (all linear?), learning rate and rank. Those usually explain bigger gaps.
+
+        **Then DoRA** (`use_dora=True`) if the gap is small, you can afford slower training, and you'll merge for serving. Its gains were largest at low rank, so it also helps when you must keep $r$ small.
+
+        **Measure.** Throughput and memory before and after, and compare on your own validation set; the paper's gains aren't guaranteed.
+    - q: How many extra trainable parameters does DoRA add for LLaMA-2-7B at $r=16$ on all linear layers?
+      type: calculate
+      level: 3
+      a: |
+        **Magnitude vectors.** One per output feature of each adapted matrix. Per layer: q, k, v, o and down have 4,096 outputs; gate and up have 11,008. $4\times4096 + 4096 + 2\times11008 = 42{,}496$, times 32 layers = **1,359,872**.
+
+        **Compared with LoRA.** LoRA at $r=16$ on all linear layers is 39,976,960, so DoRA adds about **3.4%**.
   runit:
-    - prompt: "Target change: rescale each of 256 output rows by a different factor in [0.7, 1.3]. What fraction of that change does the best rank-16 update leave unexplained (percent)?"
+    - prompt: "A target change rescales each of 256 weight vectors by a different factor in [0.7, 1.3]. What percentage of that change does the best rank-16 update miss?"
       code: |
         import numpy as np
         rng = np.random.default_rng(0)
         d, k, r = 256, 256, 16
         W0 = rng.standard_normal((d, k)) / np.sqrt(k)
         s = rng.uniform(0.7, 1.3, d)
-        dW = (s[:, None] - 1) * W0                       # the change we need
+        dW = (s[:, None] - 1) * W0                       # the change we need: rescale each row
         U, S, Vt = np.linalg.svd(dW)
-        best = (U[:, :r] * S[:r]) @ Vt[:r]               # best possible rank-16 LoRA
+        best = (U[:, :r] * S[:r]) @ Vt[:r]               # best possible rank-16 LoRA update
         lora_err = np.linalg.norm(dW - best) / np.linalg.norm(dW)
         norms = np.linalg.norm(W0, axis=1, keepdims=True)
-        W_dora = (s[:, None] * norms) * W0 / norms       # DoRA: magnitude only
-        print(f"rank-{r} LoRA leaves {lora_err:.0%} ({r*(d+k)} params); DoRA error {np.abs(W_dora-(W0+dW)).max():.1e} ({d} params)")
+        W_dora = (s[:, None] * norms) * W0 / norms       # DoRA: change the magnitudes only
+        print(f"rank-{r} LoRA misses {lora_err:.0%} with {r*(d+k)} params; DoRA error {np.abs(W_dora-(W0+dW)).max():.1e} with {d} params")
         print(round(lora_err * 100))
       answer: 83
-      tolerance: 1
-      explain: "Per-row rescaling diag(s)·W₀ is full-rank, so even the optimal rank-16 update (8,192 params) misses 83% of it. DoRA's magnitude vector does it exactly with 256 params. Real fine-tunes mix both kinds of change, which is why DoRA's gains are modest but consistent."
-changelog:
-  - date: 2026-12-02
-    summary: Built from FT Lesson 3.6 (DoRA); corrected the 'LoRA changes only direction' framing with the paper's correlation finding; added the rank argument, numpy demo, cost notes and the VectorPlay DoRA mode.
-    sections: []
+      tolerance: 0.02
+      explain: "About 83%. A different rescale per vector is a full-rank change, so even the best rank-16 update (8,192 parameters) misses most of it. DoRA's magnitude vector does it exactly with 256. Real fine-tuning mixes this kind of change with others, which is why DoRA's gains are modest but consistent."
+    - prompt: "Check DoRA's gradient formulas by finite differences on a random 64-dimensional weight vector. What is the magnitude gradient g·u?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        v = rng.standard_normal(64); g = rng.standard_normal(64); m = 2.0
+        loss = lambda m, v: g @ (m * v / np.linalg.norm(v))       # a loss whose gradient w.r.t. w' is g
+        e = 1e-6
+        num = np.array([(loss(m, v + e*np.eye(64)[i]) - loss(m, v - e*np.eye(64)[i])) / (2*e) for i in range(64)])
+        u = v / np.linalg.norm(v)
+        formula = m / np.linalg.norm(v) * (g - (g @ u) * u)      # scale x projection
+        print("max difference from formula:", np.abs(num - formula).max())
+        print("cosine(direction gradient, v):", round(float(v @ num / np.linalg.norm(v) / np.linalg.norm(num)), 6))
+        print(round(float(g @ u), 4))                             # magnitude gradient
+      answer: -1.3261
+      tolerance: 0.001
+      explain: "−1.3261, the part of g along the weight vector. The direction gradient matches the formula to about 1e-9 and its cosine with v is 0: exactly perpendicular. The radial part goes to m, the tangential part to the direction."
+  explain:
+    prompt: Explain DoRA to an interviewer in a minute.
+    script: |
+      Every weight vector has a length and a direction. LoRA changes a weight by adding a low-rank matrix, so both the length and the direction change through that same update. The DoRA paper measured this and found that in full fine-tuning, magnitude and direction changes were negatively correlated, while in LoRA they moved together.
+
+      So DoRA decomposes each pretrained weight into a magnitude vector and a direction. The magnitude is a small trainable vector, one number per weight vector. The direction is the frozen pretrained weight plus a LoRA update, normalised to unit length, so the length is controlled only by the magnitude. It's initialised so the model starts exactly as pretrained.
+
+      In the gradients, the direction gets only the part perpendicular to the weight, scaled by m over the norm, and the magnitude gets the part along it. It costs about three percent more trainable parameters and slower training, merges into one matrix for free inference, and in the paper beat LoRA by roughly one to four points, more at low rank. It's not a guarantee, so I'd try it when LoRA is close but slightly short.
+changelog: []
 ---
 
 import Callout from '../../../../components/Callout.astro';
-import Added from '../../../../components/Added.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
 import VectorPlay from '../../../../components/viz/VectorPlay';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-## The problem
+## Before you start
 
-[LoRA](/fine-tuning/peft/lora/) often gets close to full fine-tuning but leaves a gap. Where does the gap come from, and can a tiny change to LoRA close part of it?
+<Refresher title="Length, direction and cosine">
+A vector's **length** (norm) is $\lVert w\rVert = \sqrt{\sum_i w_i^2}$. Dividing by it, $w/\lVert w\rVert$, gives a **unit vector**: same direction, length 1. The **cosine** between two vectors, $\cos(a,b) = \dfrac{a\cdot b}{\lVert a\rVert\lVert b\rVert}$, is 1 when they point the same way and 0 when they are perpendicular. So $1-\cos$ measures how far a direction has turned.
+</Refresher>
 
-## The key idea
+<Refresher title="LoRA in one paragraph">
+[LoRA](/fine-tuning/peft/lora/) keeps $W_0$ frozen and learns $W' = W_0 + \tfrac{\alpha}{r}BA$ with $B\in\mathbb R^{d\times r}$, $A\in\mathbb R^{r\times k}$ and $r$ small. $A$ starts random and $B$ at zero, so $W' = W_0$ at the start. Only $A$ and $B$ train, and the update can be merged into $W_0$ afterwards. DoRA reuses all of this for the direction.
+</Refresher>
 
-Every weight vector has a **length** (magnitude) and a **direction**. DoRA (Liu et al., 2024) separates them, as weight normalisation does: train the magnitudes directly with a small vector, and adapt only the direction with LoRA. Magnitude and direction can then change independently, as they do in full fine-tuning.
+## The question: how does fine-tuning change a weight?
 
-## How it works
+To compare fine-tuning methods, look at **how they change the pretrained weights**. A clean way is to split each weight vector into two properties:
+
+1. **Magnitude**: how long it is.
+2. **Direction**: which way it points.
+
+For example:
 
 $$
-W'=m\odot\frac{W_0+\tfrac{\alpha}{r}BA}{\big\|W_0+\tfrac{\alpha}{r}BA\big\|}
+w_1 = \begin{bmatrix}3\\4\end{bmatrix},\quad w_2 = \begin{bmatrix}6\\8\end{bmatrix},\quad w_3 = \begin{bmatrix}4\\3\end{bmatrix}
 $$
 
-- $\|\cdot\|$: the norm of each output feature's weight vector (PEFT's implementation), so the fraction is a matrix of unit-length directions.
-- $m$: one trainable magnitude per output feature, initialised to $\|W_0\|$.
-- $B=0$ at init, so $W'=W_0$ at step 0.
+- $\lVert w_1\rVert = 5$ and $\lVert w_2\rVert = 10$, but $w_2 = 2w_1$: **same direction, twice the length**.
+- $\lVert w_3\rVert = 5$, the same length as $w_1$, but it **points elsewhere**.
+
+So a vector can change in two ways: **stretch or shrink** (magnitude) or **turn** (direction), or both at once.
+
+<Checkpoint q="$w_1=[3,4]$ and $w_2=[6,8]$. Do they differ in magnitude, direction or both?">
+Only magnitude: $\lVert w_1\rVert=5$, $\lVert w_2\rVert=10$, and $w_2=2w_1$, so they point the same way.
+</Checkpoint>
+
+## What an additive update does
+
+LoRA's update is additive: $w' = w_0 + \Delta w$. Take $w_0 = [3,4]$ and $\Delta w = [1,0]$:
+
+$$
+w' = \begin{bmatrix}4\\4\end{bmatrix},\qquad \lVert w'\rVert = \sqrt{32}\approx 5.66
+$$
+
+The length went from 5 to 5.66 **and** the direction turned. One additive update changed both.
+
+But an additive update doesn't *have* to change both:
+
+- an update **parallel** to $w_0$ changes only its length;
+- a very small update **perpendicular** to $w_0$ turns it, and to first order leaves its length unchanged.
+
+So LoRA **can** learn magnitude-only or direction-only changes. The limitation the DoRA paper studies is subtler: **both kinds of change come from the same low-rank update, with no separate control for each**, so the parameterisation and the optimisation can couple them.
+
+<Callout variant="misconception" title="“LoRA can only change direction” (or “only magnitude”)">
+$W_0 + BA$ has both a new length and a new direction. LoRA changes both. What it lacks is **separate** controls, so the two tend to change together.
+</Callout>
+
+### One change LoRA really does struggle with
+
+Suppose the task needs every weight vector rescaled by its own factor: $W_0\,\mathrm{diag}(s)$ in the paper's column convention. That's a pure magnitude change, but as a matrix it's **full-rank**, so a low-rank $BA$ can only approximate it. On a 256×256 example, the best possible rank-16 update (8,192 parameters) misses about **83%** of it (Run-it in Practice). A magnitude vector does it exactly with 256 numbers.
+
+<Checkpoint q="Can LoRA change a weight's length without turning it? Then what is the limitation DoRA addresses?">
+Yes: an update parallel to the weight only changes its length. The limitation is that length and direction changes come from one low-rank additive update with no separate controls, so they tend to be coupled. Also, rescaling every vector by a different factor is full-rank, so low-rank LoRA represents it poorly.
+</Checkpoint>
+
+## The evidence that motivated DoRA
+
+The authors didn't add the decomposition because it looked elegant. They first **measured** how full fine-tuning and LoRA change magnitude and direction during training.
+
+For a weight matrix with $k$ weight vectors, at training step $t$:
+
+$$
+\Delta M^t = \frac1k\sum_{n=1}^{k}\big|m_n^t - m_n^0\big|
+\qquad\qquad
+\Delta D^t = \frac1k\sum_{n=1}^{k}\Big(1-\cos\big(V_n^t,\ W_0^n\big)\Big)
+$$
+
+- $m_n^0$, $m_n^t$: length of the $n$-th weight vector before and at step $t$;
+- $V_n^t$: its direction at step $t$; $W_0^n$: the pretrained vector;
+- so $\Delta M$ is the average change in length, and $\Delta D$ the average amount of turning.
+
+Plotting $\Delta M$ against $\Delta D$ across layers and checkpoints (VL-BART):
+
+| Method | Correlation of $\Delta M$ and $\Delta D$ |
+| --- | ---: |
+| Full fine-tuning | **−0.62** |
+| LoRA | **+0.83** |
+| DoRA | **−0.31** |
+
+- **LoRA, positive:** bigger length changes came with bigger direction changes. They moved **together**.
+- **Full fine-tuning, negative:** a large change in one tended to come with a small change in the other: a big turn with little stretch, or a big stretch with little turn. **More flexible.**
+- **DoRA, negative:** closer to full fine-tuning's pattern.
+
+Why it matters: "stretch a lot, turn a little" and "turn a lot, stretch a little" are different ways to adapt a weight. Full fine-tuning used both; LoRA, in this analysis, mostly couldn't separate them.
+
+<Callout variant="trap" title="Observations, not laws">
+These correlations come from the paper's experiments. They don't prove every LoRA run is positively correlated or every full fine-tune negatively. And a negative correlation doesn't mean magnitude and direction are independent. Present it as the evidence that motivated DoRA, not as a theorem.
+</Callout>
+
+<Checkpoint q="What did the paper find about the magnitude/direction correlation for full fine-tuning, LoRA and DoRA?">
+Full fine-tuning −0.62 (negative: one changes a lot while the other changes little), LoRA +0.83 (positive: they move together), DoRA −0.31 (closer to full fine-tuning). These are empirical observations from the paper's VL-BART analysis.
+</Checkpoint>
+
+## The core idea: separate length from direction
+
+DoRA writes a weight matrix as
+
+$$
+W = m \odot \frac{V}{\lVert V\rVert_c}
+$$
+
+- $m$: **magnitude vector**, one length per weight vector. For $W\in\mathbb R^{d\times k}$ in the paper's notation, $m\in\mathbb R^{1\times k}$.
+- $V$: **direction matrix**; $\lVert V\rVert_c$ is the norm of each column (each weight vector), so $V/\lVert V\rVert_c$ has unit-length columns.
+- $\odot$: element-wise multiplication, broadcast so each column is scaled by its own $m$.
+
+In PEFT's code the weight is stored as (output × input), so the norm is taken per **output feature**. Same idea, different layout.
+
+### What this gives you
+
+For one vector, $w = m\,\dfrac{v}{\lVert v\rVert}$. The unit vector has length 1, so $\lVert w\rVert = |m|$. Two **explicit controls**:
+
+- **change $m$**: the length changes, the direction doesn't;
+- **change $v$, then normalise**: the direction changes, the length stays $m$.
+
+The normalisation is what makes this work. Without it, changing $v$ would change both its direction and its length.
+
+An image to keep: LoRA is one knob that both turns a lamp and changes its brightness. DoRA gives you two knobs, one for where it points and one for how bright it is.
 
 <VectorPlay
 	client:visible
 	mode="dora"
-	title="One weight column: magnitude and direction"
-	caption="Turn the direction (the LoRA part) and change the length (m) independently. Plain LoRA adds one vector ΔV, which moves both at once."
+	title="One weight vector: magnitude and direction"
+	caption="Turn the direction (the LoRA part) and change the length (m) separately. Plain LoRA adds one vector ΔV, which moves both at once."
 />
 
-### What the paper found
-
-Decomposing weight changes over training into magnitude change ΔM and direction change ΔD:
-
-- **Full fine-tuning:** ΔM and ΔD are **negatively** correlated — it can turn a weight a lot while barely changing its length, or the reverse.
-- **LoRA:** ΔM and ΔD are **positively** correlated — they rise and fall together.
-- **DoRA:** shows the full-fine-tuning-like negative pattern.
-
-<Callout variant="corrected" title="LoRA does change magnitude" source="Liu et al. (2024), §2 weight decomposition analysis">
-My notes say LoRA "changes direction but not magnitude independently" and "only adapts the direction". $W_0+BA$ has a new norm as well as a new direction, so LoRA changes both. What the paper shows is that LoRA's two changes are **coupled**. There is also a rank argument (Practice): rescaling many output features independently, $\mathrm{diag}(s)W_0$, is a full-rank change that low-rank LoRA cannot represent, but DoRA's magnitude vector can, with one number per feature.
+<Callout variant="misconception" title="“DoRA makes magnitude and direction independent”">
+They're **separately parameterised**, not independent. Both build the same final weight, and the loss depends on that weight, so training one changes the gradient of the other. DoRA gives a dedicated magnitude, a separate direction update, and a normalisation that stops the direction update from setting the length. Nothing more.
 </Callout>
 
-### Cost
+<Checkpoint q="In $w=m\,v/\lVert v\rVert$, why does changing $v$ not change the length of $w$?">
+Because $v/\lVert v\rVert$ always has length 1, so $\lVert w\rVert=|m|$ whatever $v$ is. The normalisation strips the length out of $v$, leaving only its direction.
+</Checkpoint>
 
-- Parameters: LoRA's plus one vector per adapted matrix (e.g. 4,096 per q_proj in a 7B model).
-- Training: computing $\|W_0+BA\|$ every step adds time and memory; the paper detaches the norm from the gradient to reduce this.
-- Inference: mergeable into a single matrix, so zero overhead once merged.
+## Initialisation, and what trains
 
-<Callout variant="verify" title="How large the gain is">
-My notes say DoRA "consistently outperforms LoRA by 1–3%". The paper reports gains of roughly 1–4 accuracy points on commonsense reasoning for LLaMA 7B/13B and LLaMA-2/3 8B, with larger gains at low rank, plus gains on visual instruction tuning. Independent replications vary; benchmark it on your task.
+DoRA must start from the pretrained model without changing it. So:
+
+$$
+m = \lVert W_0\rVert_c,\qquad V = W_0
+\quad\Longrightarrow\quad
+W = \lVert W_0\rVert_c\odot\frac{W_0}{\lVert W_0\rVert_c} = W_0
+$$
+
+The direction is updated with LoRA: $V' = V + \Delta V$ with $\Delta V = BA$, so $V' = W_0 + BA$.
+
+| Symbol | What it is | Trains? |
+| --- | --- | --- |
+| $W_0$ | pretrained weight | frozen |
+| $V$ | direction base, set to $W_0$ | frozen |
+| $BA$ | low-rank direction update | **yes** ($A$, $B$) |
+| $m$ | magnitude vector | **yes** |
+| $V' = V + BA$ | the adapted direction | (computed) |
+
+$A$ and $B$ use LoRA's usual initialisation ($A$ Kaiming-uniform, $B = 0$; see [LoRA initialisation](/fine-tuning/peft/lora/#initialisation-why-b--0-and-a-is-random)), so $BA = 0$ and $W' = W_0$ exactly at step 0.
+
+<Checkpoint q="List DoRA's trainable and frozen parts, and show that the model starts as pretrained.">
+Trainable: $m$, $A$, $B$. Frozen: $W_0$, which is also the direction base $V$. With $m=\lVert W_0\rVert_c$ and $B=0$: $W'=\lVert W_0\rVert_c\odot W_0/\lVert W_0\rVert_c=W_0$.
+</Checkpoint>
+
+## The DoRA formula
+
+Put the decomposition and the LoRA update together:
+
+$$
+W' = m\odot\frac{W_0 + \tfrac{\alpha}{r}BA}{\big\lVert W_0 + \tfrac{\alpha}{r}BA\big\rVert_c}
+$$
+
+The paper writes the update as $BA$; implementations include LoRA's usual scale $\alpha/r$ (or $\alpha/\sqrt r$ with [rsLoRA](/fine-tuning/peft/rslora/)).
+
+| | LoRA | DoRA |
+| --- | --- | --- |
+| Weight | $W_0 + \tfrac{\alpha}{r}BA$ | $m\odot\dfrac{W_0+\tfrac{\alpha}{r}BA}{\lVert W_0+\tfrac{\alpha}{r}BA\rVert_c}$ |
+| What the low-rank update changes | the final weight directly | the direction only |
+| Length set by | the same update | the separate vector $m$ |
+
+### Back to the example
+
+$w_0 = [3,4]$, $m = 5$, and the LoRA part adds $[1,0]$:
+
+- **LoRA:** $w' = [4,4]$, length 5.66. Turned and stretched.
+- **DoRA:** direction $[4,4]/5.66 = [0.707, 0.707]$, length still $m = 5$: $w' \approx [3.54, 3.54]$. **Only turned.**
+- To stretch, DoRA trains $m$: with $m = 6$, $w' \approx [4.24, 4.24]$.
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="DoRA for one weight matrix. Green parts train; W₀ is frozen."
+	chart={`flowchart LR
+    W0["W₀ (frozen)"] --> ADD(("+"))
+    BA["BA (LoRA, trainable)"] --> ADD
+    ADD --> V["V' = W₀ + BA"] --> NORM["÷ ‖V'‖ per vector<br/>unit directions"] --> MUL(("⊙"))
+    M["m (trainable)<br/>one length per vector"] --> MUL
+    MUL --> W["W' (merge after training)"]
+    style BA fill:#27ae60,color:#fff
+    style M fill:#27ae60,color:#fff`}
+/>
+</Redraw>
+
+<Checkpoint q="$w_0=[3,4]$, $m=5$, LoRA part adds $[1,0]$. What do LoRA and DoRA produce?">
+LoRA: $[4,4]$, length 5.66. DoRA: the unit direction $[0.707,0.707]$ times $m=5$, about $[3.54,3.54]$, length still 5. DoRA's update only turned the vector.
+</Checkpoint>
+
+## How the gradients split
+
+This is the mathematical heart of DoRA. Take one weight vector, $w' = m\,\dfrac{v'}{\lVert v'\rVert}$, and let $g = \nabla_{w'}L$ be the gradient of the loss with respect to the effective weight. How does $g$ reach $m$ and $v'$?
+
+### The direction gradient: scale, then project
+
+$$
+\nabla_{v'}L = \frac{m}{\lVert v'\rVert}\left(I - \frac{v'v'^\top}{\lVert v'\rVert^2}\right) g
+$$
+
+Two operations:
+
+1. **Scaling** by $m/\lVert v'\rVert$, the ratio of the learned length to the current direction vector's length.
+2. **Projection** by $P = I - uu^\top$, with $u = v'/\lVert v'\rVert$. Split $g$ into a part along the vector and a part perpendicular to it, $g = g_\parallel + g_\perp$. Then $Pg = g_\perp$.
+
+So the direction receives only the **perpendicular** part:
+
+$$
+\nabla_{v'}L = \frac{m}{\lVert v'\rVert}\,g_\perp
+$$
+
+### The magnitude gradient: the part along the vector
+
+$$
+\nabla_m L = \frac{g\cdot v'}{\lVert v'\rVert} = g\cdot u
+$$
+
+That's the component of $g$ **along** the current direction.
+
+### The picture
+
+Think of the weight vector as an arrow from the origin. It can move in two ways:
+
+- **radially**, along the arrow: it gets longer or shorter, same direction;
+- **tangentially**, perpendicular to the arrow: it turns, with no change in length to first order.
+
+DoRA routes the radial part of the gradient to $m$ and the tangential part to the direction. The two parameter groups receive **different parts of the same gradient**. They are still trained on one loss, not two separate objectives.
+
+**Numbers.** $v' = [3,4]$, $m = 5$, $g = [1,0]$. Then $u = [0.6, 0.8]$:
+
+- magnitude: $\nabla_m L = g\cdot u = 0.6$;
+- radial part $(g\cdot u)\,u = [0.36, 0.48]$, perpendicular part $g_\perp = [0.64, -0.48]$;
+- direction: $\nabla_{v'}L = \tfrac{5}{5}[0.64, -0.48] = [0.64, -0.48]$, and $[0.64,-0.48]\cdot[3,4] = 0$: perpendicular, as promised.
+
+### Why the projection is clean
+
+$P = I - uu^\top$ for a unit $u$ is an **orthogonal projection**:
+
+- $Pu = 0$: anything along $u$ is removed;
+- $P^\top = P$ and $P^2 = P$: projecting twice changes nothing.
+
+So the direction update lives in the space perpendicular to the current direction (the tangent space): it focuses on turning, and the normalisation then rebuilds a vector whose length is set by $m$.
+
+### How it reaches A and B
+
+$V' = V + \Delta V$, so $\nabla_{\Delta V}L = \nabla_{V'}L$: the **scaled, projected** gradient. Then, as in [LoRA's gradients](/fine-tuning/peft/lora/#training-what-gets-gradients):
+
+$$
+\nabla_B L = \nabla_{\Delta V}L\;A^\top,\qquad \nabla_A L = B^\top\,\nabla_{\Delta V}L
+$$
+
+(orientation depends on the matrix convention). The key point: **LoRA's matrices are trained on the projected, scaled gradient, not the raw weight gradient.** That's how the decomposition changes LoRA's optimisation.
+
+### What the paper claims about stability
+
+The authors argue that the scaling and projection bring the **gradient covariance closer to the identity**. Gradient covariance describes how gradients vary together across directions. When it's badly conditioned, some directions get huge updates and others tiny ones, and optimisation is unbalanced. Better conditioning can make training more stable.
+
+<Callout variant="trap" title="Don't overstate the covariance claim">
+The projection doesn't make every gradient covariance equal to the identity. The paper's claim is that scaling and projection help align it, under its analysis. It's an optimisation motivation, not a guarantee for every model, dataset or configuration.
 </Callout>
 
-## A worked example
+<Callout variant="insight" title="Radial to m, tangential to the direction">
+Every gradient on a weight vector splits into "make it longer or shorter" and "turn it". DoRA hands the first to $m$ and the second, scaled by $m/\lVert v'\rVert$, to LoRA. That routing is what plain LoRA lacks.
+</Callout>
+
+<Checkpoint q="For $v'=[3,4]$, $m=5$, $g=[1,0]$: give $\nabla_m L$ and $\nabla_{v'}L$.">
+$u=[0.6,0.8]$. $\nabla_m L=g\cdot u=0.6$. Perpendicular part $g_\perp=g-0.6u=[0.64,-0.48]$, times $m/\lVert v'\rVert=1$, so $\nabla_{v'}L=[0.64,-0.48]$, which is perpendicular to $[3,4]$.
+</Checkpoint>
+
+## DoRA vs weight normalisation
+
+DoRA's decomposition comes from **weight normalisation** (Salimans and Kingma, 2016), which also writes weights as magnitude × unit direction. The difference is what it's applied to and how it's trained:
+
+- **Weight normalisation** reparameterises weights trained **from scratch**; both parts are learned fully.
+- **DoRA** applies the decomposition to an **existing pretrained weight**: it initialises $m = \lVert W_0\rVert_c$ and $V = W_0$ so $W_0$ is reproduced exactly, keeps the direction base frozen, learns $m$ directly, and changes the direction only through low-rank LoRA.
+
+That's what makes it parameter-efficient: adapt a pretrained model without retraining its full weight matrices.
+
+## What it costs and what you get
+
+**Parameters.** LoRA's, plus one magnitude vector per adapted matrix, one value per output feature. For LLaMA-2-7B at $r=16$ on all linear layers: LoRA has 39,976,960 trainable parameters; the magnitude vectors add 1,359,872 (**about 3.4%**).
+
+**Training.** The norms $\lVert W_0 + BA\rVert_c$ and the normalisation are recomputed every step, so training is slower and uses more memory than LoRA; the overhead depends on the architecture and implementation. To reduce it, the paper treats the norm $\lVert V+\Delta V\rVert_c$ as a constant in the backward pass (detached from the gradient graph). That cut training memory by about **24%** on LLaMA and **12%** on VL-BART, with accuracy unchanged on VL-BART and within 0.2 points on LLaMA.
+
+**Inference.** After training, compute once:
+
+$$
+W_{\text{merged}} = m\odot\frac{W_0 + BA}{\lVert W_0 + BA\rVert_c},\qquad y = W_{\text{merged}}\,x
+$$
+
+No separate low-rank path, scaling or normalisation at inference: **no extra latency** compared with a merged LoRA model. If you need to switch many adapters dynamically, the serving setup must load or merge them, as with LoRA, and an unmerged DoRA path also pays for the norm.
+
+**Results in the paper.** DoRA beat LoRA on commonsense reasoning for LLaMA 7B and 13B and LLaMA-2/3 8B by roughly **1 to 4.4 points**, with gains on visual instruction tuning and image/video-text tasks too. The gap was **larger at low rank**, and DoRA at **half** LoRA's rank still beat LoRA on all four models (for example 77.5 vs 74.7 on LLaMA-7B).
+
+## Limits
+
+- **More trainable parameters:** the magnitude vectors. Small, but not zero.
+- **More training compute:** the decomposition and normalisation add work every step.
+- **Still low-rank:** the direction update is limited by $r$. DoRA doesn't become full fine-tuning.
+- **No guaranteed gain:** results depend on the model, task, rank, target modules, learning rate and other settings, data and evaluation.
+- **Magnitude is not importance:** a larger $m$ doesn't mean a more important weight vector. DoRA doesn't rank anything; $m$ is just the length the task needed.
+
+<Callout variant="misconception" title="“A large magnitude marks an important weight vector”">
+$m$ is simply the learned length of a weight vector for the downstream task. It's not an importance score, and DoRA doesn't use it to rank or prune anything. Importance-based allocation is a different method: [AdaLoRA](/fine-tuning/peft/adalora/).
+</Callout>
+
+## LoRA vs DoRA
+
+| Property | LoRA | DoRA |
+| --- | --- | --- |
+| Representation | additive low-rank update | magnitude × normalised direction |
+| Magnitude change | implicit, via the update | explicit trainable vector $m$ |
+| Direction change | implicit, via the update | low-rank update, then normalised |
+| Pretrained weight | frozen | frozen |
+| Trainable | $A, B$ | $m, A, B$ (≈3% more) |
+| Normalisation | no | yes |
+| Gradients | plain additive-update gradients | direction: scaled and projected; $m$: radial part |
+| Training cost | lower | higher (norms every step) |
+| Low-rank limit | yes | yes, on the direction |
+| Merging | yes | yes |
+| Latency after merging | none | none |
+
+## Using it
 
 ```python
 from peft import LoraConfig
 config = LoraConfig(r=16, lora_alpha=32, use_dora=True,
                     target_modules="all-linear", task_type="CAUSAL_LM")
+# after training: model = model.merge_and_unload()  -> one matrix per layer, no extra latency
 ```
 
-## When to use it
+**When to use it:**
 
-When LoRA is close to the target but not quite there, and the extra training time is affordable. If the gap is large, look at data, target modules and LR first; DoRA closes small gaps.
+- LoRA is **close but slightly short** of the target, and slower training is affordable;
+- you must keep the **rank small** (DoRA's gains were largest at low rank);
+- you'll **merge** for serving.
 
-## Angles
+**Combining.** DoRA changes how the update is parameterised, so it combines with [rsLoRA](/fine-tuning/peft/rslora/) (the scale on $BA$) and with a 4-bit base as in [QLoRA](/fine-tuning/peft/qlora/). With a 4-bit base, each step also dequantizes weights to compute the norms, so it's noticeably slower than QLoRA alone; measure throughput first.
 
-<Tabs syncKey="angles">
-<TabItem label="🧠 Intuition">
-LoRA is one knob that turns a lamp and changes its brightness at the same time. DoRA gives you two knobs: one for where it points, one for how bright it is.
-</TabItem>
-<TabItem label="🎤 Interview">
-"DoRA decomposes W into magnitude and direction; magnitude is a trainable vector, direction is adapted with LoRA; it reproduces full fine-tuning's decoupled magnitude/direction updates, for a small, fairly consistent gain at almost no parameter cost."
-</TabItem>
-</Tabs>
+<Checkpoint q="When would you reach for DoRA instead of plain LoRA?">
+When LoRA is close to the target but slightly short, after checking data, target modules, learning rate and rank; when you need a small rank; when slower training is affordable; and when you'll merge for serving, so inference costs nothing extra.
+</Checkpoint>
 
-## Gotchas and failure modes
+## When it goes wrong
 
-<Callout variant="gotcha" title="Combining with quantization">
-DoRA on a 4-bit base works in recent PEFT versions but computes norms of dequantized weights each step, making it noticeably slower than QLoRA. Check throughput before committing.
-</Callout>
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Training much slower than LoRA | Norms recomputed every step; worse with a 4-bit base | Expected; benchmark throughput, consider plain LoRA if the gain is small |
+| No improvement over LoRA | The gap was caused by data, targets or learning rate, not by coupling | Fix those first; DoRA closes small gaps |
+| Serving slower than LoRA | Adapter left unmerged | `merge_and_unload()` before deployment |
+| Reading $m$ as "which features matter" | Treating magnitude as an importance score | It's just a learned length |
+
+## The whole idea in ten steps
+
+1. Every non-zero weight vector has a **magnitude** and a **direction**.
+2. LoRA changes both through **one additive low-rank update**.
+3. The paper **measured** different patterns: LoRA's changes moved together; full fine-tuning's didn't.
+4. LoRA has **no separate controls** for the two.
+5. DoRA decomposes the pretrained weight into **magnitude × direction**.
+6. The **direction base stays frozen**; LoRA learns a low-rank direction update.
+7. A **trainable magnitude vector** sets the final length.
+8. **Normalisation** stops the direction update from setting the length.
+9. In the **gradients**, the direction gets the scaled, perpendicular part; the magnitude gets the part along the vector.
+10. The result **merges** into one matrix for inference.
+
+DoRA doesn't let LoRA do something that was mathematically impossible. It changes how the update is **parameterised and optimised**: separate controls for length and direction, with the direction still low-rank. To compare it with the other variants, see [Choosing a LoRA variant](/fine-tuning/peft/choosing-lora-variant/).

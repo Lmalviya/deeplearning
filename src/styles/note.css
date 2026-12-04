@@ -442,6 +442,15 @@ html[data-quick-revise] .right-sidebar-panel h2 {
 .callout-formula {
 	--c: var(--fn-formula) !important;
 }
+.callout-insight {
+	--c: var(--fn-accent) !important;
+}
+.callout-trap {
+	--c: var(--fn-gotcha) !important;
+}
+.callout-misconception {
+	--c: var(--fn-misconception) !important;
+}
 .sl-markdown-content .callout-head {
 	display: flex;
 	align-items: center;
@@ -477,6 +486,11 @@ html[data-quick-revise] .right-sidebar-panel h2 {
 }
 
 /* --- Link preview ------------------------------------------------------- */
+/* `display: grid` below would otherwise override the [hidden] attribute,
+   so a card that had been shown could never be hidden again. */
+.link-preview[hidden] {
+	display: none !important;
+}
 .link-preview {
 	position: fixed;
 	z-index: 100;
@@ -2037,4 +2051,286 @@ input[type='range']:focus-visible::-webkit-slider-thumb {
 	color: var(--fn-accent);
 	font-weight: 600;
 	box-shadow: inset 2px 0 0 var(--fn-accent);
+}
+
+/* ==========================================================================
+   `format: learn` pages
+   ========================================================================== */
+
+/* Header: title, one-line description, tags. Nothing else. */
+.note-header-learn .tag-list {
+	margin-top: 0.9rem;
+}
+
+/* Relearn / Revise strip */
+.sl-markdown-content .learn-paths {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 0.6rem 1.2rem;
+	margin: 0 0 2rem;
+	padding: 0.85rem 1rem;
+	border: 1px solid var(--fn-border);
+	border-radius: var(--fn-radius);
+	background: var(--fn-surface);
+	font: 400 0.9rem/1.45 var(--fn-font-sans);
+	color: var(--fn-muted);
+}
+.learn-paths .lp-path {
+	display: grid;
+	gap: 0.15rem;
+}
+.learn-paths .lp-path-label {
+	font-weight: 650;
+	font-size: 0.78rem;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--fn-accent);
+}
+.learn-paths .qr {
+	grid-column: 1 / -1;
+}
+@media (max-width: 40em) {
+	.sl-markdown-content .learn-paths {
+		grid-template-columns: 1fr;
+	}
+}
+
+/* Checkpoint: end-of-section self-check */
+.sl-markdown-content .checkpoint {
+	margin-top: 1.6rem;
+	padding: 0.85rem 1rem 0.9rem;
+	border: 1px dashed color-mix(in oklab, var(--fn-tip) 55%, var(--fn-border));
+	border-radius: var(--fn-radius);
+	background: color-mix(in oklab, var(--fn-tip) 5%, transparent);
+}
+.checkpoint .cp-head {
+	margin: 0;
+	font-size: 1.02rem;
+	line-height: 1.5;
+	color: var(--fn-text-strong);
+}
+.checkpoint .cp-kind {
+	display: inline-block;
+	margin-right: 0.35rem;
+	font: 650 0.72rem/1 var(--fn-font-sans);
+	letter-spacing: 0.05em;
+	text-transform: uppercase;
+	color: var(--fn-tip);
+}
+.sl-markdown-content .checkpoint .cp-draft {
+	display: block;
+	width: 100%;
+	margin-top: 0.6rem;
+	padding: 0.5rem 0.65rem;
+	border: 1px solid var(--fn-border);
+	border-radius: var(--fn-radius-sm);
+	background: var(--fn-bg);
+	color: var(--fn-text);
+	font: 400 0.92rem/1.45 var(--fn-font-sans);
+	resize: vertical;
+}
+.sl-markdown-content .checkpoint .cp-answer {
+	margin-top: 0.55rem;
+}
+.checkpoint .cp-answer summary {
+	cursor: pointer;
+	font: 600 0.85rem/1.3 var(--fn-font-sans);
+	color: var(--fn-tip);
+}
+.sl-markdown-content .checkpoint .cp-body {
+	margin-top: 0.5rem;
+	padding-top: 0.5rem;
+	border-top: 1px solid var(--fn-border);
+}
+.checkpoint .cp-body > :first-child {
+	margin-top: 0;
+}
+
+/* Refresher: collapsible prerequisite */
+.sl-markdown-content .refresher {
+	padding: 0.6rem 1rem;
+	border: 1px solid var(--fn-border);
+	border-radius: var(--fn-radius);
+	background: var(--fn-surface);
+}
+.refresher > summary {
+	cursor: pointer;
+	font: 600 0.95rem/1.4 var(--fn-font-sans);
+	color: var(--fn-text-strong);
+}
+.refresher .rf-kind {
+	margin-right: 0.4rem;
+	font-size: 0.72rem;
+	letter-spacing: 0.05em;
+	text-transform: uppercase;
+	color: var(--fn-note);
+}
+.sl-markdown-content .refresher .rf-body {
+	margin-top: 0.6rem;
+}
+
+/* Redraw: the one diagram to redraw from memory */
+.sl-markdown-content .redraw {
+	margin: 1.5rem 0;
+}
+.redraw .redraw-label {
+	margin-top: 0.35rem;
+	font: 500 0.8rem/1.3 var(--fn-font-sans);
+	color: var(--fn-accent);
+}
+.redraw .redraw-label::before {
+	content: '✎ ';
+}
+
+/* Test yourself */
+.sl-markdown-content .recall-card {
+	display: grid;
+	gap: 1.4rem;
+	padding: 1.2rem 1.4rem 1.4rem;
+	border: 1px solid color-mix(in oklab, var(--fn-accent) 30%, var(--fn-border));
+	border-radius: var(--fn-radius-lg);
+	background: var(--fn-surface);
+	box-shadow: var(--fn-shadow);
+}
+.recall-card .rc-how {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	margin: 0;
+	font: 400 0.88rem/1.4 var(--fn-font-sans);
+	color: var(--fn-muted);
+}
+.recall-card .rc-h {
+	margin: 0 0 0.45rem;
+	font: 650 0.8rem/1.2 var(--fn-font-sans);
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--fn-accent);
+}
+.recall-card .rc-item {
+	border-top: 1px solid var(--fn-border);
+	padding: 0.5rem 0;
+}
+.recall-card .rc-item > summary {
+	cursor: pointer;
+	font-size: 1rem;
+	line-height: 1.5;
+	color: var(--fn-text-strong);
+}
+.recall-card .rc-reveal {
+	margin: 0.4rem 0 0.2rem 1.1rem;
+	font-size: 0.98rem;
+	line-height: 1.6;
+	color: var(--fn-text);
+}
+.recall-card .rc-reveal > p {
+	margin: 0.4rem 0 0;
+}
+.recall-card .rc-because {
+	font: 600 0.78rem/1 var(--fn-font-sans);
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--fn-tip);
+}
+.recall-card .rc-number {
+	font: 650 1.05rem/1.4 var(--fn-font-mono);
+	color: var(--fn-accent-strong);
+}
+.recall-card .rc-formula {
+	overflow-x: auto;
+}
+.recall-card .rc-symbols {
+	display: grid;
+	grid-template-columns: max-content 1fr;
+	gap: 0.25rem 0.9rem;
+	margin: 0.3rem 0 0;
+	font-size: 0.92rem;
+}
+.recall-card .rc-symbols dd {
+	margin: 0;
+	color: var(--fn-muted);
+}
+.recall-card .rc-traps {
+	margin: 0;
+	padding-left: 1.1rem;
+}
+.recall-card .rc-traps li::marker {
+	content: '⚠  ';
+	color: var(--fn-gotcha);
+}
+.recall-card .rc-traps li + li {
+	margin-top: 0.35rem;
+}
+.recall-card .rc-redraw {
+	margin: 0;
+}
+
+/* Practice chips (question type, level, source page) */
+.pr-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.35rem;
+	margin-bottom: 0.55rem;
+}
+.pr-chip {
+	padding: 0.1rem 0.5rem;
+	border: 1px solid var(--fn-border);
+	border-radius: 999px;
+	font: 550 0.72rem/1.5 var(--fn-font-sans);
+	color: var(--fn-muted);
+	text-decoration: none;
+}
+.pr-chip-src {
+	color: var(--fn-accent);
+	border-color: color-mix(in oklab, var(--fn-accent) 40%, var(--fn-border));
+}
+.pr-lvl-3 {
+	color: var(--fn-gotcha);
+	border-color: color-mix(in oklab, var(--fn-gotcha) 40%, var(--fn-border));
+}
+
+/* Sidebar revision-round ticks */
+.sidebar-content li.sb-has-check {
+	display: flex;
+	align-items: center;
+	gap: 0.15rem;
+}
+.sidebar-content li.sb-has-check > a {
+	flex: 1;
+	min-width: 0;
+}
+.sidebar-content .sb-check {
+	flex: none;
+	width: 0.95rem;
+	height: 0.95rem;
+	margin: 0 0 0 0.1rem;
+	accent-color: var(--fn-tip);
+	cursor: pointer;
+}
+.sidebar-content .sb-round {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	margin-bottom: 0.75rem;
+	padding: 0.45rem 0.6rem;
+	border: 1px solid var(--fn-border);
+	border-radius: var(--fn-radius-sm);
+	font: 500 0.78rem/1.3 var(--fn-font-sans);
+	color: var(--fn-muted);
+}
+.sidebar-content .sb-round-reset {
+	flex: none;
+	padding: 0.15rem 0.5rem;
+	border: 1px solid var(--fn-border-strong);
+	border-radius: 999px;
+	background: transparent;
+	color: var(--fn-text);
+	font: inherit;
+	cursor: pointer;
+}
+.sidebar-content .sb-round-reset:hover {
+	border-color: var(--fn-accent);
+	color: var(--fn-accent);
 }

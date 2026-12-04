@@ -37,6 +37,7 @@ export interface NoteMeta {
 	tldr: string[];
 	stub: boolean;
 	order: number;
+	format: 'classic' | 'learn';
 }
 
 export interface GraphEdge {
@@ -64,6 +65,10 @@ export interface PracticeItem {
 	kind: PracticeKind;
 	prompt: string;
 	answer: string;
+	/** Question type (concept, why, compare, calculate, scenario, trap), if tagged. */
+	qtype: string | null;
+	/** 1 basic · 2 solid · 3 hard, if tagged. */
+	level: number | null;
 }
 
 export type GotchaKind = 'gotcha' | 'corrected' | 'conflict' | 'updated' | 'verify' | 'incident';
@@ -179,6 +184,7 @@ function toMeta(entry: CollectionEntry<'docs'>, mentions: string[]): NoteMeta {
 		tldr: d.tldr,
 		stub: d.stub,
 		order: (d.sidebar as { order?: number } | undefined)?.order ?? 999,
+		format: d.format,
 	};
 }
 
@@ -243,16 +249,18 @@ function extractPractice(entry: CollectionEntry<'docs'>, meta: NoteMeta): Practi
 	const p = entry.data.practice;
 	if (!p) return [];
 	const base = { slug: meta.slug, url: meta.url, title: meta.title, area: meta.area, areaLabel: meta.areaLabel, topic: meta.topic };
-	const mk = (kind: PracticeKind, prompt: string, answer: string): PracticeItem => ({
+	const mk = (kind: PracticeKind, prompt: string, answer: string, qtype: string | null = null, level: number | null = null): PracticeItem => ({
 		...base,
 		id: `${meta.slug}#${kind}-${hash(prompt)}`,
 		kind,
 		prompt,
 		answer,
+		qtype,
+		level,
 	});
 	return [
-		...p.recall.map((x) => mk('recall', x.q, x.a)),
-		...p.grill.map((x) => mk('grill', x.q, x.a)),
+		...p.recall.map((x) => mk('recall', x.q, x.a, x.type ?? null, x.level ?? null)),
+		...p.grill.map((x) => mk('grill', x.q, x.a, x.type ?? null, x.level ?? null)),
 		...p.breakit.map((x) => mk('breakit', `**${x.title}.** ${x.symptoms} What is your diagnosis?`, x.postmortem)),
 		...p.runit.map((x) =>
 			mk('runit', `${x.prompt} (predict, then check on the page)`, `${x.answer}${x.unit ? ' ' + x.unit : ''}${x.explain ? '. ' + x.explain : ''}`),

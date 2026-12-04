@@ -16,6 +16,29 @@ export interface PracticeCard {
 	unit?: string;
 	// explain-it
 	seconds?: number;
+	/** concept | why | compare | calculate | scenario | trap */
+	qtype?: string;
+	/** 1 basic · 2 solid · 3 hard */
+	level?: number;
+	/** Page the card comes from (shown on the Q&A page). */
+	source?: { title: string; url: string };
+}
+
+const LEVELS = ['', 'Basic', 'Solid', 'Hard'];
+
+export function CardChips({ card }: { card: PracticeCard }) {
+	if (!card.qtype && !card.level && !card.source) return null;
+	return (
+		<div className="pr-chips">
+			{card.source && (
+				<a className="pr-chip pr-chip-src no-preview" href={card.source.url} target="_blank" rel="noopener">
+					{card.source.title}
+				</a>
+			)}
+			{card.qtype && <span className={`pr-chip pr-chip-${card.qtype}`}>{card.qtype}</span>}
+			{card.level ? <span className={`pr-chip pr-lvl pr-lvl-${card.level}`}>{LEVELS[card.level]}</span> : null}
+		</div>
+	);
 }
 
 interface Props {
@@ -51,7 +74,7 @@ function useItemState(id: string) {
 	return state;
 }
 
-function RateBar({ id }: { id: string }) {
+export function RateBar({ id }: { id: string }) {
 	const state = useItemState(id);
 	const today = todayISO();
 	return (
@@ -73,7 +96,7 @@ function RateBar({ id }: { id: string }) {
 	);
 }
 
-function RevealCard({ card, placeholder, answerLabel }: { card: PracticeCard; placeholder: string; answerLabel: string }) {
+export function RevealCard({ card, placeholder, answerLabel }: { card: PracticeCard; placeholder: string; answerLabel: string }) {
 	const [draft, setDraft] = useState('');
 	const [shown, setShown] = useState(false);
 	useEffect(() => {
@@ -82,9 +105,10 @@ function RevealCard({ card, placeholder, answerLabel }: { card: PracticeCard; pl
 	}, [card.id]);
 	return (
 		<div className="pr-card">
+			<CardChips card={card} />
 			<div className="pr-prompt" dangerouslySetInnerHTML={{ __html: card.promptHtml }} />
 			<label className="pr-draft">
-				<span className="sr-only">Your answer</span>
+				<span className={shown ? 'pr-answer-label' : 'sr-only'}>Your answer</span>
 				<textarea rows={3} value={draft} placeholder={placeholder} onChange={(e) => setDraft(e.target.value)} />
 			</label>
 			{!shown ? (

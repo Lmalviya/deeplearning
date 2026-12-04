@@ -1,0 +1,36 @@
+---
+/**
+ * Every recall / grill / break-it question from the pages listed in the
+ * current page's `qna_hub_slugs`, with the same ids as on those pages, so
+ * ratings are shared with each page's Practice and the revise queue.
+ */
+import QnaHubIsland from './QnaHubIsland';
+import { getKnowledgeIndex } from '../data/notes';
+import { blockMarkup, inlineMarkup } from '../lib/inline-markup';
+
+const { entry } = Astro.locals.starlightRoute;
+const slugs: string[] = entry.data.qna_hub_slugs ?? [];
+const { practice, bySlug } = await getKnowledgeIndex();
+const pages = slugs.filter((s) => bySlug.has(s)).map((s) => ({ slug: s, title: bySlug.get(s)!.title.replace(/\s*\(.*\)$/, '') }));
+const cards = practice
+	.filter((p) => slugs.includes(p.slug) && (p.kind === 'recall' || p.kind === 'grill' || p.kind === 'breakit'))
+	.map((it) => {
+		let promptHtml = blockMarkup(it.prompt);
+		if (it.kind === 'breakit') {
+			const m = it.prompt.match(/^\*\*(.+?)\.\*\* ([\s\S]*)$/);
+			if (m) promptHtml = `<p><strong>${inlineMarkup(m[1])}</strong></p>${blockMarkup(m[2])}`;
+		}
+		return {
+			id: it.id,
+			kind: it.kind,
+			page: it.slug,
+			promptHtml,
+			answerHtml: blockMarkup(it.answer),
+			qtype: it.qtype ?? (it.kind === 'breakit' ? 'scenario' : undefined),
+			level: it.level ?? undefined,
+			source: { title: pages.find((p) => p.slug === it.slug)?.title ?? it.title, url: it.url },
+		};
+	});
+---
+
+<QnaHubIsland client:load pages={pages} cards={cards} />

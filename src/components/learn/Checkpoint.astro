@@ -1,0 +1,22 @@
+---
+/**
+ * End-of-section check while (re)learning:
+ *   <Checkpoint q="Why is B initialised to zero?">answer in **markdown**</Checkpoint>
+ * Answer first in the box (it is never stored), then open the answer.
+ * Kept visible in quick-revise mode.
+ */
+import { inlineMarkup } from '../../lib/inline-markup';
+interface Props {
+	q: string;
+}
+const { q } = Astro.props;
+---
+
+<aside class="checkpoint" data-qr-keep>
+	<p class="cp-head"><span class="cp-kind">Checkpoint</span> <span class="cp-q" set:html={inlineMarkup(q)} /></p>
+	<textarea class="cp-draft" rows="2" placeholder="Answer from memory before opening…" aria-label="Your answer"></textarea>
+	<details class="cp-answer">
+		<summary>Check your answer</summary>
+		<div class="cp-body"><slot /></div>
+	</details>
+</aside>

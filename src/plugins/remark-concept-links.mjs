@@ -11,6 +11,7 @@
  *    page to itself. Terms listed under `missing:` in the registry get a dotted
  *    "No page yet" underline instead.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { loadRegistry, resolveMatch, resolveRef, WIKI_LINK, DOCS_DIR } from '../lib/concepts.mjs';
 
@@ -45,9 +46,31 @@ const linkNode = (url, id, text) => ({
 	type: 'link',
 	url,
 	title: null,
-	data: { hProperties: { className: ['concept-link'], 'data-concept': id } },
+	data: { hProperties: { className: ['concept-link'], 'data-concept': id, ...NEW_TAB } },
 	children: [{ type: 'text', value: text }],
 });
+
+/** Links in note bodies open in a new tab so the page being read stays put. */
+const NEW_TAB = { target: '_blank', rel: 'noopener' };
+
+/** @param {any} node */
+function openInNewTab(node) {
+	const url = String(node.url ?? '');
+	if (!/^(\/|https?:)/.test(url)) return; // keep #anchors and relative links in-page
+	node.data ??= {};
+	node.data.hProperties = { ...(node.data.hProperties ?? {}), ...NEW_TAB };
+}
+
+/** `format: learn` pages link a concept only on its first mention in the page. */
+function isLearnFormat(/** @type {string | undefined} */ file) {
+	if (!file) return false;
+	try {
+		const head = fs.readFileSync(file, 'utf8').split(/^---\s*$/m)[1] ?? '';
+		return /^format:\s*['"]?learn\b/m.test(head);
+	} catch {
+		return false;
+	}
+}
 
 /** @param {string} term @param {string} text */
 const missingNode = (term, text) => ({
@@ -61,8 +84,10 @@ const missingNode = (term, text) => ({
 
 export default function remarkConceptLinks() {
 	return (/** @type {any} */ tree, /** @type {any} */ file) => {
-		const slug = slugFromFile(file?.path ?? file?.history?.[0]);
+		const filePath = file?.path ?? file?.history?.[0];
+		const slug = slugFromFile(filePath);
 		if (!slug) return;
+		const oncePerPage = isLearnFormat(filePath);
 		const reg = loadRegistry();
 		const self = reg.byPath.get(slug)?.id;
 		const urlFor = (/** @type {string} */ p) => '/' + p.replace(/^\/|\/$/g, '') + '/';
@@ -132,11 +157,12 @@ export default function remarkConceptLinks() {
 			if (!node || !Array.isArray(node.children)) return;
 			for (let i = 0; i < node.children.length; i++) {
 				const child = node.children[i];
-				if (child.type === 'heading' && child.depth <= 2) seen = new Set();
+				if (child.type === 'heading' && child.depth <= 2 && !oncePerPage) seen = new Set();
+				if (child.type === 'link') openInNewTab(child);
 				if (SKIP.has(child.type)) continue;
 				const isJsx = child.type === 'mdxJsxFlowElement' || child.type === 'mdxJsxTextElement';
 				if (isJsx && SKIP_JSX.has(child.name)) continue;
-				if (isJsx && SECTION_JSX.has(child.name)) {
+				if (isJsx && SECTION_JSX.has(child.name) && !oncePerPage) {
 					const saved = seen;
 					seen = new Set();
 					walk(child);

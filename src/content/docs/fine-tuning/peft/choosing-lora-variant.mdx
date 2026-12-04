@@ -1,0 +1,481 @@
+---
+title: Choosing a LoRA Variant
+description: One mental model for LoRA, rsLoRA, DoRA, AdaLoRA and QLoRA (with NF4). What each one fixes, side-by-side trade-offs, a decision path driven by the binding constraint, which ones combine, how to answer "which would you use?" in an interview, and scenario drills where the problem changes halfway.
+tags: [fine-tuning, peft]
+format: learn
+sidebar:
+  order: 17
+level: intermediate
+prerequisites: [fine-tuning/peft/lora]
+related: [fine-tuning/peft/rslora, fine-tuning/peft/dora, fine-tuning/peft/adalora, fine-tuning/peft/qlora, fine-tuning/peft/nf4]
+created: 2026-12-04
+last_reviewed: 2026-12-04
+review_interval_days: 14
+recall:
+  answer: |
+    Start from LoRA: freeze the base, learn a low-rank update $\tfrac{\alpha}{r}BA$, merge it for free inference. Each variant fixes one weakness. rsLoRA fixes the scale, $\alpha/\sqrt r$ instead of $\alpha/r$, so high ranks actually learn. DoRA splits each weight into a trainable length and a LoRA-adapted direction, for a small, fairly consistent quality gain at the cost of slower training. AdaLoRA moves rank to the matrices that matter during training, most useful when the budget is tight, at the cost of a custom loop and more hyperparameters. QLoRA stores the frozen base in 4-bit NF4 so models that wouldn't fit can be fine-tuned, at the cost of slower steps and careful merging.
+
+    To choose, find the binding constraint first. If the base doesn't fit, QLoRA. If many adapters share a base in batched serving, plain LoRA or rsLoRA at a fixed rank. If the budget is tiny, AdaLoRA (or DoRA, which helps most at low rank). If you want high rank or a fair rank sweep, rsLoRA. If LoRA is close but short after fixing data, targets and learning rate, DoRA. Otherwise plain LoRA on all linear layers. Many combine: QLoRA with rsLoRA or DoRA is common.
+  chains:
+    - claim: 'Every variant keeps LoRA''s core.'
+      because: 'all freeze the base and learn a low-rank update; they change the scale (rsLoRA), the parameterisation (DoRA, AdaLoRA) or the base''s storage (QLoRA).'
+    - claim: 'QLoRA is orthogonal to the others.'
+      because: 'it changes how the frozen base is stored, not the adapter, so it combines with rsLoRA or DoRA.'
+    - claim: 'Memory is checked first.'
+      because: 'if the base doesn''t fit, nothing else matters; it''s a hard constraint, while the rest are quality or cost trade-offs.'
+    - claim: 'Batched multi-adapter serving favours plain LoRA.'
+      because: 'shared shapes batch well and adapters stay small and swappable; AdaLoRA''s uneven ranks and DoRA''s unmerged norm path complicate it.'
+    - claim: 'DoRA and AdaLoRA help most at small budgets.'
+      because: 'when rank is scarce, how it''s used (separate length control, or placement) matters most; with generous rank on all linear layers plain LoRA often catches up.'
+    - claim: 'Fix data, targets and learning rate before switching variants.'
+      because: 'adapter placement (all linear layers) and tuning cause bigger gaps than any variant closes.'
+  numbers:
+    - { meaning: 'QLoRA: 65B fine-tuning memory', value: 'over 780 GB → under 48 GB' }
+    - { meaning: 'DoRA: extra parameters; gain over LoRA in the paper', value: '≈ 3%; about +1 to +4.4 points' }
+    - { meaning: 'AdaLoRA: extra training time; starting budget', value: '≈ 11–16%; ≈ 1.5× the target' }
+    - { meaning: 'rsLoRA: scale at r = 64 with α = 16, standard vs rsLoRA', value: '0.25 vs 2' }
+  traps:
+    - 'Reaching for a variant before checking that adapters are on all linear layers and the learning rate is tuned.'
+    - '"QLoRA is a different adapter." Same adapters; only the base''s storage changes.'
+    - 'Recommending AdaLoRA for many-tenant batched serving: uneven ranks and per-customer allocations.'
+    - 'Merging a QLoRA adapter into the 4-bit weights.'
+    - 'Calling any variant "always better". Each paper''s gains depend on task, rank and tuning.'
+  redraw: 'LoRA in the middle with four arrows out: rsLoRA (scale α/√r → high rank learns), DoRA (length + direction → closer to full fine-tuning), AdaLoRA (rank moves to important matrices → tight budgets), QLoRA (4-bit NF4 base → big models fit). Under each, its main cost.'
+references:
+  - title: Hu et al. (2021). LoRA — Low-Rank Adaptation of Large Language Models
+    url: https://arxiv.org/abs/2106.09685
+  - title: Kalajdzievski (2023). A Rank Stabilization Scaling Factor for Fine-Tuning with LoRA
+    url: https://arxiv.org/abs/2312.03732
+  - title: Liu et al. (2024). DoRA — Weight-Decomposed Low-Rank Adaptation
+    url: https://arxiv.org/abs/2402.09353
+  - title: Zhang et al. (2023). AdaLoRA — Adaptive Budget Allocation for Parameter-Efficient Fine-Tuning
+    url: https://arxiv.org/abs/2303.10512
+  - title: Dettmers et al. (2023). QLoRA — Efficient Finetuning of Quantized LLMs
+    url: https://arxiv.org/abs/2305.14314
+  - title: Hugging Face PEFT — LoRA developer guide (variants and options)
+    url: https://huggingface.co/docs/peft/main/en/developer_guides/lora
+practice:
+  recall:
+    - q: For each variant, what LoRA limitation does it address?
+      type: compare
+      level: 1
+      a: |
+        - **rsLoRA:** the $\alpha/r$ scale makes high-rank adapters learn slowly, so extra rank is wasted.
+        - **DoRA:** magnitude and direction changes come from one update, with no separate controls.
+        - **AdaLoRA:** every matrix gets the same rank, though importance varies across modules and layers.
+        - **QLoRA:** the frozen base in 16-bit is too big for one GPU (65B = 130 GB).
+    - q: For each variant, what is the one fundamental change?
+      type: compare
+      level: 1
+      a: |
+        - **rsLoRA:** scale $\alpha/\sqrt r$ instead of $\alpha/r$.
+        - **DoRA:** $W' = m\odot(W_0+BA)/\lVert W_0+BA\rVert_c$: a trainable length per weight vector, LoRA on the direction.
+        - **AdaLoRA:** update $P\Lambda Q$ with importance-scored singular values masked under a shrinking global budget.
+        - **QLoRA:** base stored in 4-bit NF4 (with double quantization and paged optimizers), computed in BF16.
+    - q: Rank the variants by extra training cost over LoRA.
+      type: compare
+      level: 2
+      a: |
+        **Answer.** rsLoRA (none) < DoRA (norms each step: slower, more memory) ≈ AdaLoRA (≈11–16% more time, memory at the initial budget, custom loop). QLoRA is different: much **less** memory, but **slower** steps because of dequantization.
+
+        **Inference.** None of them costs anything once merged, except that QLoRA should be merged into a 16-bit copy, not the 4-bit weights.
+    - q: Which variants combine, and which don't?
+      type: compare
+      level: 2
+      a: |
+        **Combine well.** QLoRA + rsLoRA (just the scale); QLoRA + DoRA (works in PEFT, slower because the norms need dequantized weights); rsLoRA + DoRA.
+
+        **Awkward.** AdaLoRA with DoRA isn't supported in PEFT. AdaLoRA with QLoRA is possible but stacks complexity on a slower loop.
+
+        **Principle.** QLoRA changes the base's storage; rsLoRA the scale; DoRA the parameterisation. Changes to different parts usually stack.
+    - q: What's the first question you ask when choosing a variant?
+      type: scenario
+      level: 1
+      a: |
+        **Answer.** "Does the 16-bit base fit in GPU memory with room for activations?"
+
+        **Why first.** It's a hard constraint: if it doesn't fit, you need QLoRA regardless of anything else. The other choices are quality and cost trade-offs.
+    - q: Why might plain LoRA be the right answer even though newer variants exist?
+      type: why
+      level: 2
+      a: |
+        - With adapters on all linear layers and a tuned learning rate, LoRA often closes most of the gap; the variants' gains are a few points at most and not guaranteed.
+        - It has the simplest training loop, the most tooling and the best batched multi-adapter serving.
+        - Every extra component (norms, schedules, quantization) is something else to tune and debug.
+    - q: When is DoRA better than AdaLoRA for a small budget, and vice versa?
+      type: compare
+      level: 3
+      a: |
+        **DoRA** if you want a drop-in (`use_dora=True`), will merge for serving and can afford slower steps: its gains were largest at low rank.
+
+        **AdaLoRA** if you don't know where rank matters and the budget is very tight: it learns the placement (feed-forward and top layers in its paper), at the cost of a custom loop and more hyperparameters.
+
+        **Check.** Compare both against plain LoRA on all linear layers at the same final parameter count.
+    - q: How would you structure an interview answer to "which LoRA variant would you use here?"
+      type: scenario
+      level: 2
+      a: |
+        1. **Constraint:** name the binding one (memory, serving, budget, quality gap, rank).
+        2. **Choice:** the variant that relaxes it.
+        3. **Mechanism:** one sentence on how.
+        4. **Cost:** what it adds (time, memory, complexity, serving).
+        5. **Check:** how you'd validate it (baseline LoRA on all linear layers, same budget).
+        6. **What would change my mind:** the twist that flips the choice.
+  grill:
+    - q: '"We need to fine-tune a 70B model on one 80 GB GPU, and quality must be as close to full fine-tuning as possible." Your answer?'
+      type: scenario
+      level: 3
+      a: |
+        **Constraint.** Memory: 70B in 16-bit is 140 GB.
+
+        **Choice.** QLoRA: NF4 + double quantization (≈36 GB of weights), BF16 compute, LoRA on **all linear layers** (that's what matched 16-bit in the paper), paged AdamW, gradient checkpointing.
+
+        **For quality.** Optionally DoRA on top if a small gap remains and the slower steps are affordable; rsLoRA if using a high rank.
+
+        **After.** Merge into a 16-bit copy, re-quantize for serving if needed, and re-evaluate.
+    - q: '"Our team swept LoRA rank from 8 to 256 and saw no difference, so we use rank 8 everywhere." What do you say?'
+      type: trap
+      level: 3
+      a: |
+        **The sweep was confounded.** With fixed α and $\alpha/r$ scaling, raising the rank also lowers the effective learning rate, so higher ranks were handicapped.
+
+        **Redo it** with rsLoRA (or $\alpha\propto\sqrt r$), tuning the learning rate once. If ranks still tie, the task really is low-rank, and rank 8 is fine.
+    - q: '"200 customers, one 13B base, batched multi-adapter serving. Each customer has a small dataset." Which variant?'
+      type: scenario
+      level: 2
+      a: |
+        **Plain LoRA (or rsLoRA) at one fixed rank, unmerged.**
+
+        **Why.** Same-shaped adapters batch efficiently and swap cheaply; small datasets don't need high rank. AdaLoRA would give every customer different ranks; DoRA's unmerged path adds a norm computation per request.
+
+        **Twist.** One premium customer wants the lowest latency on a dedicated server: merge their adapter (LoRA or DoRA), so inference costs nothing extra.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+import ScenarioDrill from '../../../../components/ScenarioDrill.astro';
+
+This page assumes you know [LoRA](/fine-tuning/peft/lora/). Each variant has its own page with the full mechanism; here they're side by side, so you can choose between them and explain the choice.
+
+## One picture
+
+LoRA is the base recipe: freeze $W_0$, learn $\tfrac{\alpha}{r}BA$, merge for free inference. Each variant fixes **one** weakness of it.
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="LoRA plus four fixes. Each changes one thing; all keep the frozen base and a low-rank update."
+	chart={`flowchart TB
+    L["LoRA<br/>W₀ + (α/r)·BA"]
+    L --> RS["rsLoRA<br/>scale α/√r<br/>→ high rank learns"]
+    L --> DO["DoRA<br/>length m × LoRA direction<br/>→ closer to full fine-tuning"]
+    L --> AD["AdaLoRA<br/>rank moves to important matrices<br/>→ tight budgets"]
+    L --> QL["QLoRA<br/>base in 4-bit NF4<br/>→ big models fit"]
+    RS -.- C1["cost: none"]
+    DO -.- C2["cost: slower training"]
+    AD -.- C3["cost: custom loop, +11–16% time"]
+    QL -.- C4["cost: slower steps, careful merging"]`}
+/>
+</Redraw>
+
+| Variant | The weakness it fixes | The one change |
+| --- | --- | --- |
+| [rsLoRA](/fine-tuning/peft/rslora/) | $\alpha/r$ shrinks the update as rank grows, so high ranks learn slowly | scale $\alpha/\sqrt r$ |
+| [DoRA](/fine-tuning/peft/dora/) | length and direction change through one update, without separate controls | $m\odot\dfrac{W_0+BA}{\lVert W_0+BA\rVert_c}$ |
+| [AdaLoRA](/fine-tuning/peft/adalora/) | the same rank for every matrix | $P\Lambda Q$, importance scores, shrinking global budget |
+| [QLoRA](/fine-tuning/peft/qlora/) | the 16-bit frozen base doesn't fit | base stored in [NF4](/fine-tuning/peft/nf4/), computed in BF16 |
+
+<Callout variant="insight" title="Scale, shape, placement, storage">
+rsLoRA changes the **scale** of the update, DoRA its **shape** (length vs direction), AdaLoRA its **placement** (where the rank goes), QLoRA the **storage** of the base. Different parts, so most of them can be stacked.
+</Callout>
+
+<Checkpoint q="Name the one weakness of LoRA that each variant fixes.">
+rsLoRA: the $\alpha/r$ scale makes high ranks learn slowly. DoRA: no separate control of length and direction. AdaLoRA: the same rank everywhere. QLoRA: the 16-bit base doesn't fit in memory.
+</Checkpoint>
+
+## Side by side
+
+### How each works, and what it buys
+
+| | LoRA | rsLoRA | DoRA | AdaLoRA | QLoRA |
+| --- | --- | --- | --- | --- | --- |
+| Update | $\tfrac{\alpha}{r}BA$ | $\tfrac{\alpha}{\sqrt r}BA$ | $m\odot$ normalised $(W_0+BA)$ | $P\Lambda Q$, masked by importance | $\tfrac{\alpha}{r}BA$ on an NF4 base |
+| Trainable | $A, B$ | $A, B$ | $A, B, m$ (≈ +3%) | $P, \Lambda, Q$ (starts ≈1.5× target rank) | $A, B$ |
+| Main benefit | cheap, mergeable baseline | higher rank becomes useful; fair rank sweeps | ≈ +1 to +4 points in its paper, more at low rank | rank where it matters; best at small budgets | 65B in under 48 GB; matched 16-bit in its paper |
+| Paper's evidence | GPT-3 matched full fine-tuning with 10,000× fewer trainable parameters | higher ranks reached lower loss | LLaMA commonsense reasoning, vision-language tasks | DeBERTaV3 GLUE/SQuAD, BART summarisation | LLaMA 7–65B, Guanaco 99.3% of ChatGPT on Vicuna |
+
+### What each costs
+
+| | LoRA | rsLoRA | DoRA | AdaLoRA | QLoRA |
+| --- | --- | --- | --- | --- | --- |
+| Training memory | baseline | same | higher (norms) | higher (starts above target rank, scores) | **much lower** (4-bit base) |
+| Training speed | baseline | same | slower | ≈ 11–16% slower | slower (dequantize twice per step) |
+| Training loop | standard | standard (`use_rslora`) | standard (`use_dora`) | **custom** (`update_and_allocate`) | standard (bitsandbytes config) |
+| Inference once merged | no overhead | no overhead | no overhead | no overhead | merge into a **16-bit** copy, not the 4-bit weights |
+| Batched multi-adapter serving | best | best | norm on the unmerged path | uneven ranks | 4-bit base + adapters works well |
+| Main risk | wrong targets or rank–LR confound | effective LR jumps when switched on | gain may not justify slower training | complexity, many hyperparameters | quantization error, lossy merges |
+
+<Checkpoint q="Which variant reduces training memory, and which ones increase it?">
+QLoRA reduces it a lot by storing the base in 4-bit. DoRA increases it (norms every step) and AdaLoRA increases it (training starts above the target rank and keeps per-entry scores). rsLoRA changes nothing.
+</Checkpoint>
+
+## Choosing: find the binding constraint
+
+Ask in this order. The first constraint that bites decides; the rest refine.
+
+1. **Memory.** Does the 16-bit base fit with room for activations? If not: **QLoRA**. This is a hard constraint, so it comes first.
+2. **Serving.** Will many adapters share one base in batched inference? Then keep **plain LoRA or rsLoRA at one fixed rank**; avoid AdaLoRA's uneven ranks.
+3. **Budget.** Is the adapter budget tiny? **AdaLoRA** (learns where rank goes) or **DoRA** (gains largest at low rank).
+4. **Rank.** Do you want high rank, or a fair rank sweep? **rsLoRA**.
+5. **Quality gap.** Is LoRA close but a point or two short, *after* fixing data, targets (all linear layers) and learning rate? **DoRA**.
+6. Otherwise: **plain LoRA on all linear layers**.
+
+<DecisionTree
+	title="Which LoRA variant?"
+	start="mem"
+	nodes={[
+		{ id: 'mem', q: 'Does the 16-bit base fit on your GPUs with room for activations?', options: [{ label: 'Yes', next: 'serve' }, { label: 'No', result: 'qlora' }] },
+		{ id: 'serve', q: 'Will many adapters share one base in batched inference?', options: [{ label: 'Yes', result: 'serving' }, { label: 'No', next: 'budget' }] },
+		{ id: 'budget', q: 'Is the adapter budget very tight (tiny rank or parameter cap)?', options: [{ label: 'Yes', next: 'loop' }, { label: 'No', next: 'rank' }] },
+		{ id: 'loop', q: 'Can you use a custom training loop and afford about 15% more training time?', help: 'AdaLoRA needs update_and_allocate() every step.', options: [{ label: 'Yes', result: 'adalora' }, { label: 'No', result: 'dora' }] },
+		{ id: 'rank', q: 'Do you want a high rank (64+) or a rank sweep?', options: [{ label: 'Yes', result: 'rslora' }, { label: 'No', next: 'gap' }] },
+		{ id: 'gap', q: 'After fixing data, all-linear targets and learning rate, is LoRA still a point or two short?', options: [{ label: 'Yes', result: 'dora' }, { label: 'No', result: 'lora' }] },
+	]}
+	results={[
+		{ id: 'qlora', title: 'QLoRA', body: 'Store the base in **NF4** with double quantization, compute in BF16, LoRA on **all linear layers**, paged AdamW, gradient checkpointing. Add rsLoRA for high rank or DoRA for a small remaining gap. Merge into a 16-bit copy.', href: '/fine-tuning/peft/qlora/' },
+		{ id: 'serving', title: 'LoRA (or rsLoRA) at one fixed rank', body: 'Same-shaped adapters batch efficiently and swap cheaply. Keep them unmerged on a shared base. Merge only for a dedicated, latency-critical deployment.', href: '/fine-tuning/peft/lora/' },
+		{ id: 'adalora', title: 'AdaLoRA', body: 'Start at about **1.5×** the target rank, warm up, shrink along the cubic schedule, freeze for a final phase. Compare against LoRA at the same final parameter count.', href: '/fine-tuning/peft/adalora/' },
+		{ id: 'dora', title: 'DoRA', body: '`use_dora=True`. Gains were largest at low rank. Expect slower training; merge for serving so inference costs nothing extra.', href: '/fine-tuning/peft/dora/' },
+		{ id: 'rslora', title: 'rsLoRA', body: '`use_rslora=True`, so rank changes don\'t secretly change the learning rate. Re-tune α or the learning rate when switching it on.', href: '/fine-tuning/peft/rslora/' },
+		{ id: 'lora', title: 'Plain LoRA', body: 'LoRA on **all linear layers**, rank 8–16, α = 2r, learning rate 1e-4 to 2e-4. The simplest, best-supported baseline.', href: '/fine-tuning/peft/lora/' },
+	]}
+/>
+
+<Callout variant="trap" title="Check the basics before switching variants">
+Most gaps between LoRA and full fine-tuning come from **adapters on too few layers** (q and v only), an untuned learning rate, or the data. Fix those first; the variants close the last point or two, not ten.
+</Callout>
+
+<Checkpoint q="Why is memory the first question when choosing a variant?">
+Because it's a hard constraint: if the 16-bit base doesn't fit, nothing trains, so you need QLoRA whatever else is true. The other questions are trade-offs between quality, cost and complexity.
+</Checkpoint>
+
+## Combining variants
+
+They change different parts, so many stack:
+
+| Combination | Works? | Notes |
+| --- | --- | --- |
+| QLoRA + rsLoRA | yes | rsLoRA only changes the scale |
+| QLoRA + DoRA | yes (in PEFT) | slower than QLoRA alone: the norms need dequantized weights every step |
+| rsLoRA + DoRA | yes | the scale applies to DoRA's direction update |
+| AdaLoRA + QLoRA | possible | stacks a custom loop on slower 4-bit steps; justify the complexity |
+| AdaLoRA + DoRA | not supported in PEFT | AdaLoRA's SVD-shaped update has no DoRA option |
+
+## Trade-offs to say out loud
+
+- **Memory vs speed.** QLoRA trades compute (dequantizing twice per step) for memory. Worth it only when the base wouldn't fit, or to fit a bigger model: at a fixed budget, a bigger 4-bit model beat a smaller 16-bit one in the QLoRA paper.
+- **Quality vs training cost.** DoRA's few points cost slower training on every run. Worth it when the gap matters and the budget allows.
+- **Placement vs simplicity.** AdaLoRA's learned allocation costs a custom loop and many hyperparameters. A cheaper middle ground: run it once to see where rank goes, then use plain LoRA with that per-module rank pattern.
+- **Capacity vs scale.** Raising rank under standard scaling also lowers the effective learning rate. rsLoRA removes that confound for free.
+- **Training vs serving.** Every variant merges into one matrix (QLoRA into a 16-bit copy). Unmerged multi-adapter serving favours small, same-shaped LoRA adapters.
+
+## Answering "which would you use?" in an interview
+
+Use the same six steps every time:
+
+1. **Constraint:** name the binding one (memory, serving, budget, rank, quality gap).
+2. **Choice:** the variant that relaxes it.
+3. **Mechanism:** one sentence on how it works.
+4. **Cost:** what it adds.
+5. **Check:** how you'd validate it, against LoRA on all linear layers at the same budget.
+6. **What would change my mind:** the twist that flips the answer.
+
+Interviewers often change the problem halfway ("now you only have a 24 GB GPU"). Step 6 prepares you for that. The drills below practise exactly this.
+
+## Scenario drills
+
+Pick a method, read the reasoning, then see how a twist changes the answer.
+
+<ScenarioDrill
+	title="Choose, then adapt when the problem changes"
+	drills={[
+		{
+			title: '70B on one GPU',
+			stages: [
+				{
+					prompt: 'A team must fine-tune a **70B** model for legal question answering. They have **one 80 GB GPU**.',
+					why: '70B in 16-bit is 140 GB, so memory is the binding constraint. QLoRA stores it in about 36 GB (NF4 + double quantization), with LoRA on all linear layers, paged AdamW and gradient checkpointing.',
+					options: [
+						{ label: 'LoRA', verdict: 'no', note: 'The 16-bit base alone is 140 GB; it doesn\'t fit.' },
+						{ label: 'DoRA', verdict: 'no', note: 'Same memory problem as LoRA, plus extra memory for the norms.' },
+						{ label: 'AdaLoRA', verdict: 'no', note: 'Changes where rank goes, not how much memory the base needs.' },
+						{ label: 'QLoRA', verdict: 'best', note: 'The 4-bit base fits with room for adapters and activations.' },
+					],
+				},
+				{
+					prompt: 'Budget approved: they now have an **8×80 GB node**, and **quality** is what matters most.',
+					why: 'Memory no longer binds, so 4-bit storage only costs speed and adds quantization error. Use 16-bit LoRA on all linear layers, and DoRA if a small gap to the target remains and slower training is affordable.',
+					options: [
+						{ label: 'QLoRA', verdict: 'ok', note: 'Still works and matched 16-bit in its paper, but now you pay slower steps for memory you don\'t need.' },
+						{ label: 'LoRA or DoRA in 16-bit', verdict: 'best', note: 'No quantization error, faster steps; DoRA for the last point or two.' },
+						{ label: 'AdaLoRA', verdict: 'ok', note: 'Possible, but its advantage is at tight budgets, which isn\'t this case.' },
+					],
+				},
+			],
+		},
+		{
+			title: 'Two points short',
+			stages: [
+				{
+					prompt: 'A 7B support chatbot with LoRA at **rank 16 on q and v** scores **2 points below** full fine-tuning. A teammate wants to switch to DoRA.',
+					why: 'Check placement first: adapters only on q and v are the most common cause of a gap (the QLoRA paper needed all linear layers to match full fine-tuning). DoRA comes after the basics.',
+					options: [
+						{ label: 'Switch to DoRA', verdict: 'ok', note: 'Might help, but it skips the most likely cause.' },
+						{ label: 'LoRA on all linear layers', verdict: 'best', note: 'Fixes the likeliest cause at almost no memory cost.' },
+						{ label: 'QLoRA', verdict: 'no', note: 'Memory isn\'t the problem; 4-bit would only add error.' },
+						{ label: 'Raise rank to 128', verdict: 'no', note: 'With fixed α it also lowers the effective learning rate, and rank isn\'t the likely problem.' },
+					],
+				},
+				{
+					prompt: 'All linear layers are now adapted and the learning rate is tuned. The gap shrank to **0.8 points**, and training time isn\'t critical.',
+					why: 'Now the basics are right and the remaining gap is small: exactly DoRA\'s use case. It adds about 3% parameters, trains slower, and merges for free inference.',
+					options: [
+						{ label: 'DoRA', verdict: 'best', note: 'A drop-in (`use_dora=True`) for the last point.' },
+						{ label: 'rsLoRA', verdict: 'ok', note: 'Useful if you also raise the rank; on its own at rank 16 it mostly changes the effective learning rate.' },
+						{ label: 'AdaLoRA', verdict: 'ok', note: 'Could help, but costs a custom loop and isn\'t aimed at small gaps at a normal budget.' },
+					],
+				},
+			],
+		},
+		{
+			title: 'The flat rank sweep',
+			stages: [
+				{
+					prompt: 'A team swept LoRA rank from **8 to 256** with α fixed at 16. The curves **overlap**, so they concluded rank doesn\'t matter.',
+					why: 'With α fixed, $\\alpha/r$ shrinks as rank grows, so higher ranks trained with a smaller effective learning rate. The sweep is confounded. Redo it with rsLoRA ($\\alpha/\\sqrt r$).',
+					options: [
+						{ label: 'Accept: use rank 8', verdict: 'no', note: 'The conclusion may be right, but this sweep can\'t show it.' },
+						{ label: 'Redo with rsLoRA', verdict: 'best', note: 'Only the capacity changes between runs.' },
+						{ label: 'Switch to AdaLoRA', verdict: 'ok', note: 'Answers a different question (where rank goes), and doesn\'t fix the sweep.' },
+					],
+				},
+				{
+					prompt: 'With rsLoRA, **rank 64 and rank 256 still tie**, and both beat rank 8 slightly.',
+					why: 'Now the sweep is fair, so the task\'s useful update really fits in a modest rank. Choose about 16–64 with rsLoRA and spend the remaining effort on data.',
+					options: [
+						{ label: 'rsLoRA at rank 256', verdict: 'no', note: 'More memory and compute for no gain.' },
+						{ label: 'rsLoRA at a modest rank (16–64)', verdict: 'best', note: 'Captures the gain over rank 8 without wasted capacity.' },
+						{ label: 'DoRA at rank 8', verdict: 'ok', note: 'Reasonable to try, since DoRA helps most at low rank, but not the direct conclusion.' },
+					],
+				},
+			],
+		},
+		{
+			title: 'A tiny adapter budget',
+			stages: [
+				{
+					prompt: 'An on-device model allows adapters of **under 1M parameters**. LoRA at rank 2 on all linear layers **underperforms**. Training can use a custom loop.',
+					why: 'The budget is the binding constraint, so where the rank goes matters most. AdaLoRA learns the placement (in its paper, feed-forward and top layers) and helped most at small budgets.',
+					options: [
+						{ label: 'AdaLoRA', verdict: 'best', note: 'Moves the scarce rank to the matrices that need it.' },
+						{ label: 'DoRA', verdict: 'ok', note: 'Also strongest at low rank, and simpler; a good second candidate.' },
+						{ label: 'rsLoRA', verdict: 'no', note: 'Helps high rank, not a tiny budget.' },
+						{ label: 'QLoRA', verdict: 'no', note: 'Shrinks the base, not the adapter.' },
+					],
+				},
+				{
+					prompt: 'The product changes: you must serve **50 customer adapters batched on one server**.',
+					why: 'Batched multi-adapter serving wants same-shaped adapters. Use AdaLoRA once to learn where rank matters, then train every customer\'s adapter with plain LoRA using that fixed per-module rank pattern.',
+					options: [
+						{ label: 'AdaLoRA per customer', verdict: 'no', note: 'Each customer ends up with different ranks, which batch poorly.' },
+						{ label: 'LoRA with a fixed rank pattern', verdict: 'best', note: 'Keeps the learned placement, with shapes that batch well.' },
+						{ label: 'DoRA per customer, unmerged', verdict: 'ok', note: 'Works, but the unmerged path computes norms for every request.' },
+					],
+				},
+			],
+		},
+		{
+			title: '33B on 24 GB',
+			stages: [
+				{
+					prompt: 'Fine-tune a **33B** model on a single **24 GB** GPU, as close to 16-bit quality as possible.',
+					why: '33B in NF4 with double quantization is about 17 GB, so it fits only in 4-bit. Use QLoRA with LoRA on all linear layers, BF16 compute, gradient checkpointing and paged AdamW.',
+					options: [
+						{ label: 'QLoRA, all linear layers', verdict: 'best', note: 'The setting Guanaco 33B was trained in.' },
+						{ label: 'QLoRA, q and v only', verdict: 'ok', note: 'Fits, but the paper found all linear layers were needed to match 16-bit.' },
+						{ label: 'LoRA in 16-bit', verdict: 'no', note: '66 GB of weights; it doesn\'t fit.' },
+					],
+				},
+				{
+					prompt: 'Training runs, then hits **out-of-memory halfway** through, on a batch of long documents.',
+					why: 'A memory spike from long sequences. Keep QLoRA, but make sure paged optimizers and gradient checkpointing are on, cap the sequence length, and use a smaller micro-batch with more gradient accumulation.',
+					options: [
+						{ label: 'Paged optimizer + checkpointing + cap length', verdict: 'best', note: 'Absorbs spikes and lowers activation memory.' },
+						{ label: 'Lower the rank to 4', verdict: 'no', note: 'Adapters are tiny; activations dominate the memory.' },
+						{ label: 'Switch to DoRA', verdict: 'no', note: 'Uses more memory, not less.' },
+					],
+				},
+				{
+					prompt: 'Training finished. They **merged the adapter into the 4-bit model**, and quality **dropped** from 71% to 64%.',
+					why: 'Merging into NF4 re-quantizes $W + \\tfrac{\\alpha}{r}BA$, adding new rounding error the adapter never learned to correct. Merge into a 16-bit copy of the base instead, then re-quantize for serving if needed and re-evaluate.',
+					options: [
+						{ label: 'Merge into a 16-bit copy', verdict: 'best', note: 'The adapter\'s corrections survive.' },
+						{ label: 'Keep 4-bit base + separate adapter', verdict: 'ok', note: 'Also preserves quality, with a small latency cost.' },
+						{ label: 'Retrain with a higher rank', verdict: 'no', note: 'The training was fine; the merge caused the drop.' },
+					],
+				},
+			],
+		},
+		{
+			title: 'Many tenants',
+			stages: [
+				{
+					prompt: '**200 customers**, one **13B** base, batched multi-adapter serving. Each customer has a few thousand examples.',
+					why: 'Serving is the binding constraint. Small, same-shaped adapters on a shared base batch efficiently and swap cheaply. Small datasets don\'t need high rank.',
+					options: [
+						{ label: 'LoRA (or rsLoRA), fixed rank, unmerged', verdict: 'best', note: 'Batches well, tiny files, cheap swaps.' },
+						{ label: 'AdaLoRA', verdict: 'no', note: 'Different ranks per customer complicate batching.' },
+						{ label: 'Merge every adapter', verdict: 'no', note: '200 full copies of a 13B model.' },
+					],
+				},
+				{
+					prompt: 'One **premium customer** wants the **lowest possible latency** on a dedicated server, and their quality target is strict.',
+					why: 'A dedicated deployment can merge, so inference costs nothing extra. DoRA is a good fit here: its slower training is a one-off, and merging removes its overhead.',
+					options: [
+						{ label: 'DoRA, merged', verdict: 'best', note: 'The extra quality, with no inference cost once merged.' },
+						{ label: 'LoRA, merged', verdict: 'ok', note: 'Also zero-overhead; DoRA may add a point.' },
+						{ label: 'Keep unmerged on the shared server', verdict: 'no', note: 'Pays the adapter path on every request.' },
+					],
+				},
+			],
+		},
+	]}
+/>
+
+## Mistakes to avoid
+
+<Callout variant="misconception" title="“QLoRA is a different kind of adapter”">
+QLoRA's adapters are ordinary LoRA adapters. What changes is how the frozen base is **stored** (NF4) and the memory tricks around it. That's why it combines with rsLoRA and DoRA.
+</Callout>
+
+<Callout variant="trap" title="“The newest variant is always better”">
+Each paper reports gains on its own benchmarks and settings. DoRA's were 1–4 points, AdaLoRA's largest at small budgets, rsLoRA's only when higher rank helps. Always compare against LoRA on all linear layers at the same budget.
+</Callout>
+
+<Checkpoint q="Which variants would you avoid for batched serving of many customer adapters, and why?">
+AdaLoRA, because each adapter ends up with different ranks per matrix, which batch poorly. DoRA left unmerged computes the norms on every request. Plain LoRA or rsLoRA at one fixed rank batches best.
+</Checkpoint>
+
+## The whole map in five lines
+
+1. **LoRA:** the base recipe. Start here, on all linear layers.
+2. **Doesn't fit?** QLoRA (NF4 base). Combines with the rest.
+3. **High rank or a rank sweep?** rsLoRA. Free.
+4. **Small gap left, or low rank?** DoRA. Slower training, merges for free.
+5. **Tight budget, unknown placement?** AdaLoRA. Custom loop, more tuning.
+
+For questions from every page in one place, see the [LoRA family Q&A](/fine-tuning/peft/lora-family-qna/).

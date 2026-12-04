@@ -36,6 +36,9 @@ export default defineConfig({
 		'/deep-learning/attention-mechanism/': '/transformers/attention/scaled-dot-product-attention/',
 		'/deep-learning/softmax/': '/foundations/building-blocks/softmax/',
 		'/deep-learning/transformers/': '/transformers/architecture/transformer/',
+		'/fine-tuning/peft/adapter-tuning/': '/fine-tuning/peft/adapters-prompt-prefix-tuning/',
+		'/fine-tuning/peft/prompt-tuning/': '/fine-tuning/peft/adapters-prompt-prefix-tuning/',
+		'/fine-tuning/peft/prefix-tuning/': '/fine-tuning/peft/adapters-prompt-prefix-tuning/',
 	},
 	markdown: {
 		processor: unified({

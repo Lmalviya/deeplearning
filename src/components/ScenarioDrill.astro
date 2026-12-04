@@ -1,0 +1,26 @@
+---
+/**
+ * Scenario drills with twists. Text fields support the light markup of blockMarkup.
+ * <ScenarioDrill drills={[{ title, stages: [{ prompt, why, options: [{ label, verdict: 'best'|'ok'|'no', note }] }] }]} />
+ */
+import ScenarioDrillIsland, { type Verdict } from './viz/ScenarioDrillIsland';
+import { blockMarkup } from '../lib/inline-markup';
+interface Props {
+	title?: string;
+	drills: {
+		title: string;
+		stages: { prompt: string; why: string; options: { label: string; verdict: Verdict; note: string }[] }[];
+	}[];
+}
+const { title, drills } = Astro.props;
+const prepared = drills.map((d) => ({
+	title: d.title,
+	stages: d.stages.map((s) => ({
+		html: blockMarkup(s.prompt),
+		whyHtml: blockMarkup(s.why),
+		options: s.options.map((o) => ({ label: o.label, verdict: o.verdict, html: blockMarkup(o.note) })),
+	})),
+}));
+---
+
+<ScenarioDrillIsland client:visible title={title} drills={prepared} />

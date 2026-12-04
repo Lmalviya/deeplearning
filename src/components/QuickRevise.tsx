@@ -42,7 +42,7 @@ export default function QuickRevise({
 		} catch {
 			/* ignore */
 		}
-		const bar = document.querySelector('.qr-bar');
+		const bar = document.querySelector('.qr-bar, .learn-paths');
 		if (bar && bar.getBoundingClientRect().top < 0) bar.scrollIntoView({ block: 'start' });
 	}
 

@@ -1,45 +1,120 @@
 ---
 title: LoftQ (Quantization-Aware LoRA Initialisation)
-description: Initialising a quantized base and its LoRA adapters jointly so that Q + BA approximates the original weights — the QLoRA starting-point mismatch, the alternating quantize/SVD algorithm, measured error reduction, and when it matters (low bit-widths, low ranks).
+description: The core idea of LoftQ at the level you need. QLoRA starts from a quantized model with a zero adapter, so it begins off by the quantization error. LoftQ picks the quantized weights and the adapter together so they add up to the original weights, using a few rounds of quantize-then-SVD before training. When it helps and how to use it.
 tags: [fine-tuning, peft, quantization]
+format: learn
+sidebar:
+  order: 16
 level: advanced
 prerequisites: [fine-tuning/peft/qlora, foundations/math/svd-low-rank]
-related: [fine-tuning/peft/lora, fine-tuning/peft/peft-overview]
+related: [fine-tuning/peft/lora, fine-tuning/peft/nf4, fine-tuning/peft/choosing-lora-variant]
 created: 2026-12-02
-last_reviewed: 2026-12-02
+last_reviewed: 2026-12-04
 review_interval_days: 30
-tldr:
-  - "QLoRA starts from $Q(W)$ with $BA=0$, i.e. from a model already off by the quantization error $W-Q(W)$."
-  - "**LoftQ** chooses $Q$, $A$, $B$ together to minimise $\\|W-(Q+BA)\\|_F$: alternate $Q\\leftarrow\\mathrm{quant}(W-BA)$ and $BA\\leftarrow$ rank-$r$ SVD of $W-Q$, a few times, once before training."
-  - "Toy measurement (NF4, r=16, 5 iterations): initial error 0.092 → **0.072** of $\\|W\\|$, 22% lower."
-  - "Biggest benefit at **2–3 bits** and low rank, where QLoRA can fail to train; at 4-bit the gain is usually small."
-  - "In PEFT: `init_lora_weights=\"loftq\"` with `LoftQConfig(loftq_bits=4)`. The base must be quantized by LoftQ itself, not loaded with a standard NF4 config."
 key_formulas:
   - label: LoftQ objective
-    tex: '\min_{Q,A,B}\ \big\|W-Q-BA\big\|_F'
-  - label: Alternating steps
-    tex: 'Q_t=\mathrm{quant}(W-B_{t-1}A_{t-1}),\quad B_tA_t=\mathrm{SVD}_r(W-Q_t)'
-quick_gotchas:
-  - "LoftQ's adapters start non-zero; don't apply B = 0 init or re-initialise them."
-  - "Loading a standard bitsandbytes NF4 model and then using LoftQ adapters mismatches the backbone LoftQ assumed."
-coverage:
-  covered: [definition, motivation, math, tradeoffs]
-  added: [code, failure-modes, interview]
-  thin: [visual, production, cost]
-sources:
-  - Fine_Tuning/3_PEFT_Methods/Lesson_3_6.md § Why Methods After LoRA Exist (3), § LoftQ
+    tex: '\min_{Q,A,B}\ \big\lVert W-Q-BA\big\rVert_F'
+    symbols:
+      - { s: 'W', m: 'original 16-bit weight matrix' }
+      - { s: 'Q', m: 'its quantized version (e.g. NF4), frozen during fine-tuning' }
+      - { s: 'B, A', m: 'LoRA factors, rank $r$, trained afterwards' }
+  - label: The alternating steps
+    tex: 'Q_t=\mathrm{quant}(W-B_{t-1}A_{t-1}),\qquad B_tA_t=\mathrm{SVD}_r(W-Q_t)'
+    symbols:
+      - { s: '\mathrm{SVD}_r', m: 'best rank-$r$ approximation (truncated SVD)' }
+      - { s: 't', m: 'iteration, usually 1–5, run once before training' }
+recall:
+  answer: |
+    QLoRA quantizes $W$ to $Q(W)$ and starts the adapter at $BA=0$, so at step 0 the model is $Q(W)$, not $W$: it starts off by the quantization error, and the adapter contributes nothing to fix it.
+
+    LoftQ chooses $Q$, $A$ and $B$ together so that $Q+BA$ is as close as possible to $W$. Starting from $A=B=0$ it alternates two steps a few times: quantize what the adapter doesn't cover, $Q=\mathrm{quant}(W-BA)$; then set $BA$ to the best rank-$r$ approximation of what quantization lost, $\mathrm{SVD}_r(W-Q)$. This runs once, before training; then $A$ and $B$ train as normal LoRA on the frozen $Q$.
+
+    The gain is small at 4-bit NF4, where the error is already small and QLoRA matches 16-bit LoRA. It's large at 2–3 bits and low ranks, where QLoRA can fail to train. In PEFT: `init_lora_weights="loftq"`, and the backbone must be the one LoftQ quantized.
+  chains:
+    - claim: 'QLoRA starts from a perturbed model.'
+      because: 'with $B=0$ the adapter adds nothing, so the model at step 0 is $Q(W)=W-$ error.'
+    - claim: 'The SVD step is the best possible adapter for a fixed $Q$.'
+      because: 'the truncated SVD is the best rank-$r$ approximation of the residual $W-Q$ (Eckart–Young).'
+    - claim: 'LoftQ matters most at 2–3 bits.'
+      because: 'the quantization error is many times larger there, so there''s much more for the adapter to absorb.'
+    - claim: 'LoftQ adapters must be paired with LoftQ''s own quantized backbone.'
+      because: 'they were fitted to $\mathrm{quant}(W-BA)$, not to plain $\mathrm{quant}(W)$.'
+  numbers:
+    - { meaning: 'Toy 256×256 matrix, NF4 blocks of 64, r = 16: relative error at step 0', value: 'QLoRA 0.092 → LoftQ (1 iteration) 0.082 → (5 iterations) 0.072' }
+    - { meaning: 'Iterations used in practice', value: '1–5, once, before training' }
+  traps:
+    - '"QLoRA wastes hundreds of steps fixing quantization damage, so always use LoftQ." At 4-bit the gain is usually modest.'
+    - 'Initialising LoftQ''s adapters with $B=0$ afterwards throws away the whole point.'
+    - 'Loading a standard bitsandbytes NF4 model under LoftQ adapters: the compensation no longer matches.'
+  redraw: 'The loop: start A = B = 0 → Q = quant(W − BA) → B, A = rank-r SVD of (W − Q) → repeat T times → fine-tune A and B with Q frozen. Then two bars: error at step 0 for QLoRA and for LoftQ.'
 references:
   - title: Li et al. (2023). LoftQ — LoRA-Fine-Tuning-Aware Quantization for Large Language Models
     url: https://arxiv.org/abs/2310.08659
+  - title: Hugging Face PEFT — LoftQ initialisation
+    url: https://huggingface.co/docs/peft/developer_guides/lora#loftq
+  - title: Dettmers et al. (2023). QLoRA — Efficient Finetuning of Quantized LLMs
+    url: https://arxiv.org/abs/2305.14314
 practice:
   recall:
     - q: What mismatch does LoftQ fix?
-      a: "QLoRA's model at step 0 is Q(W) + 0, not W: it starts from a perturbed version of the pretrained model, and the adapters begin with no correction. LoftQ initialises Q, A and B jointly so Q + BA ≈ W."
+      type: concept
+      level: 1
+      a: |
+        **Answer.** QLoRA's model at step 0 is $Q(W) + 0$, not $W$.
+
+        **Why.** Quantization loses information, and with $B = 0$ the adapter adds no correction, so training starts from a perturbed version of the pretrained model.
+
+        **LoftQ.** Initialise $Q$, $A$ and $B$ jointly so that $Q + BA \approx W$ from the start.
     - q: Describe the LoftQ algorithm.
-      a: "Start with A = B = 0. Repeat T times: quantize the residual Q = quant(W − BA); take the rank-r truncated SVD of W − Q to set B and A. Then fine-tune A and B normally with Q frozen."
+      type: concept
+      level: 2
+      a: |
+        **Start.** $A = B = 0$.
+
+        **Repeat $T$ times (1–5).** Quantize the part the adapter doesn't cover: $Q = \mathrm{quant}(W - BA)$. Then set $B, A$ from the rank-$r$ truncated SVD of $W - Q$.
+
+        **Then.** Fine-tune $A$ and $B$ as normal LoRA, with $Q$ frozen.
+
+        **Why the SVD.** For a fixed $Q$, the truncated SVD is the best rank-$r$ approximation of the residual (Eckart–Young).
+    - q: When does LoftQ help most?
+      type: why
+      level: 2
+      a: |
+        **Answer.** At 2–3 bits (or mixed 2/4-bit) and low ranks.
+
+        **Why.** The quantization error is many times larger there, and QLoRA can fail to train at all; LoftQ still trains well.
+
+        **At 4-bit NF4.** The error is small, QLoRA already matches 16-bit LoRA on the paper's benchmarks, and LoftQ's gain is modest.
   grill:
-    - q: "\"QLoRA wastes its first several hundred steps correcting quantization error, so always use LoftQ.\" Agree?"
-      a: "Overstated. At 4-bit NF4 the quantization error is small and QLoRA matches 16-bit LoRA on the paper's benchmarks; LoftQ's gains there are modest. LoftQ matters most at 2–3 bits and low ranks, where QLoRA can fail to converge. It is extra setup, so use it when you push quantization hard or see QLoRA underperform LoRA."
+    - q: '"QLoRA wastes its first several hundred steps correcting quantization error, so always use LoftQ." Agree?'
+      type: trap
+      level: 3
+      a: |
+        **Overstated.** At 4-bit NF4 the error is small and QLoRA matches 16-bit LoRA; LoftQ improves things only modestly.
+
+        **Where it's right.** At 2–3 bits and low ranks, QLoRA can fail to converge while LoftQ still trains.
+
+        **Decision.** It's extra setup and a specific backbone, so use it when you push quantization hard or see QLoRA clearly underperform 16-bit LoRA.
+    - q: You load a standard NF4 model with bitsandbytes and attach adapters saved from a LoftQ run. Results are worse than expected. Why?
+      type: scenario
+      level: 3
+      a: |
+        **Answer.** The backbone doesn't match.
+
+        **Why.** LoftQ's adapters were fitted to its own $Q = \mathrm{quant}(W - BA)$, which differs from plain $\mathrm{quant}(W)$. On a different $Q$, the adapter's built-in correction is wrong.
+
+        **Fix.** Use the quantized backbone that the LoftQ run produced, or re-run LoftQ initialisation.
+    - q: How does LoftQ compare with QLoRA in memory and inference cost?
+      type: compare
+      level: 2
+      a: |
+        **Memory.** The same: a 4-bit base plus LoRA adapters of the same rank.
+
+        **Training.** The same, plus a one-off initialisation (a few quantize + SVD rounds per matrix).
+
+        **Inference.** The same: merge into a 16-bit copy, or serve the 4-bit base with the adapter.
+
+        **Difference.** Only the starting point: $Q + BA \approx W$ instead of $Q(W) + 0$.
   runit:
     - prompt: "NF4-quantize a 256×256 matrix. Relative error of Q (QLoRA init) vs Q + BA after 5 LoftQ iterations at r = 16: what is the ratio LoftQ/QLoRA?"
       code: |
@@ -70,50 +145,103 @@ practice:
         print(round(rel(Q + B @ A) / e_q, 2))
       answer: 0.78
       tolerance: 0.01
-      explain: "0.0919 → 0.0715: the adapters absorb the top-16 directions of the quantization error, 22% less error at step 0. Most of the gain comes in the first iteration (0.0815). At 2-bit the starting error is far larger, so the gain matters much more."
-changelog:
-  - date: 2026-12-02
-    summary: Built from FT Lesson 3.6 (LoftQ); qualified the 'wasted steps' and 'consistent gain' claims (gains concentrate at 2–3 bits / low rank); added the numpy alternating-SVD demo and PEFT usage.
-    sections: []
+      explain: "0.0919 → 0.0715: the adapter absorbs the top 16 directions of the quantization error, 22% less error at step 0. Most of the gain comes in the first iteration (0.0815). At 2 bits the starting error is far larger, so the same mechanism matters much more."
+  explain:
+    prompt: Explain LoftQ in under a minute.
+    script: |
+      QLoRA quantizes the base to four bits and starts the adapter at zero. So on step zero the model isn't the pretrained model; it's the pretrained model minus the quantization error, and the adapter isn't helping yet.
+
+      LoftQ notices that the adapter will sit next to the quantized weights anyway, so it picks them together: quantized weights plus adapter should add up to the original weights. It alternates two steps a few times before training: quantize whatever the adapter doesn't cover, then set the adapter to the best low-rank approximation of what quantization lost, using an SVD. Then training proceeds as normal LoRA.
+
+      At four bits the error is small and the gain is modest. At two or three bits, where plain QLoRA can fail to train, it makes a big difference. One catch: the adapters only fit LoftQ's own quantized backbone.
+changelog: []
 ---
 
 import Callout from '../../../../components/Callout.astro';
-import Added from '../../../../components/Added.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
 import Mermaid from '../../../../components/viz/Mermaid';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## Before you start
+
+<Refresher title="QLoRA in one paragraph">
+[QLoRA](/fine-tuning/peft/qlora/) stores the frozen base in 4-bit [NF4](/fine-tuning/peft/nf4/), dequantizes each block to 16-bit on the fly, and trains a normal [LoRA](/fine-tuning/peft/lora/) adapter $BA$ next to it. As in LoRA, $B$ starts at zero, so the adapter starts by adding nothing.
+</Refresher>
+
+<Refresher title="Truncated SVD = best low-rank approximation">
+Any matrix $M = U\Sigma V^\top$. Keeping only the top $r$ singular values and their vectors gives the closest rank-$r$ matrix to $M$ (Eckart–Young). See [SVD and low rank](/foundations/math/svd-low-rank/).
+</Refresher>
 
 ## The problem
 
-[QLoRA](/fine-tuning/peft/qlora/) quantizes $W$ to $Q(W)$ and initialises LoRA with $B=0$. At step 0 the model is $Q(W)$, not $W$: it starts already perturbed by the quantization error, and the adapters start out contributing nothing to correct it.
+QLoRA's first step:
 
-## The key idea
+1. Start from the 16-bit weights $W$.
+2. Quantize: $Q(W) \approx W$, but $W - Q(W) \neq 0$.
+3. Start the adapter at $BA = 0$.
 
-Since the adapters will sit next to $Q$ anyway, choose $Q$, $A$ and $B$ **together** so that $Q+BA$ is as close as possible to the original $W$. The adapters begin by absorbing the most important part of the quantization error.
+So training starts from $Q(W)$, **a perturbed copy of the pretrained model**, and the adapter starts out contributing nothing to repair it. Part of what it learns early is just undoing quantization damage.
+
+How much does that matter? At 4-bit NF4, not much: the error is small and QLoRA matches 16-bit LoRA on the paper's benchmarks. At 2–3 bits the error is many times larger, and QLoRA can fail to train at all.
+
+<Checkpoint q="What is QLoRA's model at step 0, and why isn't it the pretrained model?">
+$Q(W) + 0$. Quantization lost some information, and the adapter starts at zero, so nothing corrects it yet.
+</Checkpoint>
+
+## The idea
+
+The adapter will sit next to $Q$ anyway. So choose $Q$, $A$ and $B$ **together**, so that their sum is as close as possible to the original weights:
+
+$$
+\min_{Q,A,B}\ \big\lVert W-Q-BA\big\rVert_F
+$$
+
+The adapter then starts by absorbing the most important part of the quantization error, instead of starting at zero.
+
+<Callout variant="insight" title="Same memory, same adapter, better start">
+LoftQ changes nothing about the architecture, the memory or inference. Only the starting point: $Q + BA \approx W$ instead of $Q(W) + 0$.
+</Callout>
 
 ## How it works
 
-$$
-\min_{Q,A,B}\ \big\|W-Q-BA\big\|_F
-$$
+There's no closed form for the joint problem, so LoftQ alternates two easy steps, a few times, **once, before training**:
 
+<Redraw>
 <Mermaid
 	client:visible
-	caption="Run once, before fine-tuning; T is small (1–5)."
+	caption="Run once before fine-tuning; T is small (1–5)."
 	chart={`flowchart LR
     S["A = B = 0"] --> Q["Q = quant(W − BA)"] --> V["B, A = rank-r SVD of (W − Q)"] --> C{"t < T?"}
     C -->|yes| Q
     C -->|no| F["Fine-tune A, B as LoRA; Q frozen"]`}
 />
+</Redraw>
 
-The SVD step is optimal for a fixed $Q$ (Eckart–Young: the truncated SVD is the best rank-$r$ approximation of the residual). The quantization step re-quantizes what the adapters do not cover.
+1. **Quantize what the adapter doesn't cover:** $Q = \mathrm{quant}(W - BA)$.
+2. **Fit the adapter to what quantization lost:** $B, A$ = the rank-$r$ truncated SVD of $W - Q$. For this $Q$, that's the best possible adapter (Eckart–Young).
 
-<Callout variant="corrected" title="When LoftQ actually helps" source="Li et al. (2023), Tables 1–4">
-My notes say QLoRA wastes "the first several hundred steps" correcting quantization damage and that LoftQ's gain is "consistent". At 4-bit NF4 the error is small (QLoRA matches 16-bit LoRA in Dettmers et al.), and LoftQ's improvements there are modest. Its large wins are at **2-bit and mixed 2/4-bit** precision and low ranks, where QLoRA sometimes fails to converge at all and LoftQ still trains well.
+**Toy numbers** (the Run-it): a 256×256 matrix, NF4 blocks of 64, $r = 16$. Relative error at step 0: QLoRA **0.092**; LoftQ after one round **0.082**; after five **0.072**, 22% lower. Most of the gain comes in the first round.
+
+<Checkpoint q="Why is the SVD step the right way to set $B$ and $A$ for a fixed $Q$?">
+The truncated SVD of $W - Q$ is the best rank-$r$ approximation of the error (Eckart–Young), so $Q + BA$ is as close to $W$ as any rank-$r$ adapter can make it.
+</Checkpoint>
+
+## When it helps
+
+| Setting | QLoRA | LoftQ |
+| --- | --- | --- |
+| 4-bit NF4, usual ranks | Matches 16-bit LoRA | Modest gain |
+| 2–3 bits, or mixed 2/4-bit | Can fail to converge | Still trains well; large gain |
+| Low rank (r = 4–8) | Little capacity left for the error | Clearer gain |
+
+**Use it** when memory forces you below 4 bits, when you need a low rank, or when QLoRA clearly underperforms 16-bit LoRA. For routine 4-bit QLoRA the gain is usually small next to the setup cost.
+
+<Callout variant="trap" title='"QLoRA wastes hundreds of steps, so always use LoftQ"'>
+The mismatch is real, but at 4-bit its cost is small, and LoftQ's gain there is modest, not "consistent". The big wins are at 2–3 bits and low ranks.
 </Callout>
 
-## A worked example
-
-Toy measurement (Practice): a 256×256 matrix, NF4 blocks of 64, r = 16. Relative error at step 0: QLoRA 0.0919; LoftQ after one iteration 0.0815; after five 0.0715 (22% lower). At 2 bits the starting error is many times larger, so the same mechanism matters much more.
+## Using it
 
 ```python
 from peft import LoftQConfig, LoraConfig, get_peft_model
@@ -125,23 +253,19 @@ config = LoraConfig(r=16, lora_alpha=32, target_modules="all-linear", task_type=
 model = get_peft_model(base, config)   # quantizes with LoftQ and sets A, B
 ```
 
-## When to use it
-
-Use it when memory forces aggressive quantization (2–3 bits), when you need low rank, or when QLoRA clearly underperforms BF16 LoRA on your task. For routine 4-bit QLoRA, the gain is usually small relative to the setup cost.
-
-## Angles
-
-<Tabs syncKey="angles">
-<TabItem label="🧠 Intuition">
-Photocopying a document at low quality, then writing in the margins the corrections for the most damaged parts before anyone starts editing it.
-</TabItem>
-<TabItem label="🎤 Interview">
-"LoftQ initialises the quantized base and the LoRA factors jointly, alternating quantization with a rank-r SVD of the residual, so Q + BA ≈ W at step 0. It matters most at very low bit-widths."
-</TabItem>
-</Tabs>
-
-## Gotchas and failure modes
-
-<Callout variant="gotcha" title="Backbone mismatch">
-LoftQ's adapters are tuned to its own $Q=\mathrm{quant}(W-BA)$, not to plain $\mathrm{quant}(W)$. Pair the saved adapters with the LoftQ-quantized backbone it produced; loading a standard NF4 model underneath silently breaks the compensation.
+<Callout variant="trap" title="Keep LoftQ's own backbone">
+LoftQ's adapters are fitted to its $Q = \mathrm{quant}(W - BA)$, not to plain $\mathrm{quant}(W)$. Pair them with the quantized backbone LoftQ produced. Loading a standard bitsandbytes NF4 model underneath silently breaks the correction. And don't re-initialise the adapters to $B = 0$: they're meant to start non-zero.
 </Callout>
+
+<Checkpoint q="Your LoftQ adapters work worse on a freshly loaded NF4 model. What went wrong?">
+The backbone differs: the adapters were fitted to LoftQ's $\mathrm{quant}(W-BA)$, not to plain $\mathrm{quant}(W)$. Use LoftQ's own quantized backbone.
+</Checkpoint>
+
+## The whole idea in four lines
+
+1. **Problem:** QLoRA starts at $Q(W) + 0$, already off by the quantization error.
+2. **Idea:** choose $Q$, $A$, $B$ together so $Q + BA \approx W$.
+3. **How:** alternate $Q = \mathrm{quant}(W - BA)$ and $BA = \mathrm{SVD}_r(W - Q)$, 1–5 times, before training.
+4. **When:** big gains at 2–3 bits and low rank; modest at 4-bit. Keep its own backbone.
+
+To compare with the other LoRA variants, see [Choosing a LoRA variant](/fine-tuning/peft/choosing-lora-variant/).

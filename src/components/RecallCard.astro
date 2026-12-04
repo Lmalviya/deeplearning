@@ -1,0 +1,129 @@
+---
+/**
+ * "Test yourself" card at the end of `format: learn` pages.
+ * Every item is a prompt you answer from memory first, then open to check:
+ *   - the 30-second spoken answer
+ *   - claim → because chains (claim shown, reason hidden)
+ *   - key formulas (label shown, formula + symbol meanings hidden)
+ *   - numbers worth remembering (meaning shown, value hidden)
+ *   - interview traps (shown: they are warnings, not questions)
+ *   - what to redraw from memory
+ */
+import katex from 'katex';
+import { blockMarkup, inlineMarkup } from '../lib/inline-markup';
+
+const { entry } = Astro.locals.starlightRoute;
+const recall = entry.data.recall;
+const formulas = (entry.data.key_formulas ?? []).map((f: { label: string; tex: string; symbols: { s: string; m: string }[] }) => ({
+	label: f.label,
+	html: katex.renderToString(f.tex, { displayMode: true, throwOnError: false, strict: 'ignore' }),
+	symbols: (f.symbols ?? []).map((x) => ({
+		s: katex.renderToString(x.s, { throwOnError: false, strict: 'ignore' }),
+		m: inlineMarkup(x.m),
+	})),
+}));
+---
+
+{
+	recall && (
+		<>
+			<h2 id="test-yourself" class="extras-heading" data-qr-keep>
+				Test yourself
+			</h2>
+			<section class="recall-card not-content" data-qr-keep aria-labelledby="test-yourself">
+				<p class="rc-how">
+					Answer each prompt out loud or on paper first, then open it to check.
+					<button type="button" class="rc-toggle-all btn btn-ghost">Open all</button>
+				</p>
+
+				<div class="rc-block">
+					<h3 class="rc-h">The 30-second answer</h3>
+					<details class="rc-item">
+						<summary>Explain {entry.data.title} in 30 seconds, as you would in an interview.</summary>
+						<div class="rc-reveal" set:html={blockMarkup(recall.answer)} />
+					</details>
+				</div>
+
+				{recall.chains.length > 0 && (
+					<div class="rc-block">
+						<h3 class="rc-h">Why is each of these true?</h3>
+						{recall.chains.map((c) => (
+							<details class="rc-item">
+								<summary set:html={inlineMarkup(c.claim)} />
+								<div class="rc-reveal">
+									<span class="rc-because">because</span> <span set:html={inlineMarkup(c.because)} />
+								</div>
+							</details>
+						))}
+					</div>
+				)}
+
+				{formulas.length > 0 && (
+					<div class="rc-block">
+						<h3 class="rc-h">Write the formula</h3>
+						{formulas.map((f) => (
+							<details class="rc-item">
+								<summary>{f.label}</summary>
+								<div class="rc-reveal">
+									<div class="rc-formula" set:html={f.html} />
+									{f.symbols.length > 0 && (
+										<dl class="rc-symbols">
+											{f.symbols.map((x) => (
+												<>
+													<dt set:html={x.s} />
+													<dd set:html={x.m} />
+												</>
+											))}
+										</dl>
+									)}
+								</div>
+							</details>
+						))}
+					</div>
+				)}
+
+				{recall.numbers.length > 0 && (
+					<div class="rc-block">
+						<h3 class="rc-h">Numbers worth remembering</h3>
+						{recall.numbers.map((n) => (
+							<details class="rc-item">
+								<summary set:html={inlineMarkup(n.meaning)} />
+								<div class="rc-reveal rc-number" set:html={inlineMarkup(n.value)} />
+							</details>
+						))}
+					</div>
+				)}
+
+				{recall.traps.length > 0 && (
+					<div class="rc-block">
+						<h3 class="rc-h">Traps to avoid</h3>
+						<ul class="rc-traps">
+							{recall.traps.map((t) => (
+								<li set:html={inlineMarkup(t)} />
+							))}
+						</ul>
+					</div>
+				)}
+
+				{recall.redraw && (
+					<div class="rc-block">
+						<h3 class="rc-h">Redraw from memory</h3>
+						<p class="rc-redraw" set:html={inlineMarkup(recall.redraw)} />
+					</div>
+				)}
+			</section>
+		</>
+	)
+}
+
+<script>
+	document.addEventListener('click', (e) => {
+		const btn = e.target instanceof Element ? e.target.closest('.rc-toggle-all') : null;
+		if (!btn) return;
+		const card = btn.closest('.recall-card');
+		const items = [...(card?.querySelectorAll('details.rc-item') ?? [])] as HTMLDetailsElement[];
+		const open = items.some((d) => !d.open);
+		items.forEach((d) => (d.open = open));
+		btn.textContent = open ? 'Close all' : 'Open all';
+	});
+</script>

@@ -38,6 +38,9 @@ const src = withBase('/previews.json');
 
 	let active: HTMLElement | null = null;
 	let hideTimer = 0;
+	/** Bumped on every show/hide request, so a show that was waiting for
+	 *  previews.json is dropped if the pointer left in the meantime. */
+	let seq = 0;
 	let touchArmed: HTMLElement | null = null;
 
 	const normalise = (href: string) => {
@@ -62,6 +65,7 @@ const src = withBase('/previews.json');
 
 	async function show(el: HTMLElement) {
 		window.clearTimeout(hideTimer);
+		const my = ++seq;
 		if (el.classList.contains('concept-missing')) {
 			const t = document.createElement('strong');
 			t.textContent = el.textContent ?? '';
@@ -74,6 +78,7 @@ const src = withBase('/previews.json');
 			const key = normalise(a.href);
 			if (!key || key === normalise(location.href)) return;
 			if (!index) await load();
+			if (my !== seq) return; // hidden (or another link hovered) while loading
 			const info = index?.[key];
 			if (!info) return;
 			const rich = a.classList.contains('concept-link');
@@ -119,6 +124,7 @@ const src = withBase('/previews.json');
 
 	function hide(delay = 120) {
 		window.clearTimeout(hideTimer);
+		seq++;
 		hideTimer = window.setTimeout(() => {
 			card.hidden = true;
 			active?.removeAttribute('aria-describedby');
@@ -167,7 +173,9 @@ const src = withBase('/previews.json');
 	);
 	document.addEventListener('focusin', (e) => {
 		const el = target(e.target);
-		if (el) void show(el);
+		// Only keyboard focus previews a link. Focus restored by the browser
+		// (e.g. returning from a link opened in a new tab) must not.
+		if (el && el.matches(':focus-visible') && document.hasFocus()) void show(el);
 		else if (!(e.target instanceof Node && card.contains(e.target))) hide();
 	});
 	document.addEventListener('keydown', (e) => {
@@ -177,4 +185,6 @@ const src = withBase('/previews.json');
 		}
 	});
 	window.addEventListener('scroll', () => !card.hidden && hide(0), { passive: true });
+	window.addEventListener('blur', () => hide(0));
+	document.addEventListener('visibilitychange', () => document.hidden && hide(0));
 </script>

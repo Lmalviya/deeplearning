@@ -573,53 +573,65 @@ concepts:
     definition: Tests that separate vocabulary vs content mismatch and comprehension, instruction-following, knowledge, reasoning and formatting failures.
     aliases: [capability gap, knowledge gap, instruction-following gap, content gap, vocabulary mismatch, distribution mismatch, fertility ratio]
   - id: peft-overview
-    title: PEFT Overview and Method Selection
+    title: 'PEFT: Why It Exists and How to Choose'
     path: fine-tuning/peft/peft-overview
     level: intermediate
-    definition: Freezing pretrained weights and training a small set of new parameters; the family of methods and how to choose among them.
+    definition: Freezing pretrained weights and training a small set of new parameters; where the parameters can go and how to choose a method.
     aliases: [PEFT, parameter-efficient fine-tuning, parameter efficient fine-tuning, parameter-efficient]
-  - id: adapter-tuning
-    title: Adapter Tuning
-    path: fine-tuning/peft/adapter-tuning
+  - id: adapters-prompt-prefix-tuning
+    title: Adapters, Prompt Tuning and Prefix Tuning
+    path: fine-tuning/peft/adapters-prompt-prefix-tuning
     level: intermediate
-    definition: Small bottleneck MLPs with residual connections inserted into each frozen transformer block.
-    aliases: [adapter tuning, adapters, adapter modules, bottleneck adapter, Houlsby adapter]
-  - id: prompt-tuning
-    title: Prompt Tuning (Soft Prompts)
-    path: fine-tuning/peft/prompt-tuning
-    level: intermediate
-    definition: Learning continuous embedding vectors prepended to the input of a frozen model.
-    aliases: [prompt tuning, soft prompt, soft prompts, soft-prompt]
-  - id: prefix-tuning
-    title: Prefix Tuning
-    path: fine-tuning/peft/prefix-tuning
-    level: intermediate
-    definition: Learning per-layer key/value vectors that every attention query can attend to in a frozen model.
-    aliases: [prefix tuning, prefix-tuning, P-tuning v2]
+    definition: The PEFT methods before LoRA — bottleneck layers in each block, learned input vectors, and learned keys/values at every layer; none can be merged.
+    aliases: [adapter tuning, adapters, adapter modules, bottleneck adapter, Houlsby adapter, prompt tuning, soft prompt, soft prompts, soft-prompt, prefix tuning, prefix-tuning, P-tuning v2]
   - id: lora
     title: LoRA (Low-Rank Adaptation)
     path: fine-tuning/peft/lora
     level: intermediate
     definition: Learning a low-rank weight update ΔW = BA alongside frozen weights; mergeable after training.
-    aliases: [LoRA, low-rank adaptation, LoRA adapter, LoRA adapters, rsLoRA, lora_alpha]
+    aliases: [LoRA, low-rank adaptation, LoRA adapter, LoRA adapters, lora_alpha, intrinsic dimension, intrinsic dimensionality, intrinsic rank]
   - id: qlora
     title: QLoRA (4-bit Base + LoRA)
     path: fine-tuning/peft/qlora
     level: intermediate
     definition: LoRA fine-tuning on a frozen 4-bit NF4 base with double quantisation and paged optimizers.
-    aliases: [QLoRA, NF4, NormalFloat4, double quantization, double quantisation, paged optimizer, paged optimizers, paged AdamW]
+    aliases: [QLoRA, double quantization, double quantisation, paged optimizer, paged optimizers, paged AdamW]
   - id: dora
     title: DoRA (Weight-Decomposed Low-Rank Adaptation)
     path: fine-tuning/peft/dora
     level: advanced
     definition: LoRA variant that trains a per-output magnitude vector and adapts only the weight direction with LoRA.
     aliases: [DoRA, weight-decomposed low-rank adaptation, use_dora]
-  - id: ia3
-    title: IA³ (Learned Activation Scaling)
-    path: fine-tuning/peft/ia3
+  - id: rslora
+    title: rsLoRA (Rank-Stabilized LoRA)
+    path: fine-tuning/peft/rslora
     level: intermediate
-    definition: PEFT method learning element-wise scaling vectors on keys, values and FFN activations.
-    aliases: [IA3, IA³, (IA)³, T-Few]
+    definition: LoRA with the update scaled by α/√r instead of α/r, so higher ranks keep learning.
+    aliases: [rsLoRA, rank-stabilized LoRA, rank-stabilised LoRA, use_rslora]
+  - id: adalora
+    title: AdaLoRA (Adaptive Rank Allocation)
+    path: fine-tuning/peft/adalora
+    level: advanced
+    definition: LoRA variant with an SVD-shaped update PΛQ whose rank budget moves to important matrices during training.
+    aliases: [AdaLoRA, adaptive low-rank adaptation, AdaLoraConfig]
+  - id: nf4
+    title: NF4 (4-bit NormalFloat)
+    path: fine-tuning/peft/nf4
+    level: intermediate
+    definition: 4-bit data type whose 16 values are normal-distribution quantiles with an exact zero; QLoRA's storage type.
+    aliases: [NF4, NormalFloat4, NormalFloat, 4-bit NormalFloat]
+  - id: choosing-lora-variant
+    title: Choosing a LoRA Variant
+    path: fine-tuning/peft/choosing-lora-variant
+    level: intermediate
+    definition: How to pick between LoRA, rsLoRA, DoRA, AdaLoRA and QLoRA from the binding constraint.
+    aliases: [LoRA variants, LoRA variant]
+  - id: lora-family-qna
+    title: LoRA Family Q&A
+    path: fine-tuning/peft/lora-family-qna
+    level: intermediate
+    definition: All interview questions for LoRA and its variants, filterable by page, type and level.
+    aliases: []
   - id: loftq
     title: LoftQ (Quantization-Aware LoRA Initialisation)
     path: fine-tuning/peft/loftq

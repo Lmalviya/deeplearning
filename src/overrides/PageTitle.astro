@@ -31,10 +31,23 @@ const coverage = cov
 const nCovered = coverage.filter((c) => c.state === 'covered').length;
 const nAdded = coverage.filter((c) => c.state === 'added').length;
 const nThin = coverage.filter((c) => c.state === 'thin').length;
+const learn = entry.data.format === 'learn';
 ---
 
 {
-	note ? (
+	note && learn ? (
+		<header class="note-header note-header-learn">
+			<h1 id="_top">{note.title}</h1>
+			{note.description && <p class="note-dek">{note.description}</p>}
+			{note.tags.length > 0 && (
+				<ul class="tag-list" aria-label="Tags">
+					{note.tags.map((t) => (
+						<li class="tag">#{t}</li>
+					))}
+				</ul>
+			)}
+		</header>
+	) : note ? (
 		<header class="note-header">
 			<p class="note-category">
 				<a href={withBase('/')}>{note.areaLabel}</a>

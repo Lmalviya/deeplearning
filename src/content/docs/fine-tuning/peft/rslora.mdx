@@ -1,0 +1,336 @@
+---
+title: rsLoRA (Rank-Stabilized LoRA)
+description: A one-line change to LoRA, scaling the update by α/√r instead of α/r, so that higher ranks actually learn. Why standard scaling makes high-rank adapters stall, where the square root comes from, what changes in training and inference, and when it helps.
+tags: [fine-tuning, peft]
+format: learn
+sidebar:
+  order: 11
+level: intermediate
+prerequisites: [fine-tuning/peft/lora]
+related: [fine-tuning/peft/dora, fine-tuning/hyperparameters/fine-tuning-hyperparameters]
+created: 2026-12-04
+last_reviewed: 2026-12-04
+review_interval_days: 14
+key_formulas:
+  - label: Standard LoRA vs rsLoRA
+    tex: 'W'' = W_0 + \gamma_r\,BA,\qquad \gamma_r^{\text{LoRA}}=\frac{\alpha}{r},\qquad \gamma_r^{\text{rsLoRA}}=\frac{\alpha}{\sqrt r}'
+    symbols:
+      - { s: '\gamma_r', m: 'scaling factor applied to the adapter output at rank $r$' }
+      - { s: '\alpha', m: 'scale hyperparameter (`lora_alpha`)' }
+      - { s: 'r', m: 'adapter rank' }
+  - label: Why the square root
+    tex: 'BAx=\sum_{i=1}^{r} b_i\,(a_i^\top x)\ \Rightarrow\ \lVert BAx\rVert\propto\sqrt r\ \text{(independent terms)}'
+    symbols:
+      - { s: 'b_i, a_i', m: 'the $i$-th column of $B$ and row of $A$: one rank-1 component' }
+recall:
+  answer: |
+    rsLoRA changes one thing in LoRA: the update is scaled by $\alpha/\sqrt r$ instead of $\alpha/r$. LoRA's output $BAx$ is a sum of $r$ rank-1 terms. If they're roughly independent, the sum grows like $\sqrt r$, so dividing by $r$ over-corrects: the adapter's output and its gradients shrink as rank grows, and high-rank adapters learn slowly and end up no better than low-rank ones. Dividing by $\sqrt r$ keeps both stable across ranks.
+
+    It's the same architecture, the same parameters and the same inference cost; after merging there's no difference at all. What it buys you is that raising the rank can actually help, if the task needs it. In PEFT it's `use_rslora=True`.
+  chains:
+    - claim: 'Standard LoRA makes high-rank adapters stall.'
+      because: 'the raw output grows like $\sqrt r$, but $\alpha/r$ shrinks like $1/r$, so the scaled output and its gradients fall like $1/\sqrt r$.'
+    - claim: 'Keeping $\alpha/r$ constant (α = 2r) is not the fix either.'
+      because: 'then the output grows like $\sqrt r$, which becomes unstable at high rank.'
+    - claim: 'rsLoRA doesn''t change the inference cost.'
+      because: 'it only changes a constant multiplier. Merged, $W_0+\gamma BA$ is one ordinary matrix either way.'
+    - claim: 'Turning on rsLoRA with the same α changes the effective learning rate.'
+      because: 'at $r=16$, $\alpha/\sqrt r$ is $\sqrt{16}=4$× larger than $\alpha/r$.'
+    - claim: 'rsLoRA doesn''t guarantee a higher rank helps.'
+      because: 'it removes the scaling penalty, but if the task''s useful update is low-rank or the data is small, extra rank still adds nothing or overfits.'
+  numbers:
+    - { meaning: 'Scale at $r=16$ and $r=64$ with $\alpha=32$: standard vs rsLoRA', value: 'standard 2 → 0.5; rsLoRA 8 → 4' }
+    - { meaning: 'How the scaled adapter output changes when $r$ grows 64× (independent terms): standard vs rsLoRA', value: 'standard ≈ 1/8 (falls like $1/\sqrt r$); rsLoRA ≈ unchanged' }
+    - { meaning: 'Trainable parameters per matrix', value: '$r(d+k)$, the same as LoRA' }
+  traps:
+    - '"rsLoRA is a new architecture." It''s one constant: $\alpha/\sqrt r$ instead of $\alpha/r$.'
+    - '"rsLoRA makes higher rank better." It makes higher rank *trainable*; whether it''s better depends on the task and data.'
+    - 'Switching it on mid-project without re-tuning: at $r=16$ the scale jumps 4×.'
+    - '"Scale α with r and you''re done." Constant $\alpha/r$ errs the other way at high rank.'
+  redraw: 'Three curves of the scale vs rank for α = 16: $\alpha/r$ (falling fast), $\alpha/\sqrt r$ (falling slowly), and constant $\alpha/r$ (flat), and say which one keeps the adapter''s output stable and why.'
+references:
+  - title: Kalajdzievski (2023). A Rank Stabilization Scaling Factor for Fine-Tuning with LoRA
+    url: https://arxiv.org/abs/2312.03732
+  - title: Hugging Face blog — Rank-Stabilized LoRA
+    url: https://huggingface.co/blog/damjan-k/rslora
+  - title: Hu et al. (2021). LoRA — Low-Rank Adaptation of Large Language Models
+    url: https://arxiv.org/abs/2106.09685
+  - title: Hugging Face PEFT — LoraConfig (use_rslora)
+    url: https://huggingface.co/docs/peft/main/en/package_reference/lora
+practice:
+  recall:
+    - q: What does rsLoRA change, and why?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** The scale of the update: $\alpha/\sqrt r$ instead of $\alpha/r$. Nothing else changes.
+
+        **Why.** With $\alpha/r$, the adapter's output and gradients shrink as rank grows, so high-rank adapters learn slowly and stop helping. $\alpha/\sqrt r$ keeps learning stable across ranks.
+
+        **Example.** $\alpha = 32$: going from $r=16$ to $r=64$, standard scaling drops 2 → 0.5, rsLoRA drops 8 → 4. But the raw output grows 2× over that range, so rsLoRA's effective output stays about the same.
+    - q: Where does the square root come from?
+      type: why
+      level: 2
+      a: |
+        **Answer.** From adding up $r$ roughly independent terms.
+
+        **Why.** $BAx = \sum_{i=1}^r b_i(a_i^\top x)$: a sum of $r$ rank-1 contributions. If they're roughly independent, their variance adds, so the variance grows like $r$ and the size (standard deviation) like $\sqrt r$. Dividing by $\sqrt r$ cancels that growth exactly. Dividing by $r$ over-corrects; dividing by nothing under-corrects.
+
+        **Catch.** It's a theoretical argument under the paper's assumptions. A specific trained adapter needn't follow it exactly.
+
+        **Follow-up:** *Then why did Hu et al. use $\alpha/r$?* To reduce re-tuning when $r$ changes. With Adam, $\alpha$ acts like a learning rate, and they tuned at low rank, where the difference barely shows.
+    - q: Why does standard LoRA scaling make higher ranks perform no better than lower ranks?
+      type: why
+      level: 2
+      a: |
+        **Answer.** Its output and gradients shrink as $1/\sqrt r$, so a high-rank adapter effectively trains with a smaller learning rate.
+
+        **Why.** The raw output grows like $\sqrt r$, the scale falls like $1/r$, and the product falls like $1/\sqrt r$. The gradients reaching $A$ and $B$ are multiplied by the same scale.
+
+        **Result.** Fine-tuning curves at different ranks collapse onto nearly the same line: the extra capacity is there but barely used. The rsLoRA paper calls this gradient collapse.
+    - q: What happens if you keep $\alpha/r$ constant (for example $\alpha = 2r$) instead?
+      type: compare
+      level: 3
+      a: |
+        **Answer.** It errs the other way: the scale stays constant while the raw output grows like $\sqrt r$, so at high rank the updates grow and training can become unstable.
+
+        **Summary.** $\alpha/r$ with fixed α is too weak at high rank; constant $\alpha/r$ is too strong; $\alpha/\sqrt r$ is the rank-stable middle.
+    - q: What are rsLoRA's implications for training and for inference?
+      type: compare
+      level: 2
+      a: |
+        **Training.** Parameters $r(d+k)$, compute and memory grow with rank exactly as in LoRA. rsLoRA only makes the extra rank worth paying for.
+
+        **Inference.** Merged: $W_0 + \tfrac{\alpha}{\sqrt r}BA$ is one matrix, so there's no extra computation, whatever the rank. Unmerged: the adapter path costs more at higher rank, as in LoRA.
+    - q: What are rsLoRA's limitations?
+      type: concept
+      level: 1
+      a: |
+        - It doesn't guarantee a higher rank helps every task.
+        - Higher ranks still cost more training memory and compute.
+        - Small or noisy datasets can still overfit at high rank.
+        - Rank, α, learning rate, target modules and data quality still need evaluating.
+        - The square-root rule rests on theoretical assumptions; it's not a substitute for tuning.
+  grill:
+    - q: With rsLoRA, $r=16$, $\alpha=32$, you increase $r$ to 64 and keep $\alpha$. What is the scale before and after, and how does that compare with standard LoRA?
+      type: calculate
+      level: 2
+      a: |
+        **rsLoRA.** $32/\sqrt{16} = 8$ → $32/\sqrt{64} = 4$.
+
+        **Standard.** $32/16 = 2$ → $32/64 = 0.5$.
+
+        **Meaning.** The raw output grows about 2× from $r=16$ to $r=64$ (√4), so rsLoRA's effective output stays roughly constant, while standard LoRA's falls about 2×.
+    - q: You turn on `use_rslora=True` in an existing project at $r=16$, $\alpha=16$, and training becomes unstable. Why?
+      type: scenario
+      level: 3
+      a: |
+        **Answer.** The effective learning rate of the adapter jumped 4×.
+
+        **Why.** The scale went from $16/16 = 1$ to $16/\sqrt{16} = 4$. With Adam, the scale acts like a learning-rate multiplier.
+
+        **Fix.** Lower $\alpha$ (to 4 for the same scale at $r=16$) or the learning rate, then re-tune. rsLoRA's benefit is consistency *across* ranks, not a free boost at one rank.
+    - q: How would you run a fair rank sweep?
+      type: scenario
+      level: 3
+      a: |
+        **Answer.** Make sure only the rank changes.
+
+        **How.** Use rsLoRA (or equivalently set $\alpha \propto \sqrt r$ with standard scaling), tune the learning rate once at a middle rank, keep data, steps and target modules fixed, and compare validation loss. With fixed α and standard scaling, a sweep is secretly a learning-rate sweep.
+
+        **Follow-up:** *If rank 64 still doesn't beat rank 16?* Then the task's useful update fits in rank 16. Spend the budget on data or target modules instead.
+    - q: How can you get rsLoRA behaviour without the flag?
+      type: concept
+      level: 2
+      a: |
+        **Answer.** Set $\alpha_{\text{standard}} = \alpha\sqrt r$. Then $\alpha_{\text{standard}}/r = \alpha/\sqrt r$. For example, for rsLoRA with $\alpha = 16$ at $r = 64$, use standard LoRA with $\alpha = 128$.
+  runit:
+    - prompt: "Random rank-r adapters: how big is the standard-LoRA (α/r) output at r = 256, as a fraction of its size at r = 4?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        k = d = 1024
+        alpha = 16
+        x = rng.standard_normal(k)
+        size = {}
+        for r in (4, 16, 64, 256):
+            norms = []
+            for _ in range(20):
+                A = rng.standard_normal((r, k)) / np.sqrt(k)
+                B = rng.standard_normal((d, r)) / np.sqrt(d)
+                norms.append(np.linalg.norm(B @ (A @ x)))      # raw output of BA x
+            raw = float(np.mean(norms))
+            size[r] = (raw, alpha / r * raw, alpha / np.sqrt(r) * raw)
+            print(f"r={r:3d}  raw {raw:6.2f}   alpha/r {alpha/r*raw:6.2f}   alpha/sqrt(r) {alpha/np.sqrt(r)*raw:6.2f}")
+        print(round(size[256][1] / size[4][1], 2))
+      answer: 0.13
+      tolerance: 0.1
+      explain: "About 0.13, roughly 1/8 = 1/√64: the raw output grows like √r, the α/r scale shrinks like 1/r, so the product falls like 1/√r. The α/√r column stays about constant, which is rsLoRA's whole point."
+  explain:
+    prompt: Explain rsLoRA in under a minute.
+    script: |
+      Standard LoRA multiplies its update by alpha over r. But the adapter's output is a sum of r rank-one pieces, and a sum of r roughly independent pieces grows like the square root of r, not like r. So dividing by r over-corrects: as rank grows, the adapter's output and gradients shrink, high ranks learn slowly, and rank 256 ends up no better than rank 8.
+
+      rsLoRA divides by the square root of r instead, which keeps the output and gradients stable across ranks. Nothing else changes: same parameters, same training cost per rank, and after merging, identical inference. It doesn't make high rank automatically better; it makes it trainable, so you can trade more compute for quality when the task needs it. In PEFT it's use_rslora equals true, and turning it on at a fixed alpha changes the effective learning rate, so re-tune.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+
+## Before you start
+
+<Refresher title="LoRA's scale α / r in one paragraph">
+[LoRA](/fine-tuning/peft/lora/) computes $h = W_0x + \tfrac{\alpha}{r}BAx$. The factor $\gamma = \alpha/r$ multiplies the adapter's output, and with Adam it behaves like a **learning-rate multiplier** for the adapter: each step moves $B$ by about the learning rate, so the output moves by about $\gamma\times$ the learning rate. Hu et al. set α once and divided by $r$ hoping to avoid re-tuning when $r$ changes. The full discussion is in the LoRA page's [section on the scale](/fine-tuning/peft/lora/#the-scale-α--r).
+</Refresher>
+
+<Refresher title="Why sums of random terms grow like √n">
+Add $n$ independent random numbers, each with variance $\sigma^2$. Variances of independent terms add, so the total has variance $n\sigma^2$ and a typical size (standard deviation) of $\sigma\sqrt n$, not $\sigma n$: positive and negative terms partly cancel. Ten coin flips of ±1 usually sum to about ±3, not ±10.
+</Refresher>
+
+## The problem
+
+Rank is LoRA's capacity knob: higher $r$ lets the update use more independent directions. So you'd expect higher ranks to do at least as well, given enough data and compute.
+
+In practice, with standard LoRA, they don't. Fine-tuning curves at $r$ = 8, 64 and 512 nearly overlap: the extra capacity barely gets used. Hu et al. read this as "the update has low intrinsic rank", and often that's true. But part of it is an artefact of the scale: **as $r$ grows with α fixed, $\alpha/r$ shrinks, and the adapter effectively trains with a smaller and smaller learning rate.**
+
+The obvious fix, keeping $\alpha/r$ constant (say $\alpha = 2r$), overshoots: at high rank the updates grow too large and training becomes unstable.
+
+<Checkpoint q="With α fixed, what does raising the rank do to the LoRA scale, and why does that matter?">
+The scale $\alpha/r$ falls in proportion to $1/r$. With Adam it acts like a learning-rate multiplier for the adapter, so a higher rank silently trains with a smaller effective learning rate.
+</Checkpoint>
+
+## The idea: divide by √r, not r
+
+rsLoRA (Kalajdzievski, 2023) changes a single constant:
+
+$$
+W' = W_0 + \gamma_r BA,\qquad \underbrace{\gamma_r = \frac{\alpha}{r}}_{\text{LoRA}}\ \longrightarrow\ \underbrace{\gamma_r = \frac{\alpha}{\sqrt r}}_{\text{rsLoRA}}
+$$
+
+Same architecture, same $A$ and $B$, same parameter count $r(d+k)$, same initialisation. Only the multiplier changes.
+
+### Where the square root comes from
+
+Write the adapter's output as a sum over its $r$ rank-1 components ($b_i$ is the $i$-th column of $B$, $a_i$ the $i$-th row of $A$):
+
+$$
+BAx = \sum_{i=1}^{r} b_i\,(a_i^\top x)
+$$
+
+If these $r$ contributions are roughly independent, their variances add (refresher above): the variance of the sum grows like $r$, and its **size grows like $\sqrt r$**. To keep the adapter's output the same size whatever the rank:
+
+- divide by $r$ (standard LoRA): size goes like $\sqrt r / r = 1/\sqrt r$, so it **shrinks** as rank grows;
+- divide by nothing (constant $\alpha/r$ ratio): size goes like $\sqrt r$, so it **grows**;
+- divide by $\sqrt r$ (rsLoRA): size stays **constant**.
+
+The gradients reaching $A$ and $B$ carry the same factor $\gamma_r$ (see the [LoRA gradients](/fine-tuning/peft/lora/#training-what-gets-gradients): $\partial L/\partial B = \gamma GA^\top$), so the same argument applies to learning speed. The paper proves this more carefully for the learning trajectory as rank grows: the scale must be of order $1/\sqrt r$ for learning to stay stable, neither stalling nor blowing up. It calls the standard-LoRA failure **gradient collapse**.
+
+<Callout variant="insight" title="Rank adds terms; terms add like a random walk">
+A rank-$r$ adapter is $r$ rank-1 adapters summed. Sums of independent pieces grow like $\sqrt r$. Divide by exactly that, and the adapter behaves the same at every rank, so rank becomes a pure capacity knob instead of a hidden learning-rate knob.
+</Callout>
+
+<Callout variant="trap" title="This is a theory under assumptions">
+The $\sqrt r$ growth assumes the rank-1 contributions are roughly independent. A specific trained adapter needn't follow it exactly. The claim is about stable learning dynamics as rank grows, not a guarantee about every adapter's size.
+</Callout>
+
+<Checkpoint q="Why does the size of $BAx$ grow like $\sqrt r$ rather than $r$?">
+$BAx$ is a sum of $r$ rank-1 terms. If they're roughly independent, their variances add, so the variance grows like $r$ and the typical size (standard deviation) like $\sqrt r$: the terms partly cancel.
+</Checkpoint>
+
+## The three scaling rules side by side
+
+<Redraw>
+<FunctionPlot
+	client:visible
+	title="Scale applied to the adapter output as rank grows (α = 16)"
+	x={[1, 256]}
+	y={[0, 17]}
+	xLabel="rank r"
+	yLabel="scale γ"
+	curves={[
+		{ label: 'standard: α/r', expr: '16 / x' },
+		{ label: 'rsLoRA: α/√r', expr: '16 / sqrt(x)' },
+		{ label: 'constant ratio (α = 2r)', expr: '2' },
+	]}
+	caption="The raw output grows like √r. Multiply: standard falls like 1/√r (learning stalls), constant ratio grows like √r (can become unstable), rsLoRA stays flat."
+/>
+</Redraw>
+
+| Rule | Scale | Scaled output vs rank | At high rank |
+| --- | --- | --- | --- |
+| Standard LoRA, α fixed | $\alpha/r$ | falls like $1/\sqrt r$ | learns slowly; extra rank wasted |
+| Constant ratio, α ∝ r | constant | grows like $\sqrt r$ | can become unstable |
+| **rsLoRA** | $\alpha/\sqrt r$ | constant | stable; extra rank usable |
+
+**A worked example.** $\alpha = 32$, rank going from 16 to 64:
+
+- standard: $32/16 = 2$ → $32/64 = 0.5$ (4× smaller), while the raw output only doubles (√4), so the effective output **halves**;
+- rsLoRA: $32/\sqrt{16} = 8$ → $32/\sqrt{64} = 4$ (2× smaller), exactly cancelling the doubling: the effective output **stays the same**.
+
+Over a bigger jump, $r$ from 4 to 256 (64×), standard LoRA's effective output falls to about 1/8, while rsLoRA's stays put. The Run-it exercise shows this with random adapters.
+
+<Checkpoint q="$\alpha=32$, rank 16 → 64. Give the scale before and after for standard LoRA and rsLoRA.">
+Standard: $32/16=2$ → $32/64=0.5$. rsLoRA: $32/\sqrt{16}=8$ → $32/\sqrt{64}=4$.
+</Checkpoint>
+
+## What it costs, and what you get
+
+**Training.** Exactly LoRA's cost at the same rank: $r(d+k)$ parameters per matrix, and compute and memory that grow with $r$. rsLoRA doesn't make high rank cheaper; it makes it **worth paying for**, giving a usable trade of more compute for better results.
+
+**Inference.** Merged, $W_0 + \tfrac{\alpha}{\sqrt r}BA$ is one ordinary matrix, so there's **no extra computation at any rank** (only the stored adapter gets bigger). Unmerged, the adapter path costs more at higher rank, exactly as in LoRA.
+
+**What the paper showed.** With standard scaling, fine-tuning at very different ranks gave nearly the same results. With rsLoRA, higher ranks reached lower loss and better results, and the adapter's gradients no longer collapsed as rank grew.
+
+| | Standard LoRA | rsLoRA |
+| --- | --- | --- |
+| Scale | $\alpha/r$ | $\alpha/\sqrt r$ |
+| Architecture | low-rank adapters | the same |
+| Trainable parameters | $r(d+k)$ | $r(d+k)$ |
+| Behaviour at high rank | scaled output falls like $1/\sqrt r$ | stable |
+| Training compute | grows with $r$ | grows with $r$ |
+| Merged inference | no adapter computation | no adapter computation |
+
+## Limits
+
+- **No guarantee a higher rank helps.** rsLoRA removes the scaling penalty. If the task's useful update fits in a low rank, extra rank still adds nothing.
+- **Higher rank still costs** training memory and compute.
+- **Overfitting and data limits still apply.** More capacity on a small or noisy dataset can make results worse.
+- **Tuning is still needed:** rank, α, learning rate, target modules and data quality.
+- **The square-root rule is theoretical.** It's motivated by assumptions about the learning dynamics, not a substitute for validation.
+
+<Callout variant="trap" title="Turning on rsLoRA changes your learning rate">
+At the same α, rsLoRA's scale is $\sqrt r$ times larger than standard LoRA's: 4× at $r=16$, 8× at $r=64$. Flipping `use_rslora=True` on a tuned run can make it unstable. Lower α or the learning rate and re-tune. The benefit is consistency *across* ranks, not a free boost at one rank.
+</Callout>
+
+## Using it
+
+```python
+from peft import LoraConfig
+config = LoraConfig(r=64, lora_alpha=16, use_rslora=True,      # scale = 16 / sqrt(64) = 2
+                    target_modules="all-linear", task_type="CAUSAL_LM")
+```
+
+Without the flag, set standard LoRA's $\alpha$ to $\alpha\sqrt r$ to get the same scale: $\alpha = 128$ at $r = 64$ reproduces rsLoRA with $\alpha = 16$.
+
+**When to use it:**
+
+- whenever you **sweep the rank**, so that only the capacity changes;
+- when you want **high ranks** (64+) for large datasets or big shifts;
+- together with [DoRA](/fine-tuning/peft/dora/) or [QLoRA](/fine-tuning/peft/qlora/): it's just the scale, so it combines with either.
+
+<Checkpoint q="How do you get rsLoRA's scaling in a library that only has standard LoRA?">
+Set $\alpha_{\text{standard}}=\alpha\sqrt r$, because $\alpha\sqrt r/r=\alpha/\sqrt r$. For rsLoRA with $\alpha=16$ at $r=64$, use $\alpha=128$.
+</Checkpoint>
+
+## The whole idea in four lines
+
+1. **Problem:** with $\alpha/r$, a higher rank secretly lowers the adapter's effective learning rate, so extra rank is wasted.
+2. **Cause:** $BAx$ is a sum of $r$ pieces and grows like $\sqrt r$, so dividing by $r$ over-corrects.
+3. **Fix:** divide by $\sqrt r$. Same architecture, same parameters, same inference cost.
+4. **Result:** rank becomes a pure capacity knob, but you still have to check the task needs the capacity.
+
+To compare rsLoRA with the other variants, see [Choosing a LoRA variant](/fine-tuning/peft/choosing-lora-variant/).

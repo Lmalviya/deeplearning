@@ -1,0 +1,412 @@
+---
+title: Adapters, Prompt Tuning and Prefix Tuning
+description: The three PEFT methods that came before LoRA, at the level you need to know them. Adapters add small layers; prompt tuning learns input vectors; prefix tuning learns keys and values at every layer. How each works, what it costs, why none can be merged, why LoRA replaced them, and where each still fits.
+tags: [fine-tuning, peft]
+format: learn
+sidebar:
+  order: 2
+level: intermediate
+prerequisites: [fine-tuning/peft/peft-overview, transformers/architecture/transformer]
+related: [fine-tuning/peft/lora, transformers/attention/scaled-dot-product-attention, inference/serving/multi-lora-serving]
+created: 2026-12-04
+last_reviewed: 2026-12-04
+review_interval_days: 30
+key_formulas:
+  - label: Adapter
+    tex: 'h=x+W_{\text{up}}\,\sigma\!\left(W_{\text{down}}\,x\right),\qquad\text{params}=2db+b+d'
+    symbols:
+      - { s: 'x', m: 'the sub-layer''s output, size $d$' }
+      - { s: 'W_{\text{down}}, W_{\text{up}}', m: 'trainable down-projection ($b\times d$) and up-projection ($d\times b$)' }
+      - { s: 'b', m: 'bottleneck size, e.g. 64' }
+      - { s: '\sigma', m: 'nonlinearity (GELU or ReLU): the reason it can''t be merged' }
+  - label: Prompt tuning
+    tex: 'X''=[\,p_1;\dots;p_n;\,E(x_1);\dots;E(x_L)\,],\qquad\text{params}=n\,d'
+    symbols:
+      - { s: 'p_i', m: 'trainable soft-prompt vectors, size $d$' }
+      - { s: 'E(x_i)', m: 'frozen embedding of real token $x_i$' }
+  - label: Prefix tuning
+    tex: 'K''=[P_k;K],\quad V''=[P_v;V]\ \text{at every layer},\qquad\text{params}=2\,n\,d\,L'
+    symbols:
+      - { s: 'P_k, P_v', m: 'trainable prefix keys and values, $n\times d$ per layer' }
+      - { s: 'L', m: 'number of layers' }
+recall:
+  answer: |
+    All three freeze the model and steer it with something new. **Adapters** change what the model *is*: a small bottleneck MLP with a residual, $x+W_{\text{up}}\sigma(W_{\text{down}}x)$, inside each block, starting near zero so the block starts as the identity. **Prompt tuning** and **prefix tuning** change what it *sees*: prompt tuning learns $n$ vectors prepended to the input embeddings ($n\cdot d$ parameters, 81,920 on 7B); prefix tuning learns $n$ extra keys and values in every layer's attention ($2ndL$, 2.6M on 7B).
+
+    None of them can be merged into the weights. Adapters have a nonlinearity in a sequential step, which costs latency (+20–30% at batch 1, a few percent at batch 32). Prompt and prefix tuning add tokens or cached key/value entries to every request. Prompt tuning only competes at about 10B+ parameters; prefix tuning works on much smaller models because it steers every layer directly.
+
+    LoRA replaced all three: it's linear and parallel, so it merges, works at every size, and has the best tooling. They're still worth knowing because their weaknesses explain LoRA's design.
+  chains:
+    - claim: 'An adapter starts as the identity.'
+      because: 'with the up-projection near zero, its output is about 0, and the residual passes $x$ through unchanged.'
+    - claim: 'Adapters can''t be merged into the base weights.'
+      because: 'the nonlinearity sits inside an extra sequential step; no single matrix reproduces $x+W_{\text{up}}\sigma(W_{\text{down}}x)$.'
+    - claim: 'Adapter latency hurts most at small batch.'
+      because: 'extra sequential layers can''t be parallelised away; at large batch the GPU is busy anyway.'
+    - claim: 'Prompt tuning needs a big model.'
+      because: 'the soft prompt only enters at the input, and the frozen network must carry its signal through every layer with no other change.'
+    - claim: 'Prefix tuning works on smaller models than prompt tuning.'
+      because: 'its learned keys and values sit in every layer, so the steering doesn''t have to survive the whole depth.'
+    - claim: 'Prompt tuning isn''t an API-only technique.'
+      because: 'training needs gradients through the model, and using it means feeding embeddings, not text.'
+  numbers:
+    - { meaning: 'Adapters on LLaMA-2-7B, bottleneck 64: two per block (Houlsby) vs one (Pfeiffer)', value: '33.8M vs 16.9M' }
+    - { meaning: 'Prompt tuning, 20 tokens: LLaMA-2-7B vs GPT-3 175B', value: '81,920 vs 245,760' }
+    - { meaning: 'Prefix tuning, 10 tokens, LLaMA-2-7B', value: '2,621,440' }
+    - { meaning: 'Adapter latency (GPT-2 medium): batch 1 vs batch 32', value: '+20–30% vs +2–3%' }
+    - { meaning: 'Model size where prompt tuning catches up with full fine-tuning', value: 'about 10B (T5-XXL, 11B)' }
+  traps:
+    - '"Adapters make inference 5–10% slower." It depends on batch size: +20–30% at batch 1, about 2–3% at batch 32.'
+    - '"Adapters are best for serving many tasks." Unmerged LoRA adapters with multi-LoRA serving do this without extra layers.'
+    - '"Prefix tuning needs 1B+ models." It matched fine-tuning on GPT-2 Medium (345M); the scale problem belongs to prompt tuning.'
+    - '"Use prompt tuning for an API-only model." You need gradients through the model and embedding-level input.'
+    - 'A soft prompt is tied to one model; it doesn''t transfer to another model or version.'
+  redraw: 'One transformer block with an adapter after attention and after the FFN (inside the residual branch), then the input sequence with soft-prompt vectors in front, then one attention layer with prefix keys and values stacked on top of the real ones.'
+references:
+  - title: Houlsby et al. (2019). Parameter-Efficient Transfer Learning for NLP
+    url: https://arxiv.org/abs/1902.00751
+  - title: Pfeiffer et al. (2020). AdapterFusion — Non-Destructive Task Composition for Transfer Learning
+    url: https://arxiv.org/abs/2005.00247
+  - title: Lester, Al-Rfou & Constant (2021). The Power of Scale for Parameter-Efficient Prompt Tuning
+    url: https://arxiv.org/abs/2104.08691
+  - title: Li & Liang (2021). Prefix-Tuning — Optimizing Continuous Prompts for Generation
+    url: https://arxiv.org/abs/2101.00190
+  - title: Liu et al. (2022). P-Tuning v2 — Prompt Tuning Can Be Comparable to Fine-tuning Across Scales and Tasks
+    url: https://arxiv.org/abs/2110.07602
+  - title: He et al. (2022). Towards a Unified View of Parameter-Efficient Transfer Learning
+    url: https://arxiv.org/abs/2110.04366
+  - title: Hu et al. (2021). LoRA (Table 1, adapter inference latency)
+    url: https://arxiv.org/abs/2106.09685
+practice:
+  recall:
+    - q: What is an adapter, and where does it go?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** A small bottleneck MLP with a residual: $h = x + W_{\text{up}}\sigma(W_{\text{down}}x)$, squeezing $d$ down to $b$ (e.g. 64) and back.
+
+        **Where.** Houlsby et al.: two per block, on the attention output and on the FFN output, before they're added back to the residual stream. Pfeiffer et al.: one per block, after the FFN, nearly as good with half the parameters.
+
+        **Size.** $2db$ (+ biases) each: 33.8M (two per block) or 16.9M (one) on LLaMA-2-7B at $b=64$.
+    - q: Why initialise an adapter near zero?
+      type: why
+      level: 1
+      a: |
+        **Answer.** So the model starts exactly as the pretrained model.
+
+        **Why.** With the up-projection at zero, the adapter outputs 0 and the residual passes $x$ through: the block is the identity. Training then adds a learned correction.
+
+        **Catch.** A large random up-projection perturbs every block at step 0, so training starts from a damaged model. LoRA uses the same trick with $B=0$.
+    - q: Why can't adapters be merged into the base weights, while LoRA can?
+      type: compare
+      level: 2
+      a: |
+        **LoRA.** Linear and parallel: $Wx + BAx = (W+BA)x$, so it folds into one matrix.
+
+        **Adapter.** A new sequential step with a nonlinearity inside. No single matrix reproduces it (the Run-it's best linear fit misses 68% of a trained adapter's effect), so the extra layers run on every forward pass.
+
+        **Cost.** +20–30% latency at batch 1, about 2–3% at batch 32 (Hu et al., GPT-2 medium).
+    - q: What is trained in prompt tuning, and how many parameters is that?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Only $n$ soft-prompt vectors of size $d$, prepended to the input embeddings. The whole model is frozen.
+
+        **Count.** $n \times d$: 20 × 4096 = 81,920 on LLaMA-2-7B; 20 × 12,288 = 245,760 on GPT-3 175B.
+
+        **Contrast.** A hard prompt is real text you search for by hand; a soft prompt is learned by gradient descent and needn't correspond to any word.
+    - q: Why does prompt tuning work poorly on small models?
+      type: why
+      level: 2
+      a: |
+        **Answer.** The soft prompt only enters at the input, and the frozen network has to turn those unfamiliar vectors into useful steering through every layer.
+
+        **Evidence.** Lester et al.: far behind full fine-tuning on small T5 models, roughly matching it at T5-XXL (11B).
+
+        **Fix.** Put prompts at every layer (prefix tuning, P-tuning v2), which removes most of the scale dependence.
+    - q: How does prefix tuning differ from prompt tuning?
+      type: compare
+      level: 2
+      a: |
+        - **Where:** prompt tuning adds vectors at the input only; prefix tuning adds keys and values to the attention of every layer.
+        - **Parameters:** $nd$ (82K) vs $2ndL$ (2.6M) on 7B.
+        - **Small models:** prompt tuning needs about 10B+; prefix tuning works on GPT-2 Medium.
+        - **Inference:** extra input tokens vs extra key/value entries in every layer's cache.
+    - q: Why did LoRA replace adapters, prompt tuning and prefix tuning?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** It changes the weights themselves, linearly, so it merges into them and costs nothing at inference, and it works at every model size.
+
+        **The others.** Adapters add latency; prompt and prefix tuning add context or cached entries, are harder to optimise, and steer a frozen model from outside instead of changing how it computes. Prompt tuning also needs a very large model.
+
+        **Plus.** Better tooling and serving support (PEFT, multi-LoRA servers).
+  grill:
+    - q: '"Merged LoRA means one full model per task, so adapters are better for multi-tenant serving." Agree?'
+      type: trap
+      level: 2
+      a: |
+        **No.** Merging is optional. Keep LoRA adapters separate and apply them at runtime.
+
+        **How.** Multi-LoRA servers (S-LoRA, Punica, vLLM, LoRAX) batch requests for many adapters over one base in the same forward pass, and page adapters between CPU and GPU.
+
+        **Where adapters still win.** An existing AdapterHub ecosystem, or composing modules (AdapterFusion, stacking for continual learning) when latency isn't critical.
+    - q: Can you use prompt tuning on a model you only reach through a text API?
+      type: trap
+      level: 2
+      a: |
+        **No.** Training a soft prompt needs the loss backpropagated through the model to the input embeddings, and using it means feeding embeddings rather than token IDs. Both need weight-level access, or a provider that offers prompt tuning as a service.
+
+        **With text-only access:** hard prompts, or the provider's fine-tuning API.
+    - q: '"Prefix tuning needs 1B+ parameter models." True?'
+      type: trap
+      level: 2
+      a: |
+        **No.** Li & Liang used GPT-2 Medium (345M), GPT-2 Large and BART-large. With about 0.1% of the parameters it matched full fine-tuning on table-to-text generation and beat it in low-data settings.
+
+        **The real scale limit** belongs to input-only prompt tuning (about 10B+).
+    - q: What is the core difference between prefix tuning and LoRA?
+      type: compare
+      level: 3
+      a: |
+        **Prefix tuning** gives the model extra *inputs* at every layer: learned keys and values that queries can attend to. How the model processes real tokens is unchanged; it can only pull outputs towards the learned values.
+
+        **LoRA** changes the *computation*: the weight matrices that transform every token.
+
+        **Consequence.** LoRA is more expressive per parameter, merges, and costs no context. A neat link: prefix attention is an interpolation, $(1-\lambda)\cdot$original $+\ \lambda\cdot$prefix mix (He et al.), which makes it behave like a kind of adapter on attention.
+    - q: When would you still pick one of these three today?
+      type: scenario
+      level: 3
+      a: |
+        - **Adapters:** you rely on AdapterHub or the `adapters` library, need composable modules (AdapterFusion, continual learning), and latency isn't critical.
+        - **Prompt tuning:** a very large model with thousands of tasks, where kilobyte-sized per-task artefacts matter more than a little context.
+        - **Prefix tuning:** research on deep prompts, or a clean per-task prefix over one shared base.
+
+        **Otherwise:** LoRA.
+  runit:
+    - prompt: "Trainable parameters on LLaMA-2-7B (32 layers, d = 4096) for adapters, prompt and prefix tuning. Print the prefix count."
+      code: |
+        L, d = 32, 4096
+        b = 64
+        adapter = 2*d*b + b + d                     # one adapter, with biases
+        print(f"adapters, 2 per block : {L*2*adapter:>11,}")
+        print(f"adapters, 1 per block : {L*1*adapter:>11,}")
+        print(f"prompt, 20 tokens     : {20*d:>11,}")
+        prefix = 2 * 10 * d * L                     # keys + values, 10 tokens, every layer
+        print(f"prefix, 10 tokens     : {prefix:>11,}")
+        print(prefix)
+      answer: 2621440
+      tolerance: 0
+      explain: "2 × 10 × 4096 × 32 = 2,621,440. Prefix tuning sits between prompt tuning (81,920, input only) and adapters (16.9–33.8M), because it puts keys and values in every layer."
+    - prompt: "An adapter whose up-projection is all zeros: what is max |adapter(x) − x|? Then measure how much of a trained adapter's effect the best single linear map misses (in %)."
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d, b = 16, 4
+        x = rng.standard_normal((100, d))
+        gelu = lambda z: 0.5*z*(1+np.tanh(np.sqrt(2/np.pi)*(z+0.044715*z**3)))
+        Wd = rng.standard_normal((d, b))*0.1
+        Wu = np.zeros((b, d))
+        adapter = lambda x, Wd, Wu: x + gelu(x @ Wd) @ Wu
+        print("zero-init max |out - x|:", np.abs(adapter(x, Wd, Wu) - x).max())
+        Wu = rng.standard_normal((b, d)); Wd = rng.standard_normal((d, b))
+        y = adapter(x, Wd, Wu)
+        M = np.linalg.lstsq(x, y, rcond=None)[0]
+        rel = np.linalg.norm(x @ M - y) / np.linalg.norm(y - x)
+        print(f"best linear fit leaves {rel:.0%} of the adapter's contribution unexplained")
+        print(round(rel*100))
+      answer: 68
+      tolerance: 1
+      explain: "At zero init the adapter is exactly the identity (difference 0.0). After training, even the best single matrix misses 68% of what it does, because GELU is nonlinear. A LoRA update is explained 100% by W + BA, which is why LoRA merges and adapters don't."
+  explain:
+    prompt: Explain adapters, prompt tuning and prefix tuning in under a minute.
+    script: |
+      All three keep the pretrained model frozen and train something small. Adapters change what the model is: a little bottleneck network with a skip connection inside each block, started at zero so the model begins unchanged. They work at any size, but the nonlinearity means they can't be folded into the weights, so they add latency, worst at batch size one.
+
+      Prompt tuning and prefix tuning change what the model sees. Prompt tuning learns a handful of vectors in front of the input, tens of thousands of parameters, but the frozen model has to carry that signal through every layer, so it only catches up with fine-tuning around ten billion parameters. Prefix tuning learns extra keys and values in every layer's attention, so it works on much smaller models, at the cost of extra cached entries per layer.
+
+      LoRA replaced all three because its update is linear: it merges into the weights, costs nothing at inference and works at every scale.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+
+## Before you start
+
+<Refresher title="Residual connections">
+A transformer block doesn't replace its input; it adds to it: $x \leftarrow x + f(x)$. If $f$ outputs zero, the block passes $x$ through unchanged. That's what lets a new module start as "do nothing" and learn a small correction. See the [transformer](/transformers/architecture/transformer/) page.
+</Refresher>
+
+<Refresher title="Keys and values in attention">
+Each token produces a query, a key and a value. A query scores every key; the softmax of those scores weights the values: $\mathrm{softmax}(QK^\top/\sqrt{d_k})\,V$. Anything with a key and a value can be attended to, even if it isn't a real token. See [scaled dot-product attention](/transformers/attention/scaled-dot-product-attention/).
+</Refresher>
+
+## The common thread
+
+All [PEFT](/fine-tuning/peft/peft-overview/) methods freeze the model and train something small. These three, the methods before [LoRA](/fine-tuning/peft/lora/), split into two kinds:
+
+- **Change what the model *is*:** add new layers. That's **adapters**.
+- **Change what the model *sees*:** add learned inputs. That's **prompt tuning** (at the input) and **prefix tuning** (at every layer).
+
+The idea for the second kind comes from ordinary prompts. Prepending "You are a legal expert. Answer precisely and cite statutes:" changes behaviour with no weight change. But such a **hard prompt** is found by trial and error, uses up context on every call, and can only say what words can say. What if the prompt were learned vectors instead of words?
+
+<Checkpoint q="Which of the three change what the model is, and which change what it sees?">
+Adapters change what it is (new layers in each block). Prompt and prefix tuning change what it sees (learned vectors at the input, or learned keys and values at every layer).
+</Checkpoint>
+
+## Adapters
+
+**Idea** (Houlsby et al., 2019). Insert a small trainable module into each frozen block:
+
+$$
+h = x + W_{\text{up}}\,\sigma\!\left(W_{\text{down}}\,x\right)
+$$
+
+$W_{\text{down}}$ squeezes the $d$-sized hidden state to a small **bottleneck** $b$ (e.g. 64), $\sigma$ is GELU or ReLU, $W_{\text{up}}$ expands back to $d$, and $x$ is added back.
+
+<Mermaid
+	client:visible
+	caption="Houlsby placement: the adapter acts on each sub-layer's output before it joins the residual stream. Green = trainable."
+	chart={`flowchart TD
+    X["x"] --> MHA["Attention (frozen)"] --> A1["Adapter"] --> ADD1(("+")) --> LN1["LayerNorm"]
+    X --> ADD1
+    LN1 --> FFN["FFN (frozen)"] --> A2["Adapter"] --> ADD2(("+")) --> LN2["LayerNorm"] --> OUT["next block"]
+    LN1 --> ADD2
+    style A1 fill:#27ae60,color:#fff
+    style A2 fill:#27ae60,color:#fff`}
+/>
+
+- **Placement.** Houlsby: two per block, on the attention output and the FFN output, *inside* the residual branch (before the add and norm). Pfeiffer et al.: one per block after the FFN, nearly as good with half the parameters.
+- **Start as the identity.** Initialise $W_{\text{up}}$ at or near zero. The adapter outputs 0, the residual passes $x$ through, and the model starts exactly as pretrained.
+- **Size.** $2db + b + d$ per adapter. LLaMA-2-7B at $b = 64$: **33.8M** with two per block (0.5%), **16.9M** with one.
+
+**Why it can't be merged.** LoRA adds a linear term in parallel, $Wx + BAx = (W+BA)x$, which folds into one matrix. An adapter is an extra *sequential* step with a nonlinearity inside; no single matrix reproduces it. So the adapter layers run on every forward pass: 64 extra small layers in a 32-block model.
+
+**What that costs.** Hu et al. measured GPT-2 medium: **+20–30% latency at batch 1** (128 tokens), only **+2–3% at batch 32** (512 tokens). Sequential layers can't be parallelised away, so the cost is worst exactly where latency matters most: small-batch, interactive serving.
+
+<Callout variant="trap" title='"Adapters are best for serving many tasks"'>
+The classic example: a legal adapter and a medical adapter (about 34M parameters each) on one 14 GB base, picked per request, "which merged LoRA can't do". But LoRA doesn't have to be merged. Unmerged LoRA adapters swap the same way, and [multi-LoRA serving](/inference/serving/multi-lora-serving/) (S-LoRA, Punica, vLLM, LoRAX) batches requests for different adapters in one forward pass, with no extra layers.
+</Callout>
+
+**Where adapters still fit:** an existing AdapterHub or `adapters` library setup; composing modules (AdapterFusion) or stacking them for continual learning; adapting attention and FFN at every depth when latency isn't critical.
+
+<Checkpoint q="An adapter's up-projection starts at zero. What does the block compute at step 0, and why does that matter?">
+The adapter outputs 0, so the block returns $x$: exactly the pretrained model. Training then adds a learned correction instead of starting from a randomly damaged network.
+</Checkpoint>
+
+## Prompt tuning
+
+**Idea** (Lester et al., 2021). Don't search for words; learn the prompt. Prepend $n$ trainable vectors to the input embeddings and optimise only them:
+
+$$
+X'=[\,p_1;\dots;p_n;\,E(x_1);\dots;E(x_L)\,]
+$$
+
+$E(x_i)$ are the frozen embeddings of the real tokens; the $p_i$ live in the same space but needn't match any word. Gradients flow back through the frozen model to the $p_i$.
+
+<Mermaid
+	client:visible
+	caption="Hard prompt vs soft prompt. Green = trainable."
+	chart={`flowchart LR
+    subgraph H["Hard prompt"]
+        T1["'You are a legal expert…' tokens"] --> T2["query tokens"] --> M1["Frozen LLM"]
+    end
+    subgraph S["Soft prompt"]
+        S1["p1 … pn (learned vectors)"] --> S2["query embeddings"] --> M2["Frozen LLM"]
+    end
+    style S1 fill:#27ae60,color:#fff`}
+/>
+
+- **Size.** $n \times d$. 20 tokens on LLaMA-2-7B: **81,920** (0.0012%). On GPT-3 175B ($d$ = 12,288): **245,760**. Kilobytes per task.
+- **It needs scale.** Far behind full fine-tuning on small T5 models; roughly matching it at T5-XXL (11B). The signal enters only at the input, and the frozen network must carry it through every layer with no other change. Large models have the capacity to do that; small ones don't.
+- **Start from real words.** Initialising the $p_i$ from vocabulary embeddings (for classification, the class-label words) trains better than random vectors.
+- **Example.** Sentiment classification on a 175B model: 20 soft tokens learn, in compressed form, "classify this review as positive, negative or neutral", without spending input tokens on instructions. On a 7B model the same approach loses clearly to LoRA.
+
+<Callout variant="trap" title="Not for API-only models">
+"Use prompt tuning when you can only reach the model through an API" sounds right but isn't. Training needs gradients through the model, and using the prompt means feeding embeddings, not text. Both need weight access, or a provider offering it as a service. With text-only access you have hard prompts or the provider's fine-tuning API.
+</Callout>
+
+<Callout variant="trap" title="Soft prompts don't transfer">
+A soft prompt is tuned to one model's embedding space and internal processing. It means nothing to another model, even a new version of the same one. Retrain it.
+</Callout>
+
+<Checkpoint q="Why does prompt tuning close the gap with full fine-tuning only around 10B parameters?">
+The learned vectors enter only at the input. The frozen network has to turn them into useful steering through every layer, with nothing else changed. Only large models have the flexibility to do that.
+</Checkpoint>
+
+## Prefix tuning
+
+**Idea** (Li & Liang, 2021). Prompt tuning's signal has to survive 32–96 layers. Instead, give **every layer's** attention $n$ extra learned keys and values, "virtual tokens" every real query can attend to:
+
+$$
+K'=[P_k;K],\qquad V'=[P_v;V],\qquad \mathrm{softmax}\!\left(\frac{QK'^\top}{\sqrt{d_k}}\right)V'
+$$
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="One layer; the same happens in every layer. Green = trainable."
+	chart={`flowchart LR
+    X["hidden states"] --> QKV["frozen Q, K, V projections"]
+    QKV -->|K| CK["[P_k ; K]"]
+    QKV -->|V| CV["[P_v ; V]"]
+    PK["P_k"] --> CK
+    PV["P_v"] --> CV
+    QKV -->|Q| A["attention"]
+    CK --> A
+    CV --> A
+    style PK fill:#27ae60,color:#fff
+    style PV fill:#27ae60,color:#fff`}
+/>
+</Redraw>
+
+- **Size.** $2\,n\,d\,L$ (keys and values, every layer). LLaMA-2-7B, 10 tokens: **2,621,440**. With grouped-query attention, use the smaller key/value width.
+- **Works on small models.** Because the steering is present at every depth, it matched full fine-tuning on table-to-text with GPT-2 Medium (345M) using about 0.1% of the parameters, and beat it with little data.
+- **Training trick.** Optimising the prefix directly was unstable, so Li & Liang generated it through a small MLP during training, then kept only the resulting prefix (`prefix_projection=True` in PEFT).
+- **Cost.** It can't be merged, and at inference the prefix acts like $n$ extra cached tokens in every layer.
+- **Later.** P-tuning v2 applies prompts at every layer like this and matches fine-tuning across 330M–10B models.
+
+<Callout variant="insight" title="Prefix attention is a blend">
+Split the softmax into the prefix part and the real part (He et al., 2022): output $= (1-\lambda)\cdot\mathrm{Attn}(Q,K,V) + \lambda\cdot\mathrm{Attn}(Q,P_k,P_v)$, where $\lambda$ is the share of attention the query gives the prefix. Each layer is pulled towards learned values by an amount the query decides. It can't change how real tokens are processed, which is why LoRA, which changes the weights, is more expressive.
+</Callout>
+
+<Checkpoint q="Prefix tuning, 10 tokens, 32 layers, d = 4096. How many parameters, and why more than prompt tuning?">
+$2 \times 10 \times 4096 \times 32 = 2{,}621{,}440$. It stores a key and a value for each prefix token in every layer, instead of one vector per token at the input only.
+</Checkpoint>
+
+## Side by side
+
+| | Adapters | Prompt tuning | Prefix tuning | LoRA |
+| --- | --- | --- | --- | --- |
+| Adds | Bottleneck layers in each block | Vectors at the input | Keys and values at every layer | Low-rank update to weights |
+| 7B parameters | 16.9–33.8M | 81,920 | 2.6M | 8.4M (r = 16, q and v) |
+| Merges into weights | No | No | No | Yes |
+| Inference cost | Extra sequential layers | Extra input tokens | Extra cached entries per layer | None after merging |
+| Small models | Works | Poor below about 10B | Works | Works |
+| Today | Niche (composable modules) | Rare | Rare (research) | Default |
+
+## Why LoRA replaced them
+
+- **Inference.** All three add work to every request; merged LoRA adds none.
+- **Expressiveness.** Prompt and prefix tuning steer a frozen model from outside; LoRA changes how it computes, so it gets more out of each parameter.
+- **Scale.** Prompt tuning needs a very large model; LoRA works from small models up.
+- **Optimisation.** Soft prompts and prefixes are harder to train (sensitive to initialisation, need the MLP trick).
+- **Tooling.** PEFT, TRL and multi-LoRA servers all centre on LoRA.
+
+They're still worth knowing: interviewers use them to check whether you understand the design space or only memorised LoRA, and their weaknesses (latency, context cost, scale dependence) are exactly what LoRA was designed to avoid.
+
+<Checkpoint q="Give the one-sentence reason each method lost to LoRA.">
+Adapters: unmergeable sequential layers add latency. Prompt tuning: input-only steering needs a 10B+ model. Prefix tuning: unmergeable, costs cached entries in every layer, and underperforms LoRA at similar size.
+</Checkpoint>
+
+## The whole idea in five lines
+
+1. **Common thread:** freeze the model; add new layers (adapters) or new inputs (prompt, prefix).
+2. **Adapters:** $x+W_{\text{up}}\sigma(W_{\text{down}}x)$ per block, started at zero; the nonlinearity blocks merging, so they add latency.
+3. **Prompt tuning:** $n\cdot d$ learned input vectors; tiny, but needs about 10B+ parameters.
+4. **Prefix tuning:** learned keys and values at every layer ($2ndL$); works on small models, costs cached entries.
+5. **LoRA won** because a linear weight update merges, works at every size and is easier to train.

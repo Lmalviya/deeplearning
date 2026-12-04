@@ -1,0 +1,140 @@
+---
+title: LoRA Family Q&A
+description: Every interview question from the LoRA, rsLoRA, DoRA, AdaLoRA, NF4, QLoRA and LoftQ pages in one place, plus questions that cut across variants. Filter by page, question type and difficulty; study by topic or mixed; ratings are shared with each page.
+tags: [fine-tuning, peft, interview]
+format: learn
+sidebar:
+  order: 18
+level: intermediate
+prerequisites: [fine-tuning/peft/lora]
+related: [fine-tuning/peft/choosing-lora-variant]
+created: 2026-12-04
+last_reviewed: 2026-12-04
+review_interval_days: 14
+qna_hub_slugs:
+  - fine-tuning/peft/lora
+  - fine-tuning/peft/rslora
+  - fine-tuning/peft/dora
+  - fine-tuning/peft/adalora
+  - fine-tuning/peft/nf4
+  - fine-tuning/peft/qlora
+  - fine-tuning/peft/loftq
+  - fine-tuning/peft/choosing-lora-variant
+  - fine-tuning/peft/lora-family-qna
+practice:
+  recall:
+    - q: What do LoRA, rsLoRA, DoRA, AdaLoRA and QLoRA all have in common?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** All freeze the pretrained weights and learn a small low-rank update, so only a tiny fraction of parameters gets gradients and optimizer state.
+
+        **What differs.** rsLoRA changes the update's scale, DoRA its parameterisation (length vs direction), AdaLoRA where the rank goes, and QLoRA how the frozen base is stored.
+    - q: DoRA vs LoRA at the same rank. Which has more trainable parameters, and by how much?
+      type: compare
+      level: 2
+      a: |
+        **Answer.** DoRA, by one magnitude value per output feature of each adapted matrix.
+
+        **Example.** LLaMA-2-7B at $r=16$ on all linear layers: LoRA 39,976,960; DoRA adds 1,359,872 (about 3.4%).
+
+        **Catch.** The bigger cost is training time and memory for the norms, not the parameters.
+    - q: Which variants change the inference cost once merged?
+      type: trap
+      level: 1
+      a: |
+        **Answer.** None. LoRA, rsLoRA, DoRA and AdaLoRA all merge into one matrix per layer. QLoRA's adapter merges too, but into a 16-bit copy of the base; merging into the 4-bit weights re-quantizes and loses the adapter's corrections.
+    - q: Where does the "rank" knob behave differently across the variants?
+      type: compare
+      level: 3
+      a: |
+        - **LoRA:** fixed per matrix; with $\alpha/r$, raising it also lowers the effective learning rate.
+        - **rsLoRA:** fixed per matrix; $\alpha/\sqrt r$ keeps learning stable, so rank is a pure capacity knob.
+        - **DoRA:** limits only the direction update; length is handled by $m$, which is why it helps most at low rank.
+        - **AdaLoRA:** a global budget that moves between matrices during training, starting about 1.5× the target.
+        - **QLoRA:** unchanged from LoRA; the paper found rank mattered little once all linear layers were adapted.
+    - q: Name one quantity each variant adds to LoRA's formula.
+      type: concept
+      level: 1
+      a: |
+        - **rsLoRA:** $\sqrt r$ in the scale's denominator.
+        - **DoRA:** the magnitude vector $m$ and the norm $\lVert W_0+BA\rVert_c$.
+        - **AdaLoRA:** the diagonal $\Lambda$ of singular values, importance scores and the budget $b(t)$.
+        - **QLoRA:** the 4-bit NF4 indices and two levels of block scales ($c_2$ in 8 bits, $c_1$ in FP32).
+    - q: Why can't you just merge a QLoRA adapter into the 4-bit base, when a LoRA adapter merges cleanly?
+      type: why
+      level: 2
+      a: |
+        **LoRA.** $W_0 + \tfrac{\alpha}{r}BA$ is computed in 16-bit and stored as is: exact.
+
+        **QLoRA.** The base is on the 16-value NF4 grid. $W + \tfrac{\alpha}{r}BA$ falls between grid values, so storing it in 4-bit rounds again. Small corrections are rounded away, and the adapter had learned to compensate for the *original* quantization error, not the new one.
+
+        **Fix.** Merge into a 16-bit copy, then re-quantize with GPTQ/AWQ if needed, and re-evaluate.
+    - q: Which variants need a change to the standard training loop?
+      type: concept
+      level: 1
+      a: |
+        **Only AdaLoRA:** `update_and_allocate(step)` every step, and `total_step` set in advance. rsLoRA and DoRA are flags (`use_rslora`, `use_dora`); QLoRA is a loading config plus `prepare_model_for_kbit_training` and a paged optimizer.
+  grill:
+    - q: '"Why not use AdaLoRA with QLoRA for every project?"'
+      type: scenario
+      level: 3
+      a: |
+        **Answer.** Because each adds cost for a specific problem, and most projects don't have both problems.
+
+        **QLoRA** is worth it only when the 16-bit base doesn't fit (or to fit a bigger model). Otherwise it just slows steps and adds quantization error.
+
+        **AdaLoRA** is worth it when the budget is tight and placement is unknown. It adds a custom loop, about 11–16% training time, memory at the initial budget and many hyperparameters, and uneven ranks complicate batched serving.
+
+        **Default.** LoRA on all linear layers; add a variant when a specific constraint binds.
+    - q: An interviewer says "DoRA is just LoRA with an extra vector." Agree or push back?
+      type: trap
+      level: 3
+      a: |
+        **Partly agree.** Parameter-wise it is: LoRA plus one magnitude vector per matrix.
+
+        **Push back.** The normalisation changes the optimisation: the direction update receives only the gradient's component perpendicular to the weight, scaled by $m/\lVert v'\rVert$, while $m$ gets the component along it. That's why its learning pattern resembled full fine-tuning in the paper (negative magnitude/direction correlation, −0.31, vs LoRA's +0.83).
+    - q: Your manager asks for "the best LoRA variant" for a new project, with no other details. What do you ask?
+      type: scenario
+      level: 2
+      a: |
+        1. **Model size and GPUs:** does the 16-bit base fit? (If not: QLoRA.)
+        2. **Serving:** one merged model, or many adapters on a shared base?
+        3. **Budget:** any limit on adapter size?
+        4. **Gap:** how close does plain LoRA on all linear layers already get?
+        5. **Constraints:** training time, ability to change the training loop.
+
+        Then answer with the constraint → choice → mechanism → cost → check frame.
+    - q: Compare how rsLoRA and AdaLoRA treat rank.
+      type: compare
+      level: 3
+      a: |
+        **rsLoRA** keeps a fixed rank per matrix and fixes the **scale**, so higher ranks learn at the same speed as lower ones.
+
+        **AdaLoRA** keeps a total **budget** and moves rank between matrices by importance, starting high and shrinking.
+
+        **Different problems.** rsLoRA: "my extra rank isn't being used." AdaLoRA: "my rank is in the wrong places." They aren't a standard combination: AdaLoRA uses its own update form and scaling.
+changelog: []
+---
+
+import QnaHub from '../../../../components/QnaHub.astro';
+import Callout from '../../../../components/Callout.astro';
+
+Every question from the [LoRA](/fine-tuning/peft/lora/), [rsLoRA](/fine-tuning/peft/rslora/), [DoRA](/fine-tuning/peft/dora/), [AdaLoRA](/fine-tuning/peft/adalora/), [NF4](/fine-tuning/peft/nf4/), [QLoRA](/fine-tuning/peft/qlora/), [LoftQ](/fine-tuning/peft/loftq/) and [Choosing a variant](/fine-tuning/peft/choosing-lora-variant/) pages, plus questions that cut across variants. Each card links back to its page.
+
+## How to use it
+
+- **By topic** keeps each page's questions together. Use it right after relearning a page.
+- **Mixed** shuffles across pages, the way an interview jumps around. Use it once the pages feel familiar.
+- **Type** narrows to one kind of question: *concept*, *why*, *compare*, *calculate*, *scenario* or *trap*. **Level** goes from Basic to Hard.
+- **Only due or unrated** shows what your spaced-repetition schedule says to review today.
+
+Type your answer before revealing. Rating a card here is the same as rating it on its page.
+
+<Callout variant="insight" title="Shape every answer the same way">
+**Answer** in one or two sentences, **why** it works, a concrete **example** or number, the **catch**, and the likely **follow-up**. For "which would you use?" questions: constraint → choice → mechanism → cost → how you'd check → what would change your mind.
+</Callout>
+
+## Questions
+
+<QnaHub />

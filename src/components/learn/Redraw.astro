@@ -1,0 +1,15 @@
+---
+/**
+ * Wraps the one diagram a page asks you to redraw from memory.
+ * Stays visible in quick-revise mode.
+ */
+interface Props {
+	label?: string;
+}
+const { label = 'Redraw this from memory when you revise' } = Astro.props;
+---
+
+<figure class="redraw" data-qr-keep>
+	<slot />
+	<figcaption class="redraw-label">{label}</figcaption>
+</figure>

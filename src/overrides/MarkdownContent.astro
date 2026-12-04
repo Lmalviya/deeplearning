@@ -3,6 +3,7 @@ import Default from '@astrojs/starlight/components/MarkdownContent.astro';
 import katex from 'katex';
 import QuickRevise from '../components/QuickRevise';
 import LinkPreviews from '../components/LinkPreviews.astro';
+import SidebarChecks from '../components/SidebarChecks.astro';
 import PageExtras from '../components/PageExtras.astro';
 import WhatsNew from '../components/WhatsNew';
 import { getKnowledgeIndex } from '../data/notes';
@@ -15,6 +16,7 @@ const tldr: string[] = entry.data.tldr ?? [];
 const quickGotchas: string[] = entry.data.quick_gotchas ?? [];
 const changelog = (entry.data.changelog ?? []).map((c: { date: string; summary: string; sections: string[] }) => ({ date: c.date, summary: c.summary, sections: c.sections }));
 const key_formulas: { label: string; tex: string }[] = entry.data.key_formulas ?? [];
+const learn = entry.data.format === 'learn';
 const formulas = key_formulas.map((f) => ({
 	label: f.label,
 	html: katex.renderToString(f.tex, { displayMode: true, throwOnError: false, strict: 'ignore' }),
@@ -34,11 +36,27 @@ const formulas = key_formulas.map((f) => ({
 					if (on) document.documentElement.dataset.quickRevise = '';
 				})();
 			</script>
-			<div class="qr-bar not-content" data-qr-keep>
-				<QuickRevise client:load />
-			</div>
-			{changelog.length > 0 && <WhatsNew client:load slug={entry.id} changelog={changelog} />}
-			{(tldr.length > 0 || formulas.length > 0) && (
+			{learn ? (
+				<div class="learn-paths not-content" data-qr-keep>
+					<div class="lp-path">
+						<span class="lp-path-label">Relearn</span>
+						<span class="lp-path-text">Read top to bottom. Each section ends with a checkpoint question.</span>
+					</div>
+					<div class="lp-path">
+						<span class="lp-path-label">Revise</span>
+						<span class="lp-path-text">
+							Jump to <a href="#test-yourself" class="no-preview">Test yourself</a>, or switch on quick revise to see only the key points.
+						</span>
+					</div>
+					<QuickRevise client:load hint="Showing only the key insights, traps, checkpoints and the self-test" />
+				</div>
+			) : (
+				<div class="qr-bar not-content" data-qr-keep>
+					<QuickRevise client:load />
+				</div>
+			)}
+			{!learn && changelog.length > 0 && <WhatsNew client:load slug={entry.id} changelog={changelog} />}
+			{!learn && (tldr.length > 0 || formulas.length > 0) && (
 				<section class="tldr" data-qr-keep aria-labelledby="tldr-heading">
 					<h2 id="tldr-heading" class="tldr-title">TL;DR</h2>
 					<ul class="tldr-list">
@@ -71,6 +89,7 @@ const formulas = key_formulas.map((f) => ({
 			<slot />
 			{entry.data.created && <PageExtras />}
 			<LinkPreviews />
+			<SidebarChecks />
 			<script is:inline>
 				(() => {
 					// Paint the filled part of every range slider (including ones React mounts later).
@@ -89,6 +108,7 @@ const formulas = key_formulas.map((f) => ({
 		<Default>
 			<slot />
 			<LinkPreviews />
+			<SidebarChecks />
 		</Default>
 	)
 }

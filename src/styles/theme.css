@@ -26,6 +26,7 @@
 	--fn-note: #7fa6d9;
 	--fn-tip: #6fc3a0;
 	--fn-gotcha: #e57f73;
+	--fn-misconception: #b99cf0;
 	--fn-formula: var(--fn-accent);
 
 	--fn-font-serif: 'Source Serif 4 Variable', 'Iowan Old Style', Georgia, serif;
@@ -83,6 +84,7 @@
 	--fn-note: #3b6aa8;
 	--fn-tip: #1f7f5c;
 	--fn-gotcha: #b6463b;
+	--fn-misconception: #6b46b8;
 
 	--sl-color-accent-low: #f7e7c4;
 	--sl-color-accent: #94600a;

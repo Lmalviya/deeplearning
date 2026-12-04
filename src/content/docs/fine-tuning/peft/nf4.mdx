@@ -1,0 +1,524 @@
+---
+title: NF4 (4-bit NormalFloat)
+description: The 4-bit data type QLoRA stores frozen weights in. Why its 16 values follow the normal distribution, how the codebook is built (quantiles, midpoints, exact zero, 7 + 1 + 8), how a block of weights is quantized and dequantized, a full worked example, and what NF4 is not.
+tags: [fine-tuning, peft, quantization]
+format: learn
+sidebar:
+  order: 14
+level: intermediate
+prerequisites: [foundations/numerics/floating-point-formats]
+related: [fine-tuning/peft/qlora, fine-tuning/peft/lora]
+created: 2026-12-04
+last_reviewed: 2026-12-04
+review_interval_days: 14
+key_formulas:
+  - label: Codebook value (paper, Equation 4)
+    tex: 'q_i=\tfrac12\Big[Q_X\big(\tfrac{i}{2^k+1}\big)+Q_X\big(\tfrac{i+1}{2^k+1}\big)\Big]'
+    symbols:
+      - { s: 'q_i', m: 'the $i$-th codebook value' }
+      - { s: 'k', m: 'number of bits (4), so $2^k=16$ values' }
+      - { s: 'Q_X(p)', m: 'quantile function of $\mathcal N(0,1)$: the value below which a fraction $p$ of the distribution lies' }
+  - label: Quantize one weight in a block
+    tex: 'c=\max_i|w_i|,\qquad j_i=\arg\min_j\Big|\tfrac{w_i}{c}-q_j\Big|'
+    symbols:
+      - { s: 'c', m: 'block absmax: the scale stored once per block of 64 weights' }
+      - { s: 'j_i', m: 'the 4-bit index (0–15) actually stored for weight $w_i$' }
+  - label: Dequantize
+    tex: '\hat w_i=c\cdot q_{j_i}'
+recall:
+  answer: |
+    NF4, 4-bit NormalFloat, is the data type QLoRA uses to store frozen weights. Four bits give 16 possible values. Instead of spacing them evenly, NF4 places them at quantiles of a standard normal distribution, because pretrained weights are roughly zero-centred and bell-shaped. That puts more values near zero, where most weights are.
+
+    The codebook is fixed and built once: 7 negative values, an exact zero, and 8 positive values, scaled into [−1, 1]. To quantize, a tensor is cut into blocks of 64 weights. Each block is divided by its largest absolute value, each weight is replaced by the index of the nearest codebook value, and only the 4-bit indices plus the block's scale are stored. To use a weight, you look up its value and multiply by the scale. NF4 is a storage type; the arithmetic happens in BF16.
+  chains:
+    - claim: 'NF4 spaces its 16 values unevenly.'
+      because: 'they are quantiles of $\mathcal N(0,1)$, so each value covers an equal share of a bell curve: dense near zero, sparse in the tails.'
+    - claim: 'One fixed codebook works for every tensor.'
+      because: 'weights differ mainly in scale ($W\approx\sigma Z$ with $Z\sim\mathcal N(0,1)$), and dividing each block by its absmax removes the scale. Quantiles only need computing once, from the theoretical normal.'
+    - claim: 'The codebook is asymmetric (7 negative, 8 positive).'
+      because: 'an even number of symmetric values can''t include 0, so one code is reserved for exact zero, leaving 15 codes for the two sides.'
+    - claim: 'An exact zero matters.'
+      because: 'zeros from padding, masking or pruning would otherwise be reconstructed as a small non-zero number, an avoidable error.'
+    - claim: 'Blocks of 64 rather than one scale per tensor.'
+      because: 'a single outlier would stretch the scale and squeeze every other weight into a few codes. A block confines the damage to 64 weights.'
+    - claim: 'NF4 never stores the weight itself.'
+      because: 'only the 4-bit index and the block scale are kept. The reconstructed value $c\cdot q_j$ is an approximation; the original is lost.'
+  numbers:
+    - { meaning: 'Codes in 4 bits; negative / zero / positive split', value: '16; 7 / 1 / 8' }
+    - { meaning: 'Block size for NF4 weights in QLoRA', value: '64' }
+    - { meaning: 'Smallest positive and largest negative non-zero NF4 values', value: '0.0796 and −0.0911' }
+    - { meaning: 'Quantization error of NF4 relative to 16 evenly spaced levels, on Gaussian blocks of 64 (mean squared error)', value: 'about 0.83× (17% lower)' }
+  traps:
+    - '"NF4 stores 4-bit floating-point numbers." It stores 4-bit **indices** into a fixed 16-value table, plus one scale per block.'
+    - '"NF4 estimates quantiles from each tensor." The codebook comes from the theoretical normal distribution, computed once.'
+    - '"Absmax normalisation makes each block normal." It fixes the scale only, not the shape.'
+    - '"NF4 is always better than INT4/FP4." Only for roughly normal weights; on other distributions its advantage shrinks.'
+    - '"QLoRA computes in NF4." NF4 is storage only. Weights are dequantized to BF16 for every matrix multiply.'
+  redraw: 'The three pipelines: (1) normal distribution → quantiles → 16-value codebook; (2) weight block → divide by absmax → nearest code → store 4-bit index + scale; (3) index → codebook value → × scale → approximate weight.'
+references:
+  - title: Dettmers et al. (2023). QLoRA — Efficient Finetuning of Quantized LLMs (§3 NormalFloat, Appendix with the NF4 values)
+    url: https://arxiv.org/abs/2305.14314
+  - title: Dettmers et al. (2021). 8-bit Optimizers via Block-wise Quantization
+    url: https://arxiv.org/abs/2110.02861
+  - title: bitsandbytes source — create_normal_map (how the NF4 table is built)
+    url: https://github.com/bitsandbytes-foundation/bitsandbytes/blob/main/bitsandbytes/functional.py
+  - title: Quantile function (Wikipedia)
+    url: https://en.wikipedia.org/wiki/Quantile_function
+practice:
+  recall:
+    - q: What is NF4, and why does QLoRA use it?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** A 4-bit data type whose 16 values are quantiles of a standard normal distribution, scaled into [−1, 1], with an exact zero. QLoRA stores the frozen base model in it.
+
+        **Why.** Pretrained weights are roughly zero-centred normal. Quantile-placed values give more resolution near zero, where most weights are, instead of wasting values in the sparse tails as evenly spaced levels do.
+
+        **Example.** In the QLoRA paper, NF4 beat FP4 and INT4 at the same 4 bits, and with double quantization it matched 16-bit fine-tuning.
+
+        **Catch.** It's designed for roughly normal weights. Its advantage shrinks for other distributions.
+    - q: When we quantize to NF4, do we store the actual value or the bin? What is used at dequantization?
+      type: trap
+      level: 3
+      a: |
+        **Answer.** Neither the value nor the level: we store the **4-bit index** (0–15) of the nearest NF4 level, plus one scale (absmax) per block of 64.
+
+        **Dequantization.** $\hat w = \text{NF4}[\text{index}]\times c$. The 16-entry table is fixed and shared by the whole model.
+
+        **Catch.** The original value is gone. We get back the level's value times the scale, and the difference is the quantization error.
+    - q: Why is NF4 better than INT4 or FP4 for LLM weights?
+      type: compare
+      level: 2
+      a: |
+        **Answer.** Its levels follow the shape of the weight distribution.
+
+        **Why.** INT4 spaces levels evenly, wasting several on the sparse tails. FP4's levels follow its exponent/mantissa format, not the data. NF4's levels are normal quantiles, so each bin expects an equal share of weights: dense near zero.
+
+        **Example.** On Gaussian blocks of 64, NF4's mean squared error is about 0.83× that of 16 evenly spaced levels. The paper ranks them NF4 > FP4 > INT4 in perplexity and zero-shot accuracy.
+
+        **Follow-up:** *Is it optimal?* The paper calls it information-theoretically optimal for normal data, meaning every code is used about equally often. That is not the same as minimum error, and real blocks aren't exactly normal.
+    - q: Why is NF4 asymmetric, and why does it need an exact zero?
+      type: why
+      level: 2
+      a: |
+        **Answer.** 16 is even, so a symmetric set of values has no middle value: no exact zero. NF4 reserves one code for 0, leaving 7 negative and 8 positive values.
+
+        **Construction.** Build 8 quantile values for the negative half and 9 for the positive half; both include 0. Merge them and drop the duplicate zero: $8 + 9 - 1 = 16$.
+
+        **Why zero matters.** Padding, masked entries and pruned weights are exactly 0. Without an exact zero they'd be reconstructed as a small non-zero number.
+
+        **Catch.** The distribution is still symmetric. Only the codebook isn't.
+    - q: NF4 assumes normal weights. What if a block isn't normal?
+      type: scenario
+      level: 3
+      a: |
+        **Answer.** The error grows, but the damage is limited.
+
+        **Why.** Absmax normalisation fixes the block's **scale**, not its **shape**. A skewed or heavy-tailed block fits the levels less well. An outlier sets the absmax and pushes the other 63 weights towards zero, where they share a few levels.
+
+        **Limits on the damage.** Small blocks (64) confine an outlier to its own block. In QLoRA, the LoRA adapters are trained on top of the quantized model, so they can partly compensate. In practice most LLM weight blocks are close to normal.
+    - q: Why use block-wise quantization instead of one scale for the whole tensor?
+      type: why
+      level: 2
+      a: |
+        **Answer.** To stop one outlier from ruining the precision of every other weight.
+
+        **Why.** With one absmax per tensor, a single large value stretches the range, so most weights fall into a few bins near zero and many codes go unused. With one scale per 64 weights, the outlier only affects its own block.
+
+        **Catch.** More blocks means more scales to store: 32 bits per 64 weights = 0.5 bits per parameter. That's why QLoRA adds double quantization.
+    - q: Explain the CDF and the quantile function, and how NF4 uses them.
+      type: concept
+      level: 1
+      a: |
+        **Answer.** The CDF $F(x)=P(X\le x)$ maps a value to the fraction of the distribution below it. The quantile function $Q(p)=F^{-1}(p)$ goes the other way: from a fraction to a value.
+
+        **In NF4.** Split the probability range into equal slices, and use $Q$ of the slice boundaries (or their midpoints) as the 16 values. Each value then covers an equal share of the normal distribution.
+    - q: Why does Equation 4 use $2^k+1$?
+      type: concept
+      level: 2
+      a: |
+        **Answer.** $2^k$ bins need $2^k+1$ boundaries. For example, 4 equally populated bins need the 5 boundaries 0, 0.25, 0.5, 0.75, 1.
+
+        **Then.** Each codebook value is the midpoint of two neighbouring quantile boundaries, $q_i = \tfrac12[Q(\tfrac{i}{2^k+1}) + Q(\tfrac{i+1}{2^k+1})]$. That's a representative value inside the bin, not the mean of the weights that land there.
+    - q: Does the NF4 codebook change during fine-tuning?
+      type: trap
+      level: 1
+      a: |
+        **Answer.** No. It's a fixed data type. Each block's scale depends on that block's weights, but the 16 values never change, and in QLoRA the base weights are frozen, so the stored indices don't change either.
+    - q: Is NF4 the computation data type in QLoRA?
+      type: trap
+      level: 1
+      a: |
+        **Answer.** No. NF4 is the **storage** type of the frozen base. GPUs have no NF4 matrix multiply, so each layer's weights are dequantized to BF16 just before use. The LoRA adapters are trained in BF16.
+  grill:
+    - q: 'Quantize the block $[-1.2, -0.5, -0.1, 0, 0.2, 0.7, 1.1]$ with NF4. What are the scale, the stored index for $-0.5$, and its reconstructed value?'
+      type: calculate
+      level: 2
+      a: |
+        **Scale.** $c = 1.2$.
+
+        **Normalise.** $-0.5/1.2 = -0.4167$. The nearest NF4 value is $-0.3949$ (index 3, code `0011`).
+
+        **Reconstruct.** $1.2 \times -0.3949 = -0.4739$, an error of 0.0261. The 0 comes back exactly (index 7), and 1.1 becomes 1.2 because $0.9167$ is closer to 1.0 than to 0.7230.
+    - q: The QLoRA paper's Equation 4 uses $Q_X(1)$ for the last value, which is infinite. How is the real table built?
+      type: trap
+      level: 3
+      a: |
+        **Answer.** Equation 4 is the idea. The table shipped in bitsandbytes evaluates the normal quantile at evenly spaced probabilities from 0.5 up to $\delta \approx 0.9677$ instead of 1, so every value is finite.
+
+        **Detail.** 9 points on the positive side and 8 on the negative side (both starting at 0.5, which gives 0). Merge them, drop the duplicate zero, and divide by the largest magnitude, so the extremes are exactly ±1. $\delta = \tfrac12\big[(1-\tfrac{1}{30}) + (1-\tfrac{1}{32})\big]$ sits between the last bin centres of the two halves.
+
+        **Check.** This reproduces the 16 published values to 6 decimals (Run-it).
+    - q: Why can NF4 use theoretical quantiles instead of estimating them from each weight tensor?
+      type: why
+      level: 2
+      a: |
+        **Answer.** Because the shape is assumed known (normal), only the scale varies, and absmax normalisation removes the scale.
+
+        **Why that's better.** Estimating empirical quantiles exactly for every tensor is expensive, and fast approximate quantile algorithms have large errors exactly at the outliers, which matter most. A fixed theoretical table costs nothing per tensor.
+
+        **Catch.** It relies on weights being approximately normal, which is an empirical observation, not a guarantee.
+  runit:
+    - prompt: "Rebuild the NF4 codebook from the normal distribution with Python's standard library. What is the smallest positive value (index 8)?"
+      code: |
+        from statistics import NormalDist
+        import numpy as np
+        Q = NormalDist().inv_cdf                      # quantile function of N(0, 1)
+        delta = 0.5 * ((1 - 1/30) + (1 - 1/32))       # ≈ 0.9677, avoids Q(1) = infinity
+        pos = [Q(p) for p in np.linspace(delta, 0.5, 9)[:-1]]   # 8 positive values
+        neg = [-Q(p) for p in np.linspace(delta, 0.5, 8)[:-1]]  # 7 negative values
+        table = sorted(pos + neg + [0.0])
+        biggest = max(abs(v) for v in table)
+        table = [v / biggest for v in table]          # scale into [-1, 1]
+        for i, v in enumerate(table):
+            print(f"{i:2d}  {i:04b}  {v:+.6f}")
+        print(round(table[8], 6))
+      answer: 0.07958
+      tolerance: 0.001
+      explain: "0.079580. The 16 values match the published NF4 table: 7 negative, an exact 0 at index 7, and 8 positive, with the gaps widening towards ±1."
+    - prompt: "Quantize Gaussian blocks of 64 weights with NF4 and with 16 evenly spaced levels in [−1, 1]. What is NF4's mean squared error as a fraction of the even levels'?"
+      code: |
+        from statistics import NormalDist
+        import numpy as np
+        Q = NormalDist().inv_cdf
+        delta = 0.5 * ((1 - 1/30) + (1 - 1/32))
+        t = sorted([Q(p) for p in np.linspace(delta, 0.5, 9)[:-1]] + [-Q(p) for p in np.linspace(delta, 0.5, 8)[:-1]] + [0.0])
+        NF4 = np.array(t) / max(abs(v) for v in t)
+        EVEN = np.linspace(-1, 1, 16)
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((4096, 64))
+        def quant(blocks, table):
+            c = np.abs(blocks).max(1, keepdims=True)                 # absmax per block
+            idx = np.abs(blocks[..., None] / c[..., None] - table).argmin(-1)
+            return c * table[idx]
+        mse = {n: float(np.mean((x - quant(x, tb)) ** 2)) for n, tb in [("NF4", NF4), ("even", EVEN)]}
+        print(mse)
+        print(round(mse["NF4"] / mse["even"], 2))
+      answer: 0.83
+      tolerance: 0.02
+      explain: "About 0.83: NF4 has 17% lower squared error at the same 4 bits, because its levels are dense near zero where most Gaussian weights are."
+  explain:
+    prompt: Explain NF4 to an interviewer, from why to how.
+    script: |
+      Four bits give sixteen values, so the question is which sixteen values best represent pretrained weights. Those weights are roughly zero-centred and bell-shaped, so evenly spaced levels waste codes on the sparse tails.
+
+      NF4 instead places its values at quantiles of a standard normal distribution, so each value covers an equal share of the bell curve: dense near zero, sparse in the tails. Sixteen is even, so a symmetric set would have no exact zero. NF4 reserves one code for zero and keeps seven negative and eight positive values, all scaled into minus one to one. That table is fixed and shared by the whole model.
+
+      To quantize, cut the weights into blocks of sixty-four, divide each block by its largest absolute value, replace each weight by the index of the nearest table value, and store the four-bit indices plus the block scale. To use a weight, look up its value and multiply by the scale, in BF16. In QLoRA this is only the storage format: the arithmetic is BF16 and the base stays frozen.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import QuantViz from '../../../../components/viz/QuantViz';
+
+## Before you start
+
+<Refresher title="What quantization means">
+Quantization stores a number with fewer bits by snapping it to one of a small set of allowed values. With $k$ bits there are $2^k$ allowed values; 4 bits give **16**. Each stored number is just the **index** of its allowed value. To get a usable number back (dequantization), you look the index up and undo any scaling. The difference between the original and the reconstructed value is the **quantization error**. The whole design question is *which* allowed values to use. More on formats in [floating-point formats](/foundations/numerics/floating-point-formats/).
+</Refresher>
+
+<Refresher title="Absmax scaling">
+To fit a group of numbers into a fixed range, divide them all by their largest absolute value $c = \max_i |w_i|$ (the **absmax**). Everything then lies in $[-1, 1]$, with the largest one exactly at ±1. Store $c$ so you can multiply back later. The classic 8-bit version is $X^{\text{Int8}} = \mathrm{round}(127\cdot X/\mathrm{absmax}(X))$.
+</Refresher>
+
+## The question NF4 answers
+
+Four bits allow 16 values. **Which 16 values should represent the weights of a pretrained network?**
+
+- **Evenly spaced levels (INT4):** treat every part of the range the same, however many weights live there.
+- **FP4:** levels set by a tiny floating-point format (sign, exponent, mantissa bits).
+- **NF4:** levels derived from the **shape of the weight distribution** itself.
+
+Pretrained weights are roughly **zero-centred and bell-shaped**: many weights near zero, few in the tails. Evenly spaced levels spend as many codes on the empty tails as on the crowded middle. NF4 puts its codes where the weights are.
+
+<Checkpoint q="Why do evenly spaced 4-bit levels waste precision on pretrained weights?">
+Most weights sit near zero and few in the tails, but evenly spaced levels give the tails as many codes as the centre. Codes in the tails are rarely used, while the crowded centre gets too few, so most weights are rounded coarsely.
+</Checkpoint>
+
+## Quantiles: the tool NF4 is built from
+
+A **quantile** is a value below which a given fraction of the data lies. The 90th percentile is the value below which 90% of observations fall.
+
+Two functions describe this:
+
+$$
+F(x) = P(X \le x)\qquad\text{and}\qquad Q(p) = F^{-1}(p)
+$$
+
+- The **CDF** $F$: given a value, what fraction of the distribution is at or below it?
+- The **quantile function** $Q$: given a fraction, which value is that?
+
+**Quantile quantization** uses this: split the probability range into equal slices, and put one quantization value in each slice. Every value then represents an **equal share** of the data, which is the most even use of the codes.
+
+For real data, quantiles must be estimated from the data (the empirical CDF). Doing that exactly for every tensor of a large model is slow, and fast approximate algorithms are least accurate in the tails, exactly where the outliers that matter most live.
+
+### Why NF4 can skip the estimation
+
+QLoRA uses one observation: pretrained weights are approximately $W \sim \mathcal N(0, \sigma^2)$. Different tensors have different $\sigma$, but the **same shape**:
+
+$$
+Z = \frac{W}{\sigma} \sim \mathcal N(0, 1)
+$$
+
+So the quantiles can be computed **once**, from the theoretical standard normal, and reused for every tensor. Only the scale differs, and scaling is handled per block later.
+
+<Callout variant="misconception" title="“Weights are exactly normal”">
+They're only **approximately** normal. NF4 is built around a useful empirical approximation, not a guarantee. When a block is far from normal, NF4's advantage shrinks.
+</Callout>
+
+<Checkpoint q="What is the difference between the CDF and the quantile function?">
+The CDF maps a value to the fraction of the distribution at or below it: $F(x)=P(X\le x)$. The quantile function maps a fraction back to a value: $Q(p)=F^{-1}(p)$.
+</Checkpoint>
+
+## Building the codebook
+
+A **codebook** is the fixed list of representative values. For 4 bits:
+
+$$
+\mathcal Q_{\text{NF4}} = \{q_0, q_1, \ldots, q_{15}\}
+$$
+
+A weight is stored as the **index** of its chosen value, never as the value itself. Keep two things apart:
+
+- **quantile boundaries** split the distribution into equally populated regions;
+- **quantization values** are the representatives used to reconstruct weights, one inside each region.
+
+### Step 1: midpoints of quantile boundaries (the paper's Equation 4)
+
+$$
+q_i = \frac12\left[ Q_X\!\left(\frac{i}{2^k+1}\right) + Q_X\!\left(\frac{i+1}{2^k+1}\right) \right]
+$$
+
+- $k$ is the number of bits, so $2^k$ values.
+- $Q_X$ is the quantile function of $\mathcal N(0,1)$.
+- **Why $2^k + 1$?** $2^k$ bins need $2^k+1$ boundaries. Four bins need five: $0, 0.25, 0.5, 0.75, 1$.
+- Each value is the **midpoint** of two neighbouring boundaries, $q_i = (b_i + b_{i+1})/2$: a representative point inside the bin, not the mean of the weights that land in it.
+
+### Step 2: the zero problem
+
+For a zero-centred normal, $Q_X(0.5) = 0$. But a symmetric set with an **even** number of values has no middle value, so it contains **no exact zero**.
+
+Exact zeros are common in networks: padding positions, masked entries, pruned weights. Without a zero code, each of them is reconstructed as a small non-zero number: an error you could have avoided.
+
+### Step 3: 7 negative + 1 zero + 8 positive
+
+The fix is to build each side separately and let both include zero:
+
+- negative side: $2^{4-1} = 8$ values, including 0;
+- positive side: $2^{4-1} + 1 = 9$ values, including 0;
+- merge and drop the duplicate zero: $8 + 9 - 1 = 16$.
+
+$$
+\boxed{7 \text{ negative} + 1 \text{ zero} + 8 \text{ positive} = 16}
+$$
+
+The target distribution is still symmetric. The codebook is asymmetric only because one of the 16 codes is reserved for zero.
+
+### Step 4: scale into [−1, 1]
+
+The raw quantiles aren't limited to [−1, 1], so divide by the largest magnitude:
+
+$$
+q_i^{\text{NF4}} = \frac{q_i}{\max_j |q_j|}
+$$
+
+Now $\min = -1$ and $\max = 1$, and the codebook is fixed and reusable.
+
+### How the real table is computed
+
+Equation 4 is the idea, but $Q_X(1) = +\infty$, so it can't be used literally at the ends. The table shipped in bitsandbytes evaluates the normal quantile at **evenly spaced probabilities from 0.5 up to $\delta \approx 0.9677$** on each side: 9 points on the positive side and 8 on the negative side, both starting at 0.5 (which gives 0). It merges them, drops the duplicate zero and divides by the largest magnitude. $\delta = \tfrac12[(1 - \tfrac1{30}) + (1 - \tfrac1{32})]$ sits between the outermost bin centres of the two halves. The Run-it exercise rebuilds the table this way and matches the published values to six decimals.
+
+### The 16 values
+
+| Index | Code | Value | | Index | Code | Value |
+| ---: | :---: | ---: | --- | ---: | :---: | ---: |
+| 0 | `0000` | −1.000000 | | 8 | `1000` | 0.079580 |
+| 1 | `0001` | −0.696193 | | 9 | `1001` | 0.160930 |
+| 2 | `0010` | −0.525073 | | 10 | `1010` | 0.246112 |
+| 3 | `0011` | −0.394917 | | 11 | `1011` | 0.337915 |
+| 4 | `0100` | −0.284441 | | 12 | `1100` | 0.440710 |
+| 5 | `0101` | −0.184773 | | 13 | `1101` | 0.562617 |
+| 6 | `0110` | −0.091050 | | 14 | `1110` | 0.722957 |
+| 7 | `0111` | **0.000000** | | 15 | `1111` | 1.000000 |
+
+What to notice:
+
+1. exactly 16 values;
+2. zero is exact, at index 7;
+3. the spacing is **not** uniform: gaps of about 0.08–0.09 near zero, 0.28 at the edges;
+4. 7 negative and 8 positive non-zero values;
+5. values crowd towards zero.
+
+<Callout variant="insight" title="Resolution follows the data">
+NF4 spends its 16 codes in proportion to where weights actually are. The dense centre of the bell curve gets fine steps; the sparse tails get coarse ones. That's the whole idea; everything else is construction detail.
+</Callout>
+
+<Checkpoint q="Why does the NF4 codebook have 7 negative and 8 positive values, if the normal distribution is symmetric?">
+Sixteen is even, so a symmetric set would have no exact zero. NF4 builds 8 values on the negative side and 9 on the positive side, both including zero, then drops the duplicate zero: 7 + 1 + 8 = 16. The asymmetry is in the codebook, not in the distribution.
+</Checkpoint>
+
+## Quantizing real weights
+
+The codebook is only half the story. Real weights must be mapped onto it, and QLoRA does that **block by block**.
+
+### Why blocks
+
+With one scale for a whole tensor, a single outlier sets the absmax, every other weight is squeezed towards zero, and most codes go unused. Splitting the flattened tensor into **independent blocks of 64**, each with its own scale, confines an outlier's damage to its own 64 weights.
+
+The cost: more scales to store. One 32-bit scale per 64 weights adds $32/64 = 0.5$ bits per weight, so "4-bit" is really 4.5 bits. [QLoRA](/fine-tuning/peft/qlora/) shrinks this overhead with double quantization.
+
+### Five steps for one block
+
+1. **Absmax:** $c = \max_i |w_i|$, this block's scale.
+2. **Normalise:** $\tilde w_i = w_i / c$, so every value lies in $[-1, 1]$.
+3. **Nearest code:** $j_i = \arg\min_j |\tilde w_i - q_j^{\text{NF4}}|$, a number from 0 to 15, which fits in 4 bits.
+4. **Store:** the 4-bit indices and the block's scale $c$. The original weights are not stored.
+5. **Dequantize when needed:** $\hat w_i = c \cdot q_{j_i}^{\text{NF4}}$, an approximation of $w_i$.
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Build the codebook once; quantize every block with it; dequantize on demand."
+	chart={`flowchart LR
+    N["N(0,1)"] --> QU["quantiles"] --> CB["16-value codebook<br/>7 neg · 0 · 8 pos"]
+    WB["block of 64 weights"] --> AM["÷ absmax c"] --> NC["nearest code"] --> ST["store 4-bit index<br/>+ scale c"]
+    CB --> NC
+    ST --> LK["look up value"] --> MU["× c"] --> AW["approximate weight"]
+    CB --> LK`}
+/>
+</Redraw>
+
+<Checkpoint q="What exactly is stored for each weight, and what for each block?">
+For each weight: a 4-bit index (0–15) into the fixed NF4 table. For each block of 64: one scale $c$, its absmax. Neither the original weight nor the float codebook value is stored per weight.
+</Checkpoint>
+
+## A full worked example
+
+Seven weights for readability (real blocks have 64):
+
+$$
+W = [-1.2,\ -0.5,\ -0.1,\ 0,\ 0.2,\ 0.7,\ 1.1]
+$$
+
+**Step 1, absmax:** $c = 1.2$.
+
+**Step 2, normalise** (divide by 1.2):
+
+$$
+\tilde W = [-1,\ -0.416667,\ -0.083333,\ 0,\ 0.166667,\ 0.583333,\ 0.916667]
+$$
+
+**Step 3, nearest code.** Take $-0.5$: $-0.5/1.2 = -0.416667$. Its nearest NF4 value is $q_3 = -0.394917$, so we store index $3 = $ `0011`, not $-0.416667$.
+
+| Weight | Normalised | Nearest NF4 | Index | Code |
+| ---: | ---: | ---: | ---: | :---: |
+| −1.2 | −1.000000 | −1.000000 | 0 | `0000` |
+| −0.5 | −0.416667 | −0.394917 | 3 | `0011` |
+| −0.1 | −0.083333 | −0.091050 | 6 | `0110` |
+| 0.0 | 0.000000 | 0.000000 | 7 | `0111` |
+| 0.2 | 0.166667 | 0.160930 | 9 | `1001` |
+| 0.7 | 0.583333 | 0.562617 | 13 | `1101` |
+| 1.1 | 0.916667 | 1.000000 | 15 | `1111` |
+
+**Step 4, store:** the codes `0000 0011 0110 0111 1001 1101 1111` and the scale $c = 1.2$. The codes say *which* value; the scale restores the block's magnitude.
+
+**Step 5, dequantize:** $\hat w_i = 1.2 \cdot q_{j_i}$.
+
+**Step 6, error:** $E_i = |w_i - \hat w_i|$.
+
+| Weight | Reconstructed | Error |
+| ---: | ---: | ---: |
+| −1.2 | −1.200000 | 0.000000 |
+| −0.5 | −0.473901 | 0.026099 |
+| −0.1 | −0.109260 | 0.009260 |
+| 0.0 | 0.000000 | **0.000000** |
+| 0.2 | 0.193116 | 0.006884 |
+| 0.7 | 0.675140 | 0.024860 |
+| 1.1 | 1.200000 | **0.100000** |
+
+Two things to notice:
+
+- **1.1 became 1.2.** Its normalised value 0.916667 is closer to 1.0 than to 0.722957. The widest gaps are at the edges, so the largest weights carry the largest errors.
+- **0 came back exactly**, because NF4 has an exact zero.
+
+So NF4 is not "round each weight to the nearest 4-bit integer". It is: normalise the block, pick the nearest value from a non-uniform codebook, store the index, and rescale on the way back.
+
+<Checkpoint q="In the example, why is 1.1 reconstructed as 1.2?">
+After dividing by $c=1.2$ it becomes 0.9167. The nearest NF4 values are 0.7230 and 1.0, and 0.9167 is closer to 1.0, so it's stored as index 15 and comes back as $1.2\times1.0=1.2$.
+</Checkpoint>
+
+## How much better is it?
+
+<QuantViz
+	client:visible
+	schemes={['int4', 'nf4']}
+	initial="nf4"
+	title="Same 4 bits, different levels"
+	caption="Each tick is an allowed value. NF4's ticks crowd where the bell curve is tall; evenly spaced INT4 spends as many on the empty tails. Compare the error readout."
+/>
+
+On Gaussian blocks of 64, NF4's mean squared error is about **0.83×** that of 16 evenly spaced levels (Run-it in Practice). In the QLoRA paper, NF4 beat FP4, which beat INT4, in perplexity and zero-shot accuracy. With double quantization, NF4 fine-tuning matched 16-bit results, while FP4 stayed about a point behind.
+
+<Callout variant="trap" title="“Information-theoretically optimal” is a narrow claim">
+The paper calls NF4 information-theoretically optimal for normal data. That means **every code is used about equally often**, which is what quantile bins do. It does **not** mean NF4 gives the minimum possible error, and real blocks are only approximately normal. Say "matched to the weight distribution", not "optimal".
+</Callout>
+
+<Callout variant="insight" title="Fixed codebook, per-block scale">
+NF4 is not learned and never changes during fine-tuning. The 16 values are the same for every model. Only the block scales depend on the weights, and in QLoRA the base is frozen, so the indices never change either.
+</Callout>
+
+## What NF4 is not
+
+| Belief | Reality |
+| --- | --- |
+| Its values are equally spaced | No: normal quantiles, dense near zero |
+| It estimates quantiles from each tensor | No: the codebook comes from the theoretical $\mathcal N(0,1)$, once. Weights are only rescaled per block. |
+| The asymmetry means the distribution is skewed | No: it reserves one code for exact zero |
+| It stores 4-bit floating-point numbers | No: 4-bit **indices** into a fixed table, plus scales |
+| Dividing by absmax makes a block normal | No: it fixes the scale, not the shape |
+| It always beats FP4 or INT4 | Only for roughly normal, zero-centred weights |
+| QLoRA computes in NF4 | No: NF4 is storage. Weights are dequantized to BF16 for each matrix multiply, and the LoRA adapters are BF16. |
+
+<Callout variant="misconception" title="“NF4 is a 4-bit floating-point format”">
+Despite the name "NormalFloat", nothing is stored in a float format. Each weight is an index into a 16-entry lookup table; the "float" is the table entry times the block scale, computed only when the weight is used.
+</Callout>
+
+## Where NF4 sits in QLoRA
+
+NF4 is QLoRA's **storage** type for the frozen base model:
+
+- the base weights live in GPU memory as NF4 indices plus scales;
+- before each matrix multiply, a layer's weights are dequantized to BF16, used, and discarded;
+- the trainable LoRA adapters are BF16 throughout.
+
+Two further QLoRA pieces build on this: **double quantization** stores the per-block scales in 8 bits (0.5 → 0.127 bits per weight), and **paged optimizers** handle memory spikes. Both are covered on the [QLoRA](/fine-tuning/peft/qlora/) page.
+
+## The whole idea in three lines
+
+1. **Build once:** normal distribution → quantiles → fixed 16-value codebook (7 negative, 0, 8 positive) in [−1, 1].
+2. **Quantize:** block of 64 → divide by absmax → nearest code → store the 4-bit index and the scale.
+3. **Use:** index → codebook value → × scale → approximate weight, in BF16.

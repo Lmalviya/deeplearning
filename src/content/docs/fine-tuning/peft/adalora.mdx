@@ -1,0 +1,557 @@
+---
+title: AdaLoRA (Adaptive Rank Allocation)
+description: LoRA that decides during training how much rank each weight matrix gets. The SVD-shaped update PΛQ, the orthogonality penalty, why it masks singular values instead of pruning LoRA pairs, the importance score (sensitivity, smoothing, uncertainty), the cubic budget schedule, what happens to gradients of masked components, cost, setup and limits.
+tags: [fine-tuning, peft]
+format: learn
+sidebar:
+  order: 13
+level: advanced
+prerequisites: [fine-tuning/peft/lora]
+related: [fine-tuning/peft/dora, fine-tuning/peft/rslora, foundations/math/svd-low-rank]
+created: 2026-12-04
+last_reviewed: 2026-12-04
+review_interval_days: 14
+key_formulas:
+  - label: SVD-shaped update
+    tex: 'W=W_0+P\Lambda Q,\qquad P\in\mathbb R^{d_1\times r},\ \Lambda=\mathrm{diag}(\lambda_1,\ldots,\lambda_r),\ Q\in\mathbb R^{r\times d_2}'
+    symbols:
+      - { s: 'P, Q', m: 'left and right "singular vectors", kept close to orthonormal by a penalty' }
+      - { s: '\lambda_i', m: '"singular values": the only entries that are switched off to cut rank' }
+  - label: Orthogonality penalty and objective
+    tex: 'R(P,Q)=\lVert P^\top P-I\rVert_F^2+\lVert QQ^\top-I\rVert_F^2,\qquad \mathcal L=C(P,\Lambda,Q)+\gamma\sum_k R(P_k,Q_k)'
+    symbols:
+      - { s: 'C', m: 'the task loss' }
+      - { s: '\gamma', m: 'penalty weight (`orth_reg_weight`, 0.5 by default in PEFT)' }
+  - label: Importance of triplet i in matrix k
+    tex: 'S_{k,i}=s(\lambda_{k,i})+\frac1{d_1}\sum_{j=1}^{d_1}s(P_{k,ji})+\frac1{d_2}\sum_{j=1}^{d_2}s(Q_{k,ij})'
+    symbols:
+      - { s: 's(w)', m: 'smoothed sensitivity × uncertainty of one entry: $s=\bar I\cdot\bar U$' }
+  - label: Sensitivity, smoothing, uncertainty
+    tex: 'I=\lvert w\,\nabla_w\mathcal L\rvert,\quad \bar I^{(t)}=\beta_1\bar I^{(t-1)}+(1-\beta_1)I^{(t)},\quad \bar U^{(t)}=\beta_2\bar U^{(t-1)}+(1-\beta_2)\lvert I^{(t)}-\bar I^{(t)}\rvert'
+  - label: Budget schedule (cubic)
+    tex: 'b(t)=b(T)+\big(b(0)-b(T)\big)\Big(1-\frac{t-t_i}{T-t_i-t_f}\Big)^3\quad\text{for } t_i\le t<T-t_f'
+    symbols:
+      - { s: 'b(t)', m: 'total number of active singular values across all adapted matrices at step $t$' }
+      - { s: 't_i, t_f', m: 'warm-up steps at the full budget; final steps with the allocation frozen' }
+recall:
+  answer: |
+    AdaLoRA fixes LoRA's "same rank everywhere". Some weight matrices matter much more for a task than others, so it gives the total rank budget to the ones that need it, decided during training. Each update is written like an SVD, $P\Lambda Q$, with a penalty keeping $P$ and $Q$ close to orthonormal, so each rank-1 piece (a triplet: one singular value and its two vectors) is a clean, separable unit.
+
+    Every triplet gets an importance score built from how much the loss would change if its entries were removed (sensitivity $\lvert w\nabla w\rvert$), smoothed over steps and multiplied by its uncertainty. A global budget starts about 1.5× the target, stays there during warm-up, shrinks along a cubic curve, then stays fixed for a final phase. At each allocation, only the top-scoring singular values across all matrices stay on; the rest are set to zero, but their vectors are kept, so a component can come back. The result: more rank where it helps (in the paper, feed-forward layers and top layers), with the biggest gains at small budgets. Cost: a custom training loop and about 11–16% more training time.
+  chains:
+    - claim: 'Equal rank everywhere wastes budget.'
+      because: 'importance differs across modules and layers (in the paper, feed-forward and top layers mattered more), so some matrices get more rank than they use and others too little.'
+    - claim: 'AdaLoRA mimics SVD instead of computing it.'
+      because: 'an exact SVD costs $O(\min(d_1,d_2)\,d_1d_2)$ per matrix, too much to repeat for hundreds of matrices during training. $P\Lambda Q$ plus an orthogonality penalty is nearly free.'
+    - claim: 'Masking singular values beats pruning LoRA''s $BA$ pairs.'
+      because: 'a pruned pair is zeroed and never trains again, and $B$, $A$ aren''t orthogonal, so removing a pair changes the matrix more than dropping the smallest singular value and destabilises training.'
+    - claim: 'A masked triplet can come back.'
+      because: 'its vectors are kept, and $\lambda_i$ still gets a gradient even at zero. Its vectors get none while $\lambda_i = 0$.'
+    - claim: 'Gradient descent alone can''t do the allocation.'
+      because: 'it improves the active parameters on the current loss. It doesn''t compare components across matrices or enforce a total budget; that''s what the score and schedule do.'
+    - claim: 'The budget shrinks gradually rather than all at once.'
+      because: 'early importance estimates are noisy; a warm-up, a smooth cubic decrease and a fixed final phase keep training stable and let mistakes be corrected.'
+  numbers:
+    - { meaning: 'Initial budget vs target in the paper; PEFT defaults', value: '1.5×; init_r = 12 → target_r = 8' }
+    - { meaning: 'Smoothing constants β₁, β₂ (paper and PEFT)', value: '0.85, 0.85' }
+    - { meaning: 'Extra training time over LoRA reported in the paper', value: '≈ 11% (MNLI), ≈ 16% (SQuAD v2)' }
+    - { meaning: 'Change to a rank-8 update from dropping its weakest LoRA pair vs its smallest singular value (random 64×64)', value: '≈ 1.37× larger' }
+    - { meaning: 'Cost of one exact SVD of a $d_1\times d_2$ matrix', value: '$O(\min(d_1,d_2)\,d_1d_2)$' }
+  traps:
+    - '"AdaLoRA computes an SVD every step." It never computes one; $P\Lambda Q$ only looks like an SVD, kept near-orthogonal by a penalty.'
+    - '"Pruned components are deleted." Only the singular value is set to zero; the vectors stay and the value can return.'
+    - '"Masked triplets get no gradient at all." $\lambda_i$ still does; only its vectors get none while it''s zero.'
+    - '"AdaLoRA saves memory." It starts above the target rank, so training memory is at the initial budget, not the final one.'
+    - '"Plug it into the standard Trainer." You must call `update_and_allocate(step)` every step and set `total_step`.'
+  redraw: 'One update $P\Lambda Q$ drawn as $r$ triplets (column of $P$, $\lambda_i$, row of $Q$) with scores; mark which $\lambda$''s are masked. Below it, the budget curve: flat warm-up, cubic decrease, flat final phase.'
+references:
+  - title: Zhang et al. (2023). AdaLoRA — Adaptive Budget Allocation for Parameter-Efficient Fine-Tuning (ICLR 2023)
+    url: https://arxiv.org/abs/2303.10512
+  - title: Hugging Face PEFT — AdaLoRA reference (AdaLoraConfig)
+    url: https://huggingface.co/docs/peft/main/en/package_reference/adalora
+  - title: Singular value decomposition (Wikipedia)
+    url: https://en.wikipedia.org/wiki/Singular_value_decomposition
+  - title: Eckart–Young theorem (low-rank approximation, Wikipedia)
+    url: https://en.wikipedia.org/wiki/Low-rank_approximation
+practice:
+  recall:
+    - q: What limitation of LoRA does AdaLoRA address?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** LoRA gives every adapted matrix the same rank, ignoring that some matrices matter much more for the task than others.
+
+        **Consequence.** Unimportant matrices waste budget (and can overfit), important ones are starved.
+
+        **AdaLoRA's fix.** Allocate the total rank budget across matrices by importance, adjusting it during training.
+    - q: How does AdaLoRA parameterise the update, and why that form?
+      type: concept
+      level: 2
+      a: |
+        **Answer.** $\Delta = P\Lambda Q$: $P$ and $Q$ play the role of left and right singular vectors, $\Lambda$ is diagonal with the "singular values". $\Lambda$ starts at zero and $P$, $Q$ random, so $\Delta = 0$ at the start.
+
+        **Why.** Each rank-1 piece (triplet $\lambda_i$, $P_{*i}$, $Q_{i*}$) is a separate unit, so rank can be cut by zeroing one $\lambda_i$, just like truncating an SVD.
+
+        **Orthogonality.** A penalty $\lVert P^\top P - I\rVert_F^2 + \lVert QQ^\top - I\rVert_F^2$ keeps the triplets independent, so dropping one changes the matrix as little as possible.
+    - q: Why not compute a real SVD of each update and truncate it?
+      type: why
+      level: 2
+      a: |
+        **Answer.** Cost. An exact SVD of a $d_1\times d_2$ matrix costs $O(\min(d_1,d_2)\,d_1d_2)$. Doing that for hundreds of large matrices, repeatedly during training, is prohibitive.
+
+        **AdaLoRA instead.** Learns $P\Lambda Q$ directly and only *encourages* orthogonality, which costs almost nothing.
+    - q: Why does AdaLoRA mask singular values instead of pruning LoRA's $BA$ pairs (or individual elements of $A$ and $B$)?
+      type: why
+      level: 2
+      a: |
+        **Answer.** Triplets are a meaningful, separable unit; pairs and elements aren't.
+
+        **Reason 1: recovery.** A pruned $BA$ pair is zeroed and never trains again. AdaLoRA only zeroes $\lambda_i$ and keeps the vectors, so a component dropped by mistake can come back.
+
+        **Reason 2: stability.** $B$ and $A$ aren't orthogonal, so pairs overlap. Removing one changes the matrix more than dropping the smallest singular value (about 1.37× more in a random rank-8 test), which disrupts training at every allocation step. The paper's ablation confirms structured pruning of LoRA does worse.
+
+        **Elements.** Pruning arbitrary entries doesn't reduce rank in a controlled way at all.
+    - q: How does AdaLoRA measure the importance of a single parameter?
+      type: concept
+      level: 2
+      a: |
+        **Sensitivity.** $I(w) = \lvert w\,\nabla_w\mathcal L\rvert$: a first-order estimate of how much the loss would change if $w$ were set to zero.
+
+        **Smoothing.** Mini-batch sensitivities are noisy, so take a moving average: $\bar I^{(t)} = \beta_1\bar I^{(t-1)} + (1-\beta_1)I^{(t)}$.
+
+        **Uncertainty.** $\bar U^{(t)} = \beta_2\bar U^{(t-1)} + (1-\beta_2)\lvert I^{(t)} - \bar I^{(t)}\rvert$, how much the sensitivity fluctuates.
+
+        **Score.** $s = \bar I\cdot\bar U$. The paper and PEFT use $\beta_1 = \beta_2 = 0.85$.
+    - q: How is a whole triplet's importance computed?
+      type: concept
+      level: 2
+      a: |
+        **Formula.** $S_{k,i} = s(\lambda_{k,i}) + \frac1{d_1}\sum_j s(P_{k,ji}) + \frac1{d_2}\sum_j s(Q_{k,ij})$.
+
+        **Why averages.** A triplet is kept or dropped as a group, so every entry's contribution counts, but the vector terms are averaged so the score doesn't grow just because a matrix is bigger.
+    - q: If a singular value is masked to zero, do its $P$ and $Q$ vectors still receive gradients?
+      type: trap
+      level: 3
+      a: |
+        **Forward.** That rank-1 component $\lambda_i P_{*i}Q_{i*}$ contributes nothing.
+
+        **Backward.** Its vectors get **zero** gradient through it (each is multiplied by $\lambda_i = 0$). But $\lambda_i$ itself gets a **non-zero** gradient: $\partial\mathcal L/\partial\lambda_i = P_{*i}^\top G\,Q_{i*}^\top$, which doesn't involve $\lambda_i$.
+
+        **So.** The vectors are frozen in place but kept, and the singular value can move away from zero again; if the component's score climbs back into the top budget, it returns.
+    - q: If a zero singular value still gets a gradient, why does AdaLoRA need an explicit allocation mechanism at all?
+      type: why
+      level: 3
+      a: |
+        **Answer.** Gradient descent answers "how should the active parameters change to lower the current loss?" It doesn't answer "which components, across all matrices, deserve a limited budget?"
+
+        **Allocation does three things gradient descent doesn't:** compares components globally across matrices, enforces a total budget, and uses smoothed importance rather than one step's gradient.
+    - q: How does AdaLoRA change its rank budget over training, rather than pruning all at once?
+      type: concept
+      level: 2
+      a: |
+        **Three phases.**
+
+        1. **Warm-up** ($t_i$ steps): keep the initial budget $b(0)$, about 1.5× the target, so importance scores can settle.
+        2. **Cubic decrease:** $b(t) = b(T) + (b(0)-b(T))\big(1 - \tfrac{t - t_i}{T - t_i - t_f}\big)^3$. It falls fastest early and flattens as it nears the target.
+        3. **Final phase** ($t_f$ steps): budget fixed at $b(T)$ and the allocation frozen, so the model fine-tunes with a stable structure.
+
+        **At each allocation step** (every step or every $\Delta T$ steps), only the top-$b(t)$ triplets across all matrices keep their $\lambda$; the rest are set to zero.
+
+        **Why gradual.** Early scores are noisy; shrinking slowly gives mistakes a chance to be corrected and avoids sudden jumps in the model.
+    - q: Where did AdaLoRA put more rank, and what were its results?
+      type: concept
+      level: 2
+      a: |
+        **Allocation.** It consistently gave more budget to the **feed-forward** matrices and the **top layers**, matching the paper's earlier finding that those matter more than attention and bottom layers for fine-tuning.
+
+        **Results.** On DeBERTaV3-base (GLUE, SQuAD) and BART-large (summarisation), it beat LoRA and other baselines, with the largest gains at **small budgets**: for example, +1.2 F1 on SQuAD 2.0 with under 0.1% trainable parameters.
+    - q: What does AdaLoRA cost compared with LoRA?
+      type: compare
+      level: 2
+      a: |
+        **Training time.** Importance scores for every entry, the orthogonality penalty and the allocation step: about 11% more on MNLI and 16% on SQuAD v2 in the paper.
+
+        **Memory.** Training starts at the initial budget (about 1.5× the target rank), so it's set by $b(0)$, not $b(T)$.
+
+        **Engineering.** A custom loop that calls the allocator every step, plus more hyperparameters.
+
+        **Inference.** None once merged: $P\Lambda Q$ is a fixed matrix added to $W_0$.
+    - q: What are AdaLoRA's limitations?
+      type: concept
+      level: 1
+      a: |
+        - More hyperparameters: initial and target rank, warm-up, final phase, allocation interval, $\beta_1$, $\beta_2$, penalty weight, total steps.
+        - Slower training and a custom training loop.
+        - Training memory is at the initial, larger budget.
+        - Orthogonality is only encouraged, so triplets aren't perfectly independent.
+        - Uneven ranks across matrices complicate batched multi-adapter serving.
+        - Benefits are largest at small budgets; with a generous rank, plain LoRA is often enough.
+  grill:
+    - q: 'Budget schedule: $b(0) = 1152$, $b(T) = 768$, $T = 10{,}000$, $t_i = 1000$, $t_f = 2000$. What is the budget at step 3,000?'
+      type: calculate
+      level: 3
+      a: |
+        **Progress.** $(t - t_i)/(T - t_i - t_f) = 2000/7000 = 0.286$.
+
+        **Budget.** $768 + 384\times(1 - 0.286)^3 = 768 + 384\times0.364 \approx$ **908** singular values.
+
+        **Shape.** It has already dropped from 1152 to 908 (64% of the way) after only 29% of the decrease phase: the cubic falls fast early, then flattens.
+    - q: Your model must fit a tiny adapter budget, and LoRA at rank 2 underperforms. Would you try AdaLoRA? What would you watch?
+      type: scenario
+      level: 3
+      a: |
+        **Yes:** small budgets are where AdaLoRA helped most, because putting the scarce rank into the matrices that matter is worth more when there's little of it.
+
+        **Setup.** Start at about 1.5× the target average rank, give it a warm-up and a final phase, set `total_step` correctly, and call `update_and_allocate` every step.
+
+        **Watch.** Training time (+11–16%), memory at the initial budget, and whether the learned allocation looks plausible (more in feed-forward and top layers). Compare with plain LoRA on all linear layers at the same final parameter count.
+    - q: You need to serve 50 customer adapters on one base with batched multi-adapter inference. AdaLoRA or LoRA?
+      type: scenario
+      level: 3
+      a: |
+        **Usually LoRA** (or rsLoRA/DoRA) at a fixed rank.
+
+        **Why.** AdaLoRA produces different ranks in different matrices, and different allocations per customer. Batched multi-adapter kernels work best when adapters share shapes. You could merge each adapter, but then you lose the shared base.
+
+        **Alternative.** Use AdaLoRA once to learn where rank matters, then train the customers' adapters with plain LoRA using that per-module rank pattern.
+  runit:
+    - prompt: "Rank-8 update B·A with random (non-orthogonal) factors. On average over 200 trials, how much more does dropping the weakest B–A pair change the matrix than dropping its smallest singular value?"
+      code: |
+        import numpy as np
+        d, r, ratios = 64, 8, []
+        for seed in range(200):
+            rng = np.random.default_rng(seed)
+            B, A = rng.standard_normal((d, r)), rng.standard_normal((r, d))
+            D = B @ A
+            i = np.argmin(np.linalg.norm(B, axis=0) * np.linalg.norm(A, axis=1))   # weakest pair
+            pair_err = np.linalg.norm(np.outer(B[:, i], A[i])) / np.linalg.norm(D)
+            S = np.linalg.svd(D, compute_uv=False)
+            svd_err = S[r - 1] / np.linalg.norm(D)                                # drop smallest singular value
+            ratios.append(pair_err / svd_err)
+        print(round(float(np.mean(ratios)), 2))
+      answer: 1.37
+      tolerance: 0.03
+      explain: "About 1.37×. Truncating the smallest singular value is the smallest possible rank-reducing change (Eckart–Young). LoRA's pairs overlap, so removing even the weakest one disturbs the matrix more, at every allocation step. That's one reason AdaLoRA uses an SVD-shaped update."
+    - prompt: "Δ = P·diag(λ)·Q with λ = [1.2, 0.8, 0, 0.5]. With a random upstream gradient, P's third column gets zero gradient. What gradient does the masked λ₃ itself get?"
+      code: |
+        import numpy as np
+        rng = np.random.default_rng(0)
+        d1, d2, r = 32, 24, 4
+        P, Q = rng.standard_normal((d1, r)), rng.standard_normal((r, d2))
+        lam = np.array([1.2, 0.8, 0.0, 0.5])
+        G = rng.standard_normal((d1, d2))          # dLoss/dDelta
+        gP = (G @ Q.T) * lam                       # dLoss/dP
+        gQ = lam[:, None] * (P.T @ G)              # dLoss/dQ
+        glam = np.einsum('ir,ij,rj->r', P, G, Q)   # dLoss/dlambda
+        print("grad P column 3 norm:", np.linalg.norm(gP[:, 2]), " grad Q row 3 norm:", np.linalg.norm(gQ[2]))
+        print(round(float(glam[2]), 2))
+      answer: 15.86
+      tolerance: 0.01
+      explain: "About 15.86, clearly non-zero, while P's column and Q's row for that triplet get exactly 0 (each is multiplied by λ₃ = 0). So the masked vectors are frozen but kept, and the singular value can move off zero: the component can return."
+  explain:
+    prompt: Explain AdaLoRA to an interviewer in a minute.
+    script: |
+      LoRA gives every weight matrix the same rank, but matrices differ a lot in how much they matter for a task. AdaLoRA spends a total rank budget where it helps, deciding during training.
+
+      It writes each update like an SVD, P times a diagonal Lambda times Q, with a penalty that keeps P and Q close to orthonormal. Then each rank-one piece, a singular value with its two vectors, is a clean unit you can switch off by zeroing its singular value, without an expensive real SVD.
+
+      Each piece gets an importance score: the sensitivity, the size of weight times gradient, averaged over steps and multiplied by its uncertainty. The global budget starts about one and a half times the target, holds during warm-up, shrinks along a cubic curve, then stays fixed for a final phase. At each step only the top pieces across all matrices keep their singular values; the rest are zeroed but their vectors are kept, so they can come back. In the paper it put more rank in feed-forward and top layers and helped most at small budgets, for about eleven to sixteen percent more training time and a custom training loop.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import FunctionPlot from '../../../../components/viz/FunctionPlot';
+
+## Before you start
+
+<Refresher title="SVD in one paragraph">
+Any matrix can be written as $\Delta = U\Sigma V^\top = \sum_i \sigma_i u_i v_i^\top$: a sum of rank-1 pieces, each a **singular value** $\sigma_i \ge 0$ times an outer product of two unit vectors. The vectors in $U$ are orthonormal, and so are those in $V$, so the pieces don't overlap. Dropping the pieces with the smallest $\sigma_i$ gives the best possible lower-rank approximation (the Eckart–Young theorem). That's why "zero a singular value" is the cleanest way to cut rank.
+</Refresher>
+
+<Refresher title="LoRA's rank in one paragraph">
+[LoRA](/fine-tuning/peft/lora/) learns $\Delta W = BA$ with a fixed rank $r$ for every adapted matrix. Its [rank section](/fine-tuning/peft/lora/#choosing-the-rank) shows small ranks often suffice, but the same $r$ is used for the query projection in layer 1 and the feed-forward layer in layer 24, whether they need it or not.
+</Refresher>
+
+## The problem: the same rank everywhere
+
+LoRA fixes the rank $r$ of every update in advance and makes it **identical across all matrices**. But how much a weight matrix matters for a task **varies a lot across modules and layers**. Before proposing AdaLoRA, its authors fine-tuned DeBERTaV3 with LoRA on only some matrices and found:
+
+- adapting the **feed-forward** matrices helped more than adapting **attention**;
+- matrices in the **top layers** mattered more than those in the **bottom layers**.
+
+With equal rank, unimportant matrices get budget they don't use (and can overfit with it), and important ones are starved. The question AdaLoRA asks: **how can we allocate a fixed parameter budget across matrices according to their importance?**
+
+Its answer: adjust the **rank** of each update during training. Important matrices get high rank to capture fine-grained, task-specific information; unimportant ones are pruned to low rank to save budget and avoid overfitting.
+
+<Checkpoint q="What does LoRA assume about rank that AdaLoRA drops?">
+That every adapted matrix should get the same rank. Importance differs across modules (feed-forward vs attention) and layers (top vs bottom), so AdaLoRA lets each matrix's rank differ, decided during training.
+</Checkpoint>
+
+## Controlling rank: the SVD idea, without the SVD
+
+The standard way to control a matrix's rank is to compute its SVD and drop the smallest singular values. That gives explicit control over rank and changes the matrix as little as possible.
+
+**But it's too expensive here.** One exact SVD of a $d_1\times d_2$ matrix costs $O(\min(d_1,d_2)\,d_1d_2)$. Fine-tuning would need it for hundreds of large matrices, again and again.
+
+**AdaLoRA mimics the SVD instead.** It writes each update as
+
+$$
+W = W_0 + P\Lambda Q,\qquad P\in\mathbb R^{d_1\times r},\quad \Lambda = \mathrm{diag}(\lambda_1,\ldots,\lambda_r),\quad Q\in\mathbb R^{r\times d_2}
+$$
+
+- $P$ and $Q$ play the role of the left and right singular vectors;
+- $\Lambda$ holds the "singular values";
+- **initialisation:** $\Lambda = 0$, $P$ and $Q$ random Gaussian, so $\Delta = 0$ and training starts from the pretrained model (the same idea as LoRA's $B = 0$).
+
+Split the update into **triplets**, $\mathcal G_i = \{P_{*i},\ \lambda_i,\ Q_{i*}\}$: the $i$-th column of $P$, the $i$-th singular value, the $i$-th row of $Q$. The update is the sum of its triplets:
+
+$$
+P\Lambda Q = \sum_{i=1}^{r}\lambda_i\,P_{*i}\,Q_{i*}
+$$
+
+To cut the rank by one, set one $\lambda_i$ to zero. No SVD needed.
+
+### Keeping it SVD-like: the orthogonality penalty
+
+A real SVD has orthonormal singular vectors. To keep $P$ and $Q$ close to that, AdaLoRA adds a penalty:
+
+$$
+R(P,Q) = \lVert P^\top P - I\rVert_F^2 + \lVert QQ^\top - I\rVert_F^2
+$$
+
+and trains on
+
+$$
+\mathcal L(P,\Lambda,Q) = C(P,\Lambda,Q) + \gamma\sum_{k=1}^{n} R(P_k, Q_k)
+$$
+
+where $C$ is the task loss, $n$ the number of adapted matrices and $\gamma > 0$ the penalty weight. Near-orthogonal triplets don't overlap, so dropping one changes the matrix as little as possible.
+
+<Callout variant="misconception" title="“AdaLoRA computes SVDs during training”">
+It never computes one. $P\Lambda Q$ only has the *shape* of an SVD; the orthogonality is encouraged by a penalty, not enforced. That's the whole point: SVD-like control at almost no cost.
+</Callout>
+
+<Checkpoint q="What is a triplet, and how does AdaLoRA reduce a matrix's rank by one?">
+A triplet is the $i$-th column of $P$, the singular value $\lambda_i$ and the $i$-th row of $Q$: one rank-1 piece $\lambda_iP_{*i}Q_{i*}$. Setting $\lambda_i=0$ removes that piece, lowering the rank by one.
+</Checkpoint>
+
+## Why not just prune LoRA's pairs?
+
+You could control rank in plain LoRA by pruning **pairs** (a column of $B$ with the matching row of $A$). The paper names two problems:
+
+1. **No way back.** A pruned pair has all its entries zeroed and is no longer trained, so it can hardly be reactivated. AdaLoRA only masks the **singular value**; the vectors are kept, so a triplet dropped by mistake can recover.
+2. **Bigger jolts.** $B$ and $A$ aren't orthogonal, so pairs overlap. Removing one changes the matrix more than truncating the smallest singular value. In a random rank-8 test, dropping the weakest pair changed the matrix about **1.37×** as much as dropping the smallest singular value (Run-it in Practice). Repeated at every allocation step, those jolts destabilise training and can hurt generalisation. The paper's ablation, structured pruning of LoRA vs AdaLoRA, confirms it.
+
+Pruning individual entries of $A$ or $B$ is worse still: it doesn't reduce rank in any controlled way.
+
+<Callout variant="insight" title="The right unit to prune">
+Triplets are separable rank-1 pieces whose singular value says how much each contributes. That makes "switch off the least important piece" both meaningful and gentle. LoRA's pairs and individual entries have neither property.
+</Callout>
+
+<Checkpoint q="Give two reasons AdaLoRA masks singular values instead of pruning LoRA's B–A pairs.">
+(1) A pruned pair is zeroed and stops training, so it can't come back; a masked triplet keeps its vectors and can return. (2) LoRA's pairs aren't orthogonal, so removing one changes the matrix more than dropping the smallest singular value, which destabilises training.
+</Checkpoint>
+
+## Scoring importance
+
+Which triplets deserve the budget? Triplets are kept or dropped as a group, so the score must combine every entry's contribution.
+
+### Step 1: the sensitivity of one entry
+
+$$
+I(w_{ij}) = \big|\,w_{ij}\,\nabla_{w_{ij}}\mathcal L\,\big|
+$$
+
+A first-order estimate of **how much the loss would change if this entry were set to zero**: large weight × large gradient means removing it would hurt.
+
+### Step 2: smooth it, and measure how noisy it is
+
+Sensitivity from one mini-batch is noisy. AdaLoRA keeps two moving averages per entry:
+
+$$
+\bar I^{(t)} = \beta_1\,\bar I^{(t-1)} + (1-\beta_1)\,I^{(t)}
+\qquad
+\bar U^{(t)} = \beta_2\,\bar U^{(t-1)} + (1-\beta_2)\,\big|I^{(t)} - \bar I^{(t)}\big|
+$$
+
+- $\bar I$: the **smoothed sensitivity**;
+- $\bar U$: the **uncertainty**, how much the sensitivity jumps around;
+- the paper and PEFT use $\beta_1 = \beta_2 = 0.85$.
+
+The entry's score is their product:
+
+$$
+s^{(t)}(w_{ij}) = \bar I^{(t)}(w_{ij})\cdot\bar U^{(t)}(w_{ij})
+$$
+
+### Step 3: the triplet's score
+
+$$
+S_{k,i} = s(\lambda_{k,i}) + \frac{1}{d_1}\sum_{j=1}^{d_1}s(P_{k,ji}) + \frac{1}{d_2}\sum_{j=1}^{d_2}s(Q_{k,ij})
+$$
+
+for triplet $i$ of matrix $k$. The vector terms are **averaged**, so the score doesn't grow just because a matrix has more rows or columns. Scores are comparable across all matrices, which is what a global budget needs.
+
+<Checkpoint q="What does the sensitivity $\lvert w\nabla_w\mathcal L\rvert$ estimate, and why does AdaLoRA smooth it?">
+How much the loss would change if $w$ were set to zero (a first-order estimate). A single mini-batch gives a noisy value, so AdaLoRA keeps a moving average $\bar I$ and also tracks its fluctuation $\bar U$; the score is $\bar I\cdot\bar U$.
+</Checkpoint>
+
+## Allocating the budget
+
+### One step
+
+1. Take an ordinary gradient step on everything, including $\Lambda$: $\tilde\Lambda_k = \Lambda_k - \eta\nabla_{\Lambda_k}\mathcal L$.
+2. **Mask:** keep $\tilde\lambda_{k,i}$ only if its triplet's score $S_{k,i}$ is in the **top $b(t)$ across all matrices**; set the rest to zero.
+
+$P$ and $Q$ are never masked, only the singular values. The budget $b(t)$ is the **total number of active singular values** across all adapted matrices, so one matrix can gain rank while another loses it.
+
+### What happens to a masked triplet's gradients?
+
+Think about the forward and backward passes separately. With $\lambda_i = 0$:
+
+- **forward:** the piece $\lambda_iP_{*i}Q_{i*}$ contributes nothing;
+- **backward, vectors:** $P_{*i}$ and $Q_{i*}$ get **zero** gradient, because every path to them goes through $\lambda_i = 0$;
+- **backward, the singular value:** $\partial\mathcal L/\partial\lambda_i = P_{*i}^\top\,G\,Q_{i*}^\top$ (with $G$ the gradient of the loss with respect to the update) doesn't involve $\lambda_i$, so it's generally **non-zero**.
+
+So a masked triplet's vectors are **frozen but preserved**, and its singular value can move away from zero. If its score climbs back into the top $b(t)$, the triplet returns. That's what "preserves the possibility of future recovery" means.
+
+### Then why not let gradient descent decide?
+
+If $\lambda_i$ gets a gradient anyway, why the scoring and masking? Because they answer different questions:
+
+- **gradient descent:** how should the *active* parameters change to lower the current loss?
+- **allocation:** *which* components, across all matrices, deserve a limited budget?
+
+Gradient descent doesn't compare components globally, doesn't enforce a total budget, and reacts to one step's gradient rather than smoothed importance.
+
+<Callout variant="trap" title="“Masked components get no gradient”">
+Only half true. The masked triplet's **vectors** get none while $\lambda_i = 0$; the **singular value** still does. Say both halves: that's the precise answer.
+</Callout>
+
+<Checkpoint q="If $\lambda_i$ is masked to zero, which of $P_{*i}$, $Q_{i*}$, $\lambda_i$ get gradients, and why?">
+$P_{*i}$ and $Q_{i*}$ get zero gradient, since their only path to the loss is multiplied by $\lambda_i=0$. $\lambda_i$ gets $P_{*i}^\top GQ_{i*}^\top$, which doesn't depend on $\lambda_i$, so it is generally non-zero and the triplet can return.
+</Checkpoint>
+
+## The budget schedule: shrink gradually
+
+Pruning everything at once, early, would act on unreliable scores. AdaLoRA instead starts with **more** budget than the target and **shrinks it gradually**:
+
+1. **Warm-up** ($0 \le t < t_i$): budget fixed at $b(0)$, about **1.5×** the target $b(T)$. Scores settle while every triplet is active.
+2. **Cubic decrease** ($t_i \le t < T - t_f$):
+
+$$
+b(t) = b(T) + \big(b(0) - b(T)\big)\left(1 - \frac{t - t_i}{T - t_i - t_f}\right)^3
+$$
+
+3. **Final phase** ($T - t_f \le t \le T$): budget fixed at $b(T)$ and the **allocation frozen**; the model fine-tunes with a stable structure.
+
+<Redraw>
+<FunctionPlot
+	client:visible
+	title="Total budget during training (b(0) = 1152, b(T) = 768, T = 10,000, warm-up 1,000, final 2,000)"
+	x={[0, 10000]}
+	y={[700, 1200]}
+	xLabel="training step"
+	yLabel="active singular values"
+	curves={[
+		{ label: 'b(t)', expr: 'x < 1000 ? 1152 : (x >= 8000 ? 768 : 768 + 384 * (1 - (x - 1000) / 7000) ** 3)' },
+	]}
+	caption="Flat warm-up, a cubic fall that is steep early and flattens near the target, then a flat final phase with the allocation frozen."
+/>
+</Redraw>
+
+**Why a cubic?** It removes budget fastest early, while there's plenty to spare and the least important triplets are obvious, then slows as it approaches the target, where decisions are closer calls. Gradual shrinking improves training stability and final performance.
+
+**Example.** With the numbers above, at step 3,000 the progress is $2000/7000 = 0.286$ and the budget is $768 + 384\times(1-0.286)^3 \approx 908$. It's already 64% of the way down after 29% of the decrease phase.
+
+**How often?** The paper describes masking after each gradient step and, in its experiments, reallocating every $\Delta T$ steps (for example 100). PEFT's `deltaT` sets the interval (default 1).
+
+<Checkpoint q="Describe the three phases of AdaLoRA's budget schedule and why it shrinks gradually.">
+Warm-up at $b(0)\approx1.5\,b(T)$ so scores can settle; a cubic decrease to $b(T)$, fast at first and flattening near the target; a final phase at $b(T)$ with the allocation frozen. Gradual shrinking avoids acting on noisy early scores and avoids sudden jumps in the model, which keeps training stable.
+</Checkpoint>
+
+## The whole procedure
+
+<Mermaid
+	client:visible
+	caption="One AdaLoRA training step."
+	chart={`flowchart LR
+    F["forward + backward<br/>task loss + γ·orthogonality penalty"] --> U["gradient step on P, Λ, Q"]
+    U --> S["update scores per entry:<br/>sensitivity → smoothed Ī, uncertainty Ū"]
+    S --> T["triplet scores S(k,i)"]
+    T --> B["budget b(t) from the schedule"]
+    B --> M["keep top-b(t) singular values<br/>across all matrices; zero the rest"]
+    M --> F`}
+/>
+
+## What it found, and what it costs
+
+**Where the rank went.** AdaLoRA consistently gave more budget to the **feed-forward** matrices and the **top layers**, matching the earlier finding.
+
+**Results.** On DeBERTaV3-base (GLUE, SQuAD v1 and v2) and BART-large (XSum, CNN/DailyMail summarisation), it beat LoRA and other parameter-efficient baselines, **especially at small budgets**. For example, with under 0.1% of the parameters trainable, it improved SQuAD 2.0 F1 by 1.2 points over the best baseline.
+
+**Costs:**
+
+- **Training time:** scoring every entry, the penalty and the allocation add about **11%** (MNLI) to **16%** (SQuAD v2) over LoRA in the paper.
+- **Training memory:** set by the **initial** budget (≈1.5× the target), not the final one.
+- **Engineering:** a training loop that calls the allocator every step, and more hyperparameters.
+- **Inference:** none once merged. After training the ranks are fixed and $W_0 + P\Lambda Q$ is one matrix, like [merged LoRA](/fine-tuning/peft/lora/#deploying-a-lora-model).
+
+## Using it
+
+```python
+from peft import AdaLoraConfig, get_peft_model
+
+config = AdaLoraConfig(
+    init_r=12, target_r=8,          # start ~1.5x the target average rank
+    tinit=200, tfinal=1000,         # warm-up steps; final steps with allocation frozen
+    deltaT=10,                      # steps between budget allocations
+    beta1=0.85, beta2=0.85,         # smoothing of sensitivity and uncertainty
+    orth_reg_weight=0.5,            # gamma: weight of the orthogonality penalty
+    total_step=num_training_steps,  # required: the schedule needs T
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(model, config)
+
+for step, batch in enumerate(loader):          # custom loop (or a Trainer callback)
+    loss = model(**batch).loss                 # includes the orthogonality penalty
+    loss.backward()
+    optimizer.step()
+    model.base_model.update_and_allocate(step) # scores + masking; must run every step
+    optimizer.zero_grad()
+```
+
+<Callout variant="trap" title="It doesn't work with a plain Trainer loop">
+`update_and_allocate(step)` must be called every step, after the backward pass and before gradients are cleared, and `total_step` must be set. Without them, the ranks never change and you're training an unusually parameterised LoRA.
+</Callout>
+
+## Limits
+
+- **More hyperparameters:** initial and target rank, warm-up, final phase, allocation interval, $\beta_1$, $\beta_2$, penalty weight, total steps.
+- **Slower training** and a **custom loop**.
+- **Training memory** at the initial, larger budget.
+- **Orthogonality is only encouraged**, so triplets aren't perfectly independent.
+- **Uneven ranks** across matrices (and per customer) complicate batched multi-adapter serving.
+- **Gains are largest at small budgets.** With a generous rank on all linear layers, plain LoRA is often enough.
+
+## When to use it
+
+- The adapter budget is **tight**, and you want it in the right places.
+- You don't know **where** rank matters for this model and task. Running AdaLoRA once also tells you, and you can reuse that pattern with plain LoRA.
+- **Not** when you need many same-shaped adapters for batched serving, can't change the training loop, or memory is the binding constraint (that's [QLoRA](/fine-tuning/peft/qlora/)'s job).
+
+## The whole idea in six lines
+
+1. **Problem:** LoRA gives every matrix the same rank, but importance varies across modules and layers.
+2. **Shape:** write each update as $P\Lambda Q$, kept near-orthogonal by a penalty: SVD-like pieces without computing an SVD.
+3. **Unit:** a triplet (singular value + its two vectors); switch it off by zeroing $\lambda_i$, keeping the vectors.
+4. **Score:** sensitivity $\lvert w\nabla w\rvert$, smoothed, times its uncertainty, averaged over the triplet.
+5. **Budget:** start ≈1.5× the target, warm up, shrink along a cubic, then freeze; keep the top-$b(t)$ triplets globally.
+6. **Result:** more rank in feed-forward and top layers, the biggest gains at small budgets, for ≈11–16% more training time.
+
+To compare AdaLoRA with the other variants, see [Choosing a LoRA variant](/fine-tuning/peft/choosing-lora-variant/).

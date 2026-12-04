@@ -6,6 +6,7 @@
 import RelatedTopics from './RelatedTopics.astro';
 import Backlinks from './Backlinks.astro';
 import Practice, { type PracticeCard } from './Practice';
+import RecallCard from './RecallCard.astro';
 import { getKnowledgeIndex } from '../data/notes';
 import { blockMarkup, inlineMarkup } from '../lib/inline-markup';
 
@@ -20,6 +21,8 @@ const cards: PracticeCard[] = items.map((it) => {
 		kind: it.kind,
 		promptHtml: blockMarkup(it.prompt),
 		answerHtml: blockMarkup(it.answer),
+		qtype: it.qtype ?? undefined,
+		level: it.level ?? undefined,
 	};
 	if (it.kind === 'runit') {
 		const r = raw?.runit.find((x) => it.prompt.startsWith(x.prompt));
@@ -40,19 +43,34 @@ const cards: PracticeCard[] = items.map((it) => {
 	return card;
 });
 
-const sources: string[] = entry.data.sources ?? [];
-const references = entry.data.references ?? [];
+const learn = entry.data.format === 'learn';
+// Q&A hub pages show their own questions inside the hub, not again below it.
+const hub = (entry.data.qna_hub_slugs ?? []).length > 0;
+const sources: string[] = learn ? [] : entry.data.sources ?? [];
+const references = (entry.data.references ?? []).filter((r: { url?: string }) => !learn || /^https?:/.test(r.url ?? ''));
 ---
 
-<h2 id="connections" class="extras-heading">Connections</h2>
-<RelatedTopics />
-<Backlinks />
+{
+	learn ? (
+		<RecallCard />
+	) : (
+		<>
+			<h2 id="connections" class="extras-heading">Connections</h2>
+			<RelatedTopics />
+			<Backlinks />
+		</>
+	)
+}
 
 {
-	cards.length > 0 && (
+	cards.length > 0 && !hub && (
 		<>
-			<h2 id="practice" class="extras-heading">Practice</h2>
-			<Practice client:visible cards={cards} />
+			<h2 id="practice" class="extras-heading" data-qr-keep={learn ? '' : undefined}>
+				Practice
+			</h2>
+			<div class="practice-wrap" data-qr-keep={learn ? '' : undefined}>
+				<Practice client:visible cards={cards} />
+			</div>
 		</>
 	)
 }
@@ -60,7 +78,7 @@ const references = entry.data.references ?? [];
 {
 	(sources.length > 0 || references.length > 0) && (
 		<>
-			<h2 id="sources" class="extras-heading">Sources</h2>
+			<h2 id="sources" class="extras-heading">{learn ? 'Resources' : 'Sources'}</h2>
 			<div class="sources-footer not-content">
 				{sources.length > 0 && (
 					<div>
@@ -81,7 +99,7 @@ const references = entry.data.references ?? [];
 							{references.map((r) => (
 								<li>
 									{r.url ? (
-										<a href={r.url} class="no-preview" rel="noopener">
+										<a href={r.url} class="no-preview" target="_blank" rel="noopener">
 											{r.title}
 										</a>
 									) : (

@@ -1,35 +1,58 @@
 ---
-title: PEFT Overview and Method Selection
-description: Why parameter-efficient fine-tuning exists (the memory wall and forgetting), the family of methods — adapters, prompt and prefix tuning, LoRA, QLoRA, DoRA, IA³, LoftQ — where each injects parameters, verified parameter counts for a 7B model, and a constraint-first way to choose.
+title: 'PEFT: Why It Exists and How to Choose'
+description: Why full fine-tuning needs 8× the memory of inference and erodes general skills, the idea behind parameter-efficient fine-tuning, the four places new parameters can go, what each method costs on a 7B model, and how to pick one from your constraints.
 tags: [fine-tuning, peft]
+format: learn
+sidebar:
+  order: 1
 level: intermediate
 prerequisites: [fine-tuning/foundations/full-fine-tuning, pretraining/systems/training-memory-budget]
-related: [fine-tuning/peft/lora, fine-tuning/peft/qlora, fine-tuning/peft/adapter-tuning, fine-tuning/peft/prompt-tuning, fine-tuning/peft/prefix-tuning, fine-tuning/peft/dora, fine-tuning/peft/ia3, fine-tuning/peft/loftq, inference/serving/multi-lora-serving]
+related: [fine-tuning/peft/lora, fine-tuning/peft/adapters-prompt-prefix-tuning, fine-tuning/peft/choosing-lora-variant, inference/serving/multi-lora-serving]
 created: 2026-12-02
-last_reviewed: 2026-12-02
+last_reviewed: 2026-12-04
 review_interval_days: 21
-tldr:
-  - "**PEFT** = freeze the pretrained weights, train a small number of new parameters. Optimizer state and gradients exist only for those, so memory drops from ~16 bytes/param to ~2 bytes/param (frozen BF16) + a little."
-  - "Methods differ in *where* the parameters go: inserted layers (adapters), learned input tokens (prompt tuning), learned K/V per layer (prefix tuning), low-rank weight updates (LoRA → QLoRA, DoRA, LoftQ), per-channel scaling vectors (IA³)."
-  - "7B (LLaMA shapes), verified: LoRA r=16 on q,v = **8.4M**; on q,k,v,o = 16.8M; IA³ ≈ 614K; prefix (10 tokens) ≈ 2.6M; prompt (20 tokens) ≈ 82K."
-  - "LoRA is the default: tunable capacity, mergeable (no inference cost), well supported. QLoRA when the BF16 base does not fit; DoRA for a small quality bump; IA³/low rank for tiny data."
-  - "Many tasks on one base → **multi-LoRA serving** (vLLM, S-LoRA, LoRAX), now preferred over classic adapters."
 key_formulas:
+  - label: Training memory, full fine-tuning vs PEFT (mixed-precision Adam, before activations)
+    tex: 'M_{\text{full}}\approx16N,\qquad M_{\text{PEFT}}\approx b\,N_{\text{frozen}}+16\,N_{\text{train}}'
+    symbols:
+      - { s: 'N', m: 'number of model parameters' }
+      - { s: 'b', m: 'bytes per frozen weight: 2 in BF16, about 0.5 in 4-bit' }
+      - { s: 'N_{\text{train}}', m: 'new trainable parameters, usually well under 1% of $N$' }
   - label: LoRA parameters per adapted matrix
     tex: 'r\,(d_{\text{in}}+d_{\text{out}})'
-  - label: Trainable state memory (mixed-precision Adam)
-    tex: 'M\approx2N_{\text{frozen}}+16N_{\text{trainable}}\ \text{bytes}'
-quick_gotchas:
-  - "PEFT reduces optimizer and gradient memory, not activation memory; long sequences can still OOM."
-  - "Quality percentages vs full fine-tuning circulate widely but are task-dependent and mostly unsourced."
-coverage:
-  covered: [definition, motivation, tradeoffs, cost, interview]
-  added: [math, visual, code, production]
-  thin: [failure-modes]
-sources:
-  - Fine_Tuning/3_PEFT_Methods/Lesson_3_1.md § Memory Math, § Ideal Solution, § How Much Do PEFT Methods Save, § Landscape
-  - Fine_Tuning/3_PEFT_Methods/Lesson_3_7.md (all)
-  - LLM_Training/Chapter_07/lesson_06.md § 1, § 5
+    symbols:
+      - { s: 'r', m: 'LoRA rank' }
+      - { s: 'd_{\text{in}}, d_{\text{out}}', m: 'input and output size of the matrix' }
+recall:
+  answer: |
+    Full fine-tuning has two problems. **Memory:** every trainable parameter carries its BF16 weight, an FP32 master copy, a gradient and two Adam moments, about 16 bytes, so a 7B model that runs in 14 GB needs about 112 GB to train, before activations. **Forgetting:** updating every weight on narrow data overwrites general skills, and you only notice if you test outside the task.
+
+    PEFT freezes the pretrained weights and trains a small number of new parameters. The 16 bytes apply only to those; frozen weights cost 2 bytes (or about 0.5 in 4-bit). The methods differ in where the new parameters go: the input (prompt tuning), keys and values at every layer (prefix tuning), new layers (adapters), or a low-rank update to existing weights (LoRA and its variants). Only weight-update methods can be merged back, so only they cost nothing extra at inference.
+
+    LoRA is the default. Choose from the constraint that binds first: if the base doesn't fit, QLoRA; for many tasks on one base, unmerged LoRA adapters with multi-LoRA serving; for tiny data, low rank; for a remaining quality gap, a LoRA variant.
+  chains:
+    - claim: 'Training a 7B model needs about 8× the memory of running it.'
+      because: 'Adam keeps an FP32 master copy and two FP32 moments, plus a gradient, for every trainable weight: 16 bytes instead of 2.'
+    - claim: 'PEFT cuts memory far more than it cuts parameters.'
+      because: 'the 14 extra bytes per parameter exist only for trainable weights; frozen ones need just their own storage.'
+    - claim: 'PEFT reduces forgetting.'
+      because: 'the pretrained weights never change; the task lives in a small add-on that starts at "no change".'
+    - claim: 'Only weight-update methods (LoRA family) have zero inference cost.'
+      because: 'a linear update folds into the matrix ($W+BA$); new layers or extra tokens still have to run.'
+    - claim: 'PEFT does not fix activation memory.'
+      because: 'activations scale with batch × sequence length whatever is frozen; use gradient checkpointing.'
+  numbers:
+    - { meaning: 'Bytes per trainable parameter (BF16 weight + FP32 master + BF16 gradient + 2 FP32 Adam moments)', value: '16 → 7B: 112 GB' }
+    - { meaning: 'LoRA r = 16 on q and v, LLaMA-2-7B', value: '8,388,608 parameters (0.12%), about 134 MB of training state' }
+    - { meaning: 'Adapters (b = 64), prefix (10 tokens), prompt (20 tokens) on 7B', value: '33.8M (2 per block) · 2.6M · 81,920' }
+    - { meaning: 'LLaMA-2-70B in BF16 vs NF4', value: 'about 138 GB vs 35–40 GB' }
+  traps:
+    - '"Fine-tuning is expensive because the model is big." The model is 14 GB; the optimizer state makes it 112 GB.'
+    - 'Counting gradients in FP32 (18 bytes) and still writing 112 GB: 18 × 7B is 126 GB.'
+    - '"PEFT means no out-of-memory errors." Activations still grow with batch and sequence length.'
+    - '"Use classic adapters to serve many tasks." Unmerged LoRA adapters with multi-LoRA serving do this without extra layers.'
+    - 'Quoting "LoRA reaches 95% of full fine-tuning" as a fact: these percentages are task-dependent and mostly unsourced.'
+  redraw: 'The full fine-tuning memory stack for a 7B model (five rows, 14 + 28 + 14 + 28 + 28 GB), then the same stack with PEFT, then a frozen model with four arrows showing where each PEFT family adds parameters.'
 references:
   - title: Houlsby et al. (2019). Parameter-Efficient Transfer Learning for NLP
     url: https://arxiv.org/abs/1902.00751
@@ -37,23 +60,123 @@ references:
     url: https://arxiv.org/abs/2106.09685
   - title: Lialin et al. (2023). Scaling Down to Scale Up — A Guide to Parameter-Efficient Fine-Tuning
     url: https://arxiv.org/abs/2303.15647
+  - title: Biderman et al. (2024). LoRA Learns Less and Forgets Less
+    url: https://arxiv.org/abs/2405.09673
+  - title: Rajbhandari et al. (2020). ZeRO — Memory Optimizations Toward Training Trillion Parameter Models
+    url: https://arxiv.org/abs/1910.02054
   - title: Hugging Face PEFT library
     url: https://huggingface.co/docs/peft
 practice:
   recall:
-    - q: Why does PEFT save so much memory?
-      a: "Training memory is dominated by per-trainable-parameter state: gradients, FP32 master weights and two Adam moments (~14 bytes on top of the 2-byte BF16 weight). Freezing the base removes all of that for 99%+ of parameters; frozen weights need only their 2 bytes (or ~0.5 with 4-bit)."
-    - q: Where does each PEFT family put its parameters?
-      a: "Adapters: small bottleneck MLPs inserted in each block. Prompt tuning: learned embeddings prepended to the input. Prefix tuning: learned key/value vectors at every layer. LoRA: a low-rank update BA added to existing weight matrices (QLoRA: on a 4-bit base; DoRA: plus magnitude; LoftQ: quantization-aware init). IA³: learned per-channel scaling vectors on activations."
-    - q: Which PEFT methods can be merged into the base weights?
-      a: "LoRA, DoRA (and QLoRA/LoftQ after dequantization) and IA³: their changes are linear in the weights, so W' = W + ΔW or W' = diag(l)W, with zero inference overhead. Adapters (extra sequential layers) and prompt/prefix tuning (extra tokens/KV) cannot be merged."
+    - q: Why is fine-tuning a 7B model so much more expensive than running it?
+      type: why
+      level: 1
+      a: |
+        **Answer.** Training stores about 16 bytes per parameter; inference stores 2.
+
+        **Why.** BF16 weights (2), an FP32 master copy for precise updates (4), gradients (2, or 4 in FP32), and Adam's two FP32 moments (4 + 4). Adam needs the moments to give every parameter its own adaptive step size.
+
+        **Example.** 7B × 16 = 112 GB before activations, against 14 GB to run: at least two 80 GB GPUs for full fine-tuning.
+
+        **Catch.** Don't say "because the model is large". The model is 14 GB; the optimizer makes it 8× bigger.
+    - q: What is catastrophic forgetting, and why does PEFT reduce it?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Fine-tuning on narrow data overwrites general patterns learned in pretraining, so the model gets worse at things it could do before.
+
+        **Why it happens.** Gradient descent only sees the fine-tuning loss; nothing protects the weights that encode general skills.
+
+        **Why PEFT helps.** The pretrained weights stay frozen and the new parameters start at "no change", so the base can't be overwritten.
+
+        **Catch.** It's uneven and easy to miss: the task metric looks good, and the regression shows up on tasks you didn't test. PEFT reduces forgetting, it doesn't remove it.
+    - q: Where does each PEFT family put its new parameters?
+      type: concept
+      level: 1
+      a: |
+        - **Prompt tuning:** trainable vectors prepended to the input embeddings.
+        - **Prefix tuning:** trainable key and value vectors in the attention of every layer.
+        - **Adapters:** small bottleneck layers inserted inside each block.
+        - **LoRA family:** a low-rank update $BA$ added to existing weight matrices (QLoRA: on a 4-bit base; DoRA: with a magnitude vector; LoftQ: with a quantization-aware start).
+        - **IA³:** per-channel scaling vectors on keys, values and the FFN.
+    - q: Which PEFT methods can be merged into the base weights, and why only those?
+      type: compare
+      level: 2
+      a: |
+        **Answer.** The LoRA family (and IA³): their change is linear in the weights, $W' = W + BA$ or $W' = \mathrm{diag}(l)W$.
+
+        **Why not the others.** Adapters add a sequential layer with a nonlinearity inside; no single matrix reproduces it. Prompt and prefix tuning add tokens or key/value entries, not a weight change.
+
+        **Consequence.** Merged methods cost nothing extra at inference; the others add latency or context on every request.
+
+        **Catch.** A QLoRA adapter merges into a 16-bit copy of the base, not into the 4-bit weights.
+    - q: How many trainable parameters is LoRA r = 16 on q and v of LLaMA-2-7B?
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** 8,388,608, about 0.12% of the model.
+
+        **How.** 32 layers × 2 matrices × $16\times(4096+4096)$.
+
+        **Memory.** × 16 bytes ≈ 134 MB of training state for the adapter, on top of the 13.5 GB frozen base and activations.
+
+        **Follow-up.** On q, k, v and o it doubles to 16.8M; on all linear layers about 40M.
   grill:
-    - q: You must serve 50 task-specific variants of one 7B model. Adapters?
-      a: "Today, usually multi-LoRA serving: keep one base in memory and batch requests for different LoRA adapters together (S-LoRA, Punica kernels, vLLM's LoRA support, LoRAX), with adapters paged in and out of GPU memory. It has no extra sequential layers, and LoRA has the best tooling and training support; classic bottleneck adapters add latency and are less widely supported in serving engines."
-    - q: 200 examples, 7B model. LoRA r=16 on all attention projections (16.8M params)?
-      a: "Risky: it can memorise 200 examples. Prefer a strong regulariser: LoRA r=4–8 on fewer modules with dropout, IA³ (~0.6M params), few epochs and early stopping. Even better, check whether prompting with a few examples already solves it."
+    - q: '"What PEFT method would you use to fine-tune a 70B model for a support chatbot, on one A100 80 GB, serving 500 requests a minute?"'
+      type: scenario
+      level: 3
+      a: |
+        **Constraint.** LLaMA-2-70B in BF16 is about 138 GB: it doesn't fit on 80 GB even before LoRA.
+
+        **Choice.** QLoRA: NF4 brings the base to about 35–40 GB, leaving room for adapters, activations and later the KV cache.
+
+        **Serving.** At that load, merge the adapter into a 16-bit copy and quantize for serving (or serve the 4-bit base with the adapter unmerged), so there's no adapter overhead per request.
+
+        **Check.** Evaluate against a 16-bit LoRA baseline on a smaller model or slice; if 4-bit hurts quality, try LoftQ or a larger GPU budget.
+
+        **Shape of the answer.** Constraint first, then the method, then the mechanism you'd be asked about next.
+    - q: You must serve 50 task-specific versions of one 7B model. What do you train, and how do you serve it?
+      type: scenario
+      level: 2
+      a: |
+        **Answer.** One LoRA adapter per task, kept unmerged, served with multi-LoRA serving.
+
+        **Why.** One base stays in GPU memory; requests for different adapters are batched in the same forward pass (S-LoRA, Punica kernels, vLLM, LoRAX), and adapters are paged between CPU and GPU.
+
+        **Why not classic adapters.** They'd work, but add sequential layers and latency, and have weaker support in serving engines.
+
+        **Catch.** Merging is for single-task deployments; merging 50 adapters would mean 50 full models.
+    - q: You have 200 labelled examples and a 7B model. Is LoRA r = 16 on all attention projections (16.8M parameters) a good start?
+      type: scenario
+      level: 2
+      a: |
+        **Answer.** Risky: 16.8M parameters can memorise 200 examples.
+
+        **Better.** First check whether a few-shot prompt already solves it. If not, LoRA at rank 4–8 on fewer modules with dropout, few epochs and early stopping on a held-out split.
+
+        **Alternative.** A tiny method such as IA³ (about 614K parameters) acts as a stronger regulariser.
+
+        **Check.** Watch validation loss from the first epoch; with this little data it turns up fast.
+    - q: '"PEFT solved my out-of-memory error at 512 tokens. At 8,192 tokens it''s back." Why?'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** PEFT removes optimizer and gradient memory for frozen weights, not activation memory.
+
+        **Why.** Activations kept for the backward pass scale with batch × sequence length (and attention more steeply without fused kernels), whatever is trainable.
+
+        **Fix.** Gradient checkpointing, a smaller micro-batch with gradient accumulation, and memory-efficient attention.
+    - q: An interviewer asks "Which PEFT method is best?" How do you answer?
+      type: scenario
+      level: 1
+      a: |
+        **Answer.** Not with a name. "Given [memory / latency / data size / number of tasks], I'd use [method] because [reason tied to that constraint]."
+
+        **Then.** Be ready for the mechanism of what you picked: LoRA (low-rank $BA$, $B=0$ start, merging), QLoRA (NF4, double quantization, paged optimizers), adapters (bottleneck + residual, can't merge).
+
+        **Default.** LoRA on all linear layers, unless a constraint rules it out.
   runit:
-    - prompt: "Trainable parameters for LoRA r=16 on q and v in a 7B LLaMA (32 layers, d=4096)."
+    - prompt: "Trainable parameters on LLaMA-2-7B (32 layers, d = 4096, FFN 11008) for each method. Print LoRA r = 16 on q and v."
       code: |
         L, d, d_ff = 32, 4096, 11008
         lora = lambda r, mats: L * mats * r * (d + d)
@@ -66,126 +189,144 @@ practice:
         print(lora(16, 2))
       answer: 8388608
       tolerance: 0
-      explain: "32 layers × 2 matrices × 16 × (4096 + 4096) = 8,388,608 ≈ 8.4M, about 0.12% of 6.7B. Adding k and o doubles it to 16.8M. My lesson's ~20M (0.3%) figure corresponds to more modules or a higher rank, not q,v at r=16."
-changelog:
-  - date: 2026-12-02
-    summary: Merged FT Lesson 3.1 (PEFT sections) and 3.7 with LT chapter 7 lesson 6 §1, §5; verified all 7B parameter counts; corrected the LoRA r=16 q,v count, the 18-byte/112 GB inconsistency, the 70B BF16 size and the adapter multi-task claim; flagged quality percentages.
-    sections: []
+      explain: "32 × 2 × 16 × (4096 + 4096) = 8,388,608, about 0.12% of 6.7B. Adding k and o doubles it. Prompt tuning is the smallest by far (81,920); two adapters per block are the largest here (33.8M)."
+  explain:
+    prompt: Explain why PEFT exists and how you'd choose a method, in under a minute.
+    script: |
+      Training a model costs far more memory than running it. With Adam in mixed precision, every trainable weight carries a 16-bit copy, a 32-bit master copy, a gradient and two moment estimates: about 16 bytes. So a 7B model that runs in 14 gigabytes needs over 100 to train. And updating every weight on narrow data makes the model forget general skills.
+
+      Parameter-efficient fine-tuning freezes the pretrained weights and trains a small number of new ones, so the expensive state exists only for those. Methods differ in where the new parameters go: the input, the attention keys and values, new layers, or a low-rank update to existing weights. Only the last, LoRA and its variants, merges back into the weights and costs nothing at inference, which is why LoRA is the default.
+
+      To choose, I start from the binding constraint: if the base doesn't fit, QLoRA; for many tasks on one base, separate LoRA adapters with multi-LoRA serving; for tiny data, low rank and strong regularisation; and for a remaining quality gap, a LoRA variant like DoRA.
+changelog: []
 ---
 
 import Callout from '../../../../components/Callout.astro';
-import Added from '../../../../components/Added.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
 import Mermaid from '../../../../components/viz/Mermaid';
 import Calculator from '../../../../components/viz/Calculator';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## Before you start
+
+<Refresher title="What Adam stores for each weight">
+Adam doesn't step with the raw gradient. It keeps two running averages per weight: $m$, the average gradient, and $v$, the average squared gradient. It divides one by the square root of the other, which gives every weight its own step size. That's why it trains transformers well, and why it needs two extra numbers per weight. SGD needs neither, but converges much worse on transformers. See the [training memory budget](/pretraining/systems/training-memory-budget/).
+</Refresher>
+
+<Refresher title="Catastrophic forgetting">
+When a model is trained on narrow data, the updates that improve that task can overwrite what it learned in pretraining: general reasoning, instruction following, facts. It's called [catastrophic forgetting](/fine-tuning/foundations/catastrophic-forgetting/). It's uneven and easy to miss, because you usually only evaluate the task you trained on.
+</Refresher>
 
 ## The problem
 
-[Full fine-tuning](/fine-tuning/foundations/full-fine-tuning/) has two problems. **Memory:** a 7B model that runs in 14 GB needs ~112 GB to train, because every trainable parameter carries gradients, FP32 master weights and two Adam moments. **Forgetting:** updating every weight on narrow data erodes general skills ([catastrophic forgetting](/fine-tuning/foundations/catastrophic-forgetting/)). Most teams have neither the GPUs nor the tolerance for either.
+You have a pretrained 7B model and a domain dataset. You start [full fine-tuning](/fine-tuning/foundations/full-fine-tuning/) and get an out-of-memory error: training needs about **112 GB** for a model that runs in **14 GB**. That 8× isn't a bug. It's what gradient-based training with Adam stores.
 
-## The key idea
-
-**Parameter-efficient fine-tuning (PEFT):** freeze all pretrained weights and train a small number of **new** parameters that capture the adaptation. The ideal method would leave the base untouched, train few parameters, and still get close to full fine-tuning quality.
-
-## How it works
-
-### Where the memory goes
-
-| Stored per parameter | Precision | Bytes | 7B total |
+| Stored per weight | Precision | Bytes | 7B total |
 | --- | --- | --- | --- |
-| Weights used in forward/backward | BF16 | 2 | 14 GB |
-| Master weights | FP32 | 4 | 28 GB |
-| Gradients | BF16 (FP32 in some setups) | 2 (4) | 14 (28) GB |
-| Adam first moment *m* | FP32 | 4 | 28 GB |
-| Adam second moment *v* | FP32 | 4 | 28 GB |
-| **Total** | | **16 (18)** | **112 (126) GB** |
+| Weights used in forward and backward | BF16 | 2 | 14 GB |
+| Master copy for the update | FP32 | 4 | 28 GB |
+| Gradients | BF16 | 2 | 14 GB |
+| Adam average gradient $m$ | FP32 | 4 | 28 GB |
+| Adam average squared gradient $v$ | FP32 | 4 | 28 GB |
+| **Total** | | **16** | **112 GB** |
 
-<Callout variant="corrected" title="18 bytes per parameter is 126 GB, not 112 GB" source="Arithmetic; Rajbhandari et al. (2020), ZeRO">
-My PEFT lesson's table lists FP32 gradients (2+4+4+4+4 = 18 bytes) but totals it as ~112 GB; 18 × 7B is 126 GB. The standard accounting keeps gradients in BF16 (16 bytes → 112 GB). Both conventions exist; just keep the arithmetic consistent. Activations come on top.
+One training step uses them in four moves:
+
+1. **Forward pass** with the BF16 weights, because 16-bit maths is fast.
+2. **Backward pass** produces the gradients.
+3. **Adam updates the FP32 master copy.** In 32 bits, tiny updates aren't rounded away.
+4. **Sync:** the master copy is cast back to BF16 for the next step.
+
+Activations for the backward pass come on top, and grow with batch size and sequence length.
+
+<Callout variant="trap" title="16 or 18 bytes: keep the arithmetic consistent">
+Some setups keep gradients in FP32, making 18 bytes per weight. That's 126 GB for 7B, not 112. Both conventions exist; 16 bytes (BF16 gradients) is the usual one. Just don't mix 18 bytes with 112 GB.
 </Callout>
 
-With PEFT, frozen weights need only their 2 bytes (BF16) or ~0.5 bytes (4-bit, [QLoRA](/fine-tuning/peft/qlora/)); the 16-byte state applies only to the trainable parameters.
+**The second problem is forgetting.** Even with enough GPUs, updating all 7B weights on customer-support chats pushes every weight towards that task. The model gets better at support and quietly worse at things you didn't test.
 
-### The family
+<Checkpoint q="A 7B model runs in 14 GB. Where do the other ~98 GB of training memory come from?">
+For every weight: an FP32 master copy (4 bytes, 28 GB), a gradient (2 bytes, 14 GB) and Adam's two FP32 moments (8 bytes, 56 GB). Activations come on top.
+</Checkpoint>
 
+## The idea
+
+An ideal method would:
+
+1. **leave the pretrained weights untouched**, so nothing can be forgotten;
+2. **train only a few new parameters**, so the expensive per-weight state stays small;
+3. **get close to full fine-tuning quality** anyway.
+
+That is **parameter-efficient fine-tuning (PEFT)**: freeze the base, train a small add-on that starts at "no change".
+
+The memory win is bigger than the parameter count suggests, because the 16 bytes apply only to trainable weights:
+
+$$
+M_{\text{full}}\approx16N\qquad\longrightarrow\qquad M_{\text{PEFT}}\approx b\,N_{\text{frozen}}+16\,N_{\text{train}}
+$$
+
+with $b = 2$ for a BF16 base, or about 0.5 for a 4-bit base ([QLoRA](/fine-tuning/peft/qlora/)). For 7B with LoRA, that's 13.5 GB frozen + 0.13 GB for the adapter, instead of 112 GB.
+
+<Callout variant="trap" title="PEFT doesn't shrink activations">
+Freezing weights removes their gradients and optimizer state, not the activations stored for the backward pass. Long sequences or big batches can still run out of memory. Use gradient checkpointing.
+</Callout>
+
+<Checkpoint q="Why does freezing 99.9% of the weights cut training memory by about 8×, not 1000×?">
+The frozen weights still have to be stored (2 bytes each in BF16, 14 GB for 7B). Only the extra 14 bytes per weight disappear. The floor is the model's own size, unless the base is also quantized.
+</Checkpoint>
+
+## Where the new parameters can go
+
+Every PEFT method answers one question: **where do the new parameters go?** There are four places.
+
+<Redraw>
 <Mermaid
 	client:visible
-	caption="Shared idea, different injection points. My LT chapter-7 diagram merged with the FT landscape."
-	chart={`flowchart TD
-    R["PEFT: freeze base, train a small adaptation"]
-    R --> A["Adapters<br/>bottleneck MLPs inserted in each block"]
-    R --> P["Prompt tuning<br/>learned input embeddings"]
-    R --> X["Prefix tuning<br/>learned K/V at every layer"]
-    R --> L["LoRA<br/>low-rank update BA added to W"]
-    R --> I["IA³<br/>learned per-channel scaling"]
-    L --> Q["QLoRA: LoRA on a 4-bit (NF4) base"]
-    L --> D["DoRA: magnitude + direction"]
-    L --> F["LoftQ: quantization-aware LoRA init"]`}
+	caption="One frozen transformer, four injection points. Green = trainable."
+	chart={`flowchart LR
+    IN["input tokens"] --> EMB["embeddings"] --> ATT["attention (K, V)"] --> BLK["block layers"] --> W["weight matrices"]
+    P["Prompt tuning: learned input vectors"] --> EMB
+    X["Prefix tuning: learned K, V at every layer"] --> ATT
+    A["Adapters: new small layers in each block"] --> BLK
+    L["LoRA family: low-rank update BA to W"] --> W
+    style P fill:#27ae60,color:#fff
+    style X fill:#27ae60,color:#fff
+    style A fill:#27ae60,color:#fff
+    style L fill:#27ae60,color:#fff`}
 />
+</Redraw>
 
-### Comparison (7B, LLaMA shapes)
+- **Change what the model sees.** [Prompt tuning](/fine-tuning/peft/adapters-prompt-prefix-tuning/#prompt-tuning) learns a few vectors prepended to the input. [Prefix tuning](/fine-tuning/peft/adapters-prompt-prefix-tuning/#prefix-tuning) learns extra keys and values that every layer's attention can look at.
+- **Add new computation.** [Adapters](/fine-tuning/peft/adapters-prompt-prefix-tuning/#adapters) insert a small bottleneck layer into each block.
+- **Change the weights themselves, cheaply.** [LoRA](/fine-tuning/peft/lora/) learns a low-rank update $BA$ to existing matrices. Its variants change the scale ([rsLoRA](/fine-tuning/peft/rslora/)), split length and direction ([DoRA](/fine-tuning/peft/dora/)), move rank around ([AdaLoRA](/fine-tuning/peft/adalora/)), store the base in 4 bits ([QLoRA](/fine-tuning/peft/qlora/)), or start from a quantization-aware point ([LoftQ](/fine-tuning/peft/loftq/)).
 
-| Method | Trainable params (verified) | Mergeable? | Inference cost | Notes |
+A fifth, IA³, learns per-channel scaling vectors on keys, values and the FFN: about 614K parameters on 7B, and mergeable. It's the smallest weight-level method, with matching low capacity.
+
+<Callout variant="insight" title="Linear and parallel means free at inference">
+A change that's linear in the weights folds into them: $Wx + BAx = (W+BA)x$. After merging there's nothing extra to run. New layers with a nonlinearity, or extra tokens, can't be folded in, so they cost something on every request. That one property is most of why LoRA won.
+</Callout>
+
+<Checkpoint q="Which of the four places give a method with zero inference cost after training, and why?">
+Only a weight update (the LoRA family). It's linear, so $W+BA$ is one matrix again. Adapters add a sequential nonlinear layer; prompt and prefix tuning add tokens or key/value entries that every request must process.
+</Checkpoint>
+
+## What each costs on a 7B model
+
+LLaMA-2-7B shapes: 32 layers, $d = 4096$, FFN 11,008.
+
+| Method | Trainable parameters | Merges into weights? | Inference cost | Small models (under 1B)? |
 | --- | --- | --- | --- | --- |
-| [Adapters](/fine-tuning/peft/adapter-tuning/) (bottleneck 64) | ~17–34M (1–2 per layer) | No | Extra sequential layers | Modular, oldest family |
-| [Prompt tuning](/fine-tuning/peft/prompt-tuning/) (20 tokens) | ~82K | No | Slightly longer input | Competitive only at ~10B+ |
-| [Prefix tuning](/fine-tuning/peft/prefix-tuning/) (10 tokens) | ~2.6M | No | Longer KV cache | Rarely used now |
-| [LoRA](/fine-tuning/peft/lora/) r=16, q,v | **8.4M** | Yes | None after merge | Default |
-| LoRA r=16, q,k,v,o | 16.8M | Yes | None after merge | Common production setting |
-| [QLoRA](/fine-tuning/peft/qlora/) | Same as LoRA | After dequantising | None after merge | 4-bit base; slower training |
-| [DoRA](/fine-tuning/peft/dora/) | LoRA + one vector per matrix | Yes | None after merge | Small, fairly consistent gains |
-| [IA³](/fine-tuning/peft/ia3/) | ~614K | Yes | None after merge | Tiny; good for few-shot |
-| [LoftQ](/fine-tuning/peft/loftq/) | Same as LoRA | After dequantising | None after merge | Better init for quantized base |
+| Prompt tuning (20 tokens) | 81,920 | No | 20 extra input tokens | Poor; needs about 10B+ |
+| Prefix tuning (10 tokens) | 2.6M | No | 10 extra key/value entries per layer | Works |
+| Adapters (bottleneck 64) | 16.9M (1 per block) to 33.8M (2) | No | Extra sequential layers | Works |
+| IA³ | 614K | Yes | None after merging | Works |
+| **LoRA r = 16, q and v** | **8.4M** | **Yes** | **None after merging** | **Works** |
+| LoRA r = 16, q, k, v, o | 16.8M | Yes | None after merging | Works |
+| QLoRA / LoftQ | same as LoRA | Into a 16-bit copy | None after merging | Works |
+| DoRA | LoRA + one vector per matrix | Yes | None after merging | Works |
 
-<Callout variant="verify" title="Quality percentages vs full fine-tuning">
-My notes give ranges like "LoRA 93–99%, prompt tuning 70–90%, IA³ 85–93% of full fine-tuning", and "LoRA within 1–3%". I could not trace these to a source; they vary by task, model size and how well each method is tuned. What is well supported: LoRA matches full fine-tuning on many instruction-tuning benchmarks (Hu et al.; Dettmers et al.) and falls behind on large domain shifts like continued pretraining on code/maths (Biderman et al. 2024).
-</Callout>
-
-<Calculator
-	client:visible
-	title="Trainable parameters and memory for LoRA"
-	inputs={[
-		{ id: 'L', label: 'Layers', min: 12, max: 128, value: 32 },
-		{ id: 'd', label: 'Hidden size d', min: 768, max: 16384, value: 4096, log: true },
-		{ id: 'r', label: 'Rank r', min: 1, max: 256, value: 16, log: true },
-		{ id: 'm', label: 'Adapted square matrices per layer', min: 1, max: 4, value: 2 },
-		{ id: 'P', label: 'Total model params (billions)', min: 0.1, max: 405, value: 6.7, log: true },
-	]}
-	outputs={[
-		{ label: 'LoRA trainable parameters', expr: 'L*m*r*2*d', format: 'params', main: true },
-		{ label: 'Share of the model', expr: 'L*m*r*2*d/(P*1e9)*100', format: 'pct' },
-		{ label: 'LoRA training state (frozen BF16 + 16 B/trainable)', expr: 'P*1e9*2 + L*m*r*2*d*16', format: 'bytes' },
-		{ label: 'Full fine-tuning state (16 B/param)', expr: 'P*1e9*16', format: 'bytes' },
-	]}
-	caption="Square matrices only (q, k, v, o with d_in = d_out = d). With GQA the k and v projections are smaller; see the LoRA page."
-/>
-
-### Choosing: start from constraints
-
-1. **Does the BF16 base fit (with activations)?** No → QLoRA (LoftQ if QLoRA quality is short).
-2. **Need zero inference overhead?** Yes → mergeable methods (LoRA, DoRA, IA³).
-3. **How much data?** Hundreds of examples → IA³ or low-rank LoRA with dropout; thousands+ → LoRA r=16.
-4. **Need the last bit of quality?** Try DoRA; if still short and the change is large, full fine-tuning.
-5. **Many tasks on one base?** Train LoRA adapters and serve them with [multi-LoRA serving](/inference/serving/multi-lora-serving/).
-
-<Callout variant="updated" title="Multi-task serving: multi-LoRA, not classic adapters">
-My notes recommend adapter tuning for "serving 50 task-specific models from one base", citing AdapterHub swapping. Since 2023, serving systems batch many LoRA adapters over one shared base in the same forward pass (S-LoRA, Punica's SGMV kernels, vLLM's LoRA support, LoRAX), with adapters paged between CPU and GPU memory. That gives per-request adapter choice without extra sequential layers, and is now the standard approach.
-</Callout>
-
-| Scenario | Pick |
-| --- | --- |
-| 7–13B instruction tuning on 1–2 GPUs | LoRA r=16 on attention (or all linear) projections |
-| 70B on one 80 GB GPU | QLoRA (BF16 base ≈ 138 GB; NF4 ≈ 35–40 GB) |
-| ~200 examples | IA³, or LoRA r=4 with dropout |
-| LoRA slightly short of full FT | DoRA (`use_dora=True`) |
-| Quick feasibility check | LoRA r=8 on q,v |
-| Many tasks, one deployment | LoRA adapters + multi-LoRA serving |
-
-<Callout variant="corrected" title="A 70B model in BF16 is about 138–140 GB" source="Arithmetic">
-My notes say "~130 GB". LLaMA-2-70B has ~69B parameters × 2 bytes ≈ 138 GB. The conclusion (it does not fit on one 80 GB GPU; NF4 at ~0.5 bytes/param does) stands.
-</Callout>
-
-## A worked example
+**A worked example.**
 
 ```python
 from peft import LoraConfig, get_peft_model
@@ -199,21 +340,73 @@ model.print_trainable_parameters()
 # trainable params: 8,388,608 || all params: 6,746,804,224 || trainable%: 0.1243
 ```
 
-8.4M trainable out of 6.75B: gradients and Adam state for 0.12% of the model, about 134 MB, instead of ~94 GB.
+8.4M trainable weights × 16 bytes ≈ 134 MB of training state, against about 108 GB if all 6.75B were trainable. Add the 13.5 GB frozen base and activations, and a 7B LoRA run fits on one 24 GB GPU.
 
-## Angles
+<Calculator
+	client:visible
+	title="LoRA trainable parameters and memory"
+	inputs={[
+		{ id: 'L', label: 'Layers', min: 12, max: 128, value: 32 },
+		{ id: 'd', label: 'Hidden size d', min: 768, max: 16384, value: 4096, log: true },
+		{ id: 'r', label: 'Rank r', min: 1, max: 256, value: 16, log: true },
+		{ id: 'm', label: 'Adapted square matrices per layer', min: 1, max: 4, value: 2 },
+		{ id: 'P', label: 'Total model params (billions)', min: 0.1, max: 405, value: 6.7, log: true },
+	]}
+	outputs={[
+		{ label: 'LoRA trainable parameters', expr: 'L*m*r*2*d', format: 'params', main: true },
+		{ label: 'Share of the model', expr: 'L*m*r*2*d/(P*1e9)*100', format: 'pct' },
+		{ label: 'LoRA training state (frozen BF16 + 16 B per trainable)', expr: 'P*1e9*2 + L*m*r*2*d*16', format: 'bytes' },
+		{ label: 'Full fine-tuning state (16 B per weight)', expr: 'P*1e9*16', format: 'bytes' },
+	]}
+	caption="Square matrices only (q, k, v, o). Activations come on top of both totals."
+/>
 
-<Tabs syncKey="angles">
-<TabItem label="🧠 Intuition">
-Instead of rewriting a textbook to teach a new subject, you clip in a few pages of notes. The book stays the same; the notes are cheap to write, store and swap.
-</TabItem>
-<TabItem label="🎤 Interview">
-Never answer with only a method name. "Given [memory / latency / data size / number of tasks], I'd use [method] because [constraint-linked reason]", then be ready to explain its mechanism (LoRA's B=0 init and merging; QLoRA's NF4 + double quantisation + paged optimizers).
-</TabItem>
-</Tabs>
+**How close is the quality?** Well supported: LoRA matches full fine-tuning on many instruction-tuning benchmarks (Hu et al.; Dettmers et al.), and with few trainable weights it can even generalise better on small, narrow tasks. It falls behind on large shifts such as continued pretraining on code or maths, while forgetting less (Biderman et al., 2024).
 
-## Gotchas and failure modes
-
-<Callout variant="gotcha" title="Activations still cost memory">
-PEFT removes optimizer and gradient memory for frozen weights, but activations for backpropagation scale with batch × sequence length as before. Use gradient checkpointing for long sequences.
+<Callout variant="trap" title="Quality percentages are not facts">
+Figures like "LoRA reaches 93–99% of full fine-tuning", "prompt tuning 70–90%" or "within 1–3%" circulate widely, but don't trace back to a source. They depend on the task, the model size and how well each method was tuned. In an interview, say what's known (above) instead of quoting a percentage.
 </Callout>
+
+<Checkpoint q="LoRA r = 16 on q and v of LLaMA-2-7B: how many trainable parameters, and how much training state do they need?">
+$32 \times 2 \times 16 \times (4096+4096) = 8{,}388{,}608$, about 0.12%. At 16 bytes each, about 134 MB, on top of the 13.5 GB frozen base.
+</Checkpoint>
+
+## Choosing: start from the constraint
+
+Don't start from a method; start from what binds first.
+
+1. **Does the 16-bit base fit, with activations?** No → [QLoRA](/fine-tuning/peft/qlora/). If you must go below 4 bits, or QLoRA falls short of 16-bit LoRA, [LoftQ](/fine-tuning/peft/loftq/).
+2. **Can inference afford any extra latency?** No → a mergeable method (the LoRA family). That rules out adapters, prompt and prefix tuning.
+3. **Is the model small (under about 1B)?** Rule out prompt tuning.
+4. **How much data?** Hundreds of examples → low-rank LoRA with dropout, or a tiny method like IA³. Thousands or more → LoRA r = 16 on all linear layers.
+5. **Many tasks on one base?** Train one LoRA adapter per task, keep them unmerged, and serve them with [multi-LoRA serving](/inference/serving/multi-lora-serving/).
+6. **Still a quality gap after fixing data, target modules and learning rate?** Try a LoRA variant, starting with [DoRA](/fine-tuning/peft/dora/); if a large gap remains, full fine-tuning.
+
+For the choice between LoRA, rsLoRA, DoRA, AdaLoRA and QLoRA, with drills, see [Choosing a LoRA variant](/fine-tuning/peft/choosing-lora-variant/).
+
+| Scenario | Pick | Why |
+| --- | --- | --- |
+| 7–13B instruction tuning on 1–2 GPUs | LoRA r = 16 on attention or all linear layers | Fits, merges, best supported |
+| 65–70B on one 80 GB GPU | QLoRA | BF16 base ≈ 138 GB; NF4 ≈ 35–40 GB |
+| 50 task-specific versions of one model | LoRA adapters + multi-LoRA serving | One base in memory, no extra layers |
+| About 200 examples | LoRA r = 4–8 with dropout, or IA³ | Few parameters act as a regulariser |
+| LoRA close but short of full fine-tuning | DoRA (`use_dora=True`) | Small, fairly consistent gains |
+| Quick feasibility check | LoRA r = 8 on q and v | Fastest, cheapest baseline |
+
+<Callout variant="trap" title="Classic adapters are no longer the answer for many tasks">
+Older advice picks adapters for "serving 50 tasks from one base", because adapter libraries swap modules easily and "merged LoRA means one model per task". But you don't have to merge. Since 2023, servers batch requests for many unmerged LoRA adapters over one shared base in the same forward pass (S-LoRA, Punica, vLLM, LoRAX), with adapters paged between CPU and GPU. Same modularity, no extra layers.
+</Callout>
+
+**In an interview, never answer with only a name.** Say "Given [memory / latency / data size / number of tasks], I'd use [method] because [reason tied to that constraint]." Then expect "why does that work?", so know the mechanism of what you picked: LoRA's low-rank update, $B=0$ start and merging; QLoRA's NF4, double quantization and paged optimizers; adapters' bottleneck, residual and why they can't merge.
+
+<Checkpoint q="A 70B model, one 80 GB GPU. Which method, and what's the first number you'd say?">
+QLoRA. The first number is about 138 GB for the BF16 base (69B × 2 bytes), which can't fit in 80 GB; in NF4 it's about 35–40 GB, leaving room for adapters and activations.
+</Checkpoint>
+
+## The whole idea in five lines
+
+1. **Problem:** Adam training stores about 16 bytes per trainable weight (7B: 112 GB vs 14 GB to run), and full updates cause forgetting.
+2. **Idea:** freeze the base, train a small add-on that starts at "no change".
+3. **Where:** the input (prompt), keys and values (prefix), new layers (adapters), or a low-rank weight update (LoRA family).
+4. **Why LoRA wins:** a linear update merges into the weights, so inference costs nothing extra; it works at every model size.
+5. **How to choose:** from the binding constraint: memory → latency → model size → data → number of tasks → quality gap.

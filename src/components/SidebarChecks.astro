@@ -1,0 +1,88 @@
+---
+/**
+ * Revision-round tick boxes in the left sidebar, next to every `format: learn` page.
+ *  - Tick a page when you have revised it in the current round. Ticking also
+ *    records it as revised today (same store as the Revise button), so the
+ *    revision queue stays in sync.
+ *  - "New round" clears every tick, for the next pass over the topics.
+ * State lives in localStorage under fn:round:v1.
+ */
+import { getKnowledgeIndex } from '../data/notes';
+
+const index = await getKnowledgeIndex();
+const pages = index.notes.filter((n) => n.format === 'learn').map((n) => ({ slug: n.slug, url: n.url }));
+---
+
+<div id="fn-sidebar-checks" data-pages={JSON.stringify(pages)} hidden></div>
+
+<script>
+	import { markRevised, todayISO } from '../lib/revision';
+	import { readJSON, writeJSON } from '../lib/storage';
+
+	type Round = { started: string; done: Record<string, string> };
+	const KEY = 'fn:round:v1';
+	const holder = document.getElementById('fn-sidebar-checks');
+	const pages: { slug: string; url: string }[] = JSON.parse(holder?.dataset.pages ?? '[]');
+	const today = () => todayISO();
+	const load = (): Round => readJSON<Round>(KEY, { started: today(), done: {} });
+	const norm = (p: string) => (p.endsWith('/') ? p : p + '/');
+
+	function render() {
+		const sidebar = document.querySelector('#starlight__sidebar .sidebar-content');
+		if (!sidebar || !pages.length) return;
+		const round = load();
+		const byPath = new Map(pages.map((p) => [norm(new URL(p.url, location.href).pathname), p.slug]));
+
+		for (const a of sidebar.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+			const slug = byPath.get(norm(new URL(a.href).pathname));
+			if (!slug) continue;
+			const li = a.parentElement;
+			if (!li) continue;
+			let box = li.querySelector<HTMLInputElement>(':scope > input.sb-check');
+			if (!box) {
+				box = document.createElement('input');
+				box.type = 'checkbox';
+				box.className = 'sb-check';
+				box.dataset.slug = slug;
+				box.title = 'Revised in this round';
+				box.setAttribute('aria-label', `Revised ${a.textContent?.trim() ?? ''} in this round`);
+				li.classList.add('sb-has-check');
+				li.prepend(box);
+			}
+			box.checked = Boolean(round.done[slug]);
+		}
+
+		let bar = sidebar.querySelector<HTMLElement>('.sb-round');
+		if (!bar) {
+			bar = document.createElement('div');
+			bar.className = 'sb-round';
+			bar.innerHTML =
+				'<span class="sb-round-text"></span><button type="button" class="sb-round-reset" title="Clear every tick and start a new revision round">New round</button>';
+			sidebar.prepend(bar);
+		}
+		const done = pages.filter((p) => round.done[p.slug]).length;
+		bar.querySelector('.sb-round-text')!.textContent = `Revision round: ${done}/${pages.length} revised`;
+	}
+
+	document.addEventListener('change', (e) => {
+		const box = e.target;
+		if (!(box instanceof HTMLInputElement) || !box.classList.contains('sb-check')) return;
+		const round = load();
+		const slug = box.dataset.slug!;
+		if (box.checked) {
+			round.done[slug] = today();
+			markRevised(slug);
+		} else delete round.done[slug];
+		writeJSON(KEY, round);
+		render();
+	});
+	document.addEventListener('click', (e) => {
+		if (!(e.target instanceof Element) || !e.target.closest('.sb-round-reset')) return;
+		const done = Object.keys(load().done).length;
+		if (done && !window.confirm(`Clear ${done} tick${done === 1 ? '' : 's'} and start a new revision round?`)) return;
+		writeJSON(KEY, { started: today(), done: {} });
+		render();
+	});
+	window.addEventListener('storage', (e) => e.key === KEY && render());
+	render();
+</script>

@@ -1323,6 +1323,8 @@ select,
 
 /* Mermaid */
 .mermaid-out {
+	position: relative; /* contains the absolutely positioned "Drawing diagram…" placeholder */
+	min-height: 4rem;
 	overflow-x: auto;
 	text-align: center;
 }
@@ -1602,4 +1604,90 @@ select,
 }
 .st-grid-wrap {
 	flex: 0 1 auto;
+}
+
+/* Scenario drills */
+.sd-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.35rem;
+	margin-bottom: 0.9rem;
+}
+.sd-tab {
+	font: 500 0.8rem/1.2 var(--fn-font-sans);
+	padding: 0.35rem 0.6rem;
+	border: 1px solid var(--fn-border, rgb(127 127 127 / 0.3));
+	border-radius: 999px;
+	background: transparent;
+	color: var(--fn-muted);
+	cursor: pointer;
+}
+.sd-tab.is-on {
+	border-color: var(--fn-accent);
+	color: var(--fn-text-strong);
+	background: var(--fn-accent-soft);
+}
+.sd-stage-label {
+	margin: 0 0 0.2rem;
+	font: 600 0.72rem/1 var(--fn-font-sans);
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	color: var(--fn-accent);
+}
+.sd-prompt p {
+	margin: 0.3rem 0;
+}
+.sd-opt.sd-best {
+	outline: 2px solid var(--fn-good);
+}
+.sd-opt.sd-ok {
+	outline: 2px solid var(--fn-accent);
+}
+.sd-opt.sd-no {
+	outline: 2px solid var(--fn-gotcha);
+}
+.sd-feedback {
+	margin-top: 0.8rem;
+	padding: 0.8rem 1rem;
+	border-left: 3px solid var(--fn-good);
+	border-radius: 0 var(--fn-radius) var(--fn-radius) 0;
+	background: var(--fn-bg);
+}
+.sd-fb-ok {
+	border-left-color: var(--fn-accent);
+}
+.sd-fb-no {
+	border-left-color: var(--fn-gotcha);
+}
+.sd-feedback p {
+	margin: 0.3rem 0;
+}
+
+/* Q&A hub */
+.qh-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4rem 0.9rem;
+	margin-bottom: 0.7rem;
+}
+.qh-controls label {
+	font-size: 0.85rem;
+	color: var(--fn-muted);
+	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+}
+.qh-controls select {
+	font: inherit;
+	color: var(--fn-text);
+	background: var(--fn-bg);
+	border: 1px solid var(--fn-border);
+	border-radius: 6px;
+	padding: 0.15rem 0.35rem;
+}
+.qh-mode {
+	display: inline-flex;
+	gap: 0.3rem;
+	margin-left: auto;
 }
