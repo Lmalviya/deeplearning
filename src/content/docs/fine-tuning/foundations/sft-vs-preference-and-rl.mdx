@@ -1,0 +1,709 @@
+---
+title: 'SFT vs Preference Tuning vs RL: Which Tool Fixes Which Problem'
+description: What demonstrations, preferences and verifiable rewards can each teach a model, the loss behind each, what each costs, and how to pick one for a given problem, from JSON formatting to tone to math correctness to thinking modes.
+tags: [fine-tuning, post-training, sft, dpo, rlhf, rlvr, grpo]
+format: learn
+sidebar:
+  order: 2
+level: intermediate
+prerequisites: [fine-tuning/foundations/post-training-pipeline, foundations/losses/cross-entropy]
+related: [foundations/math/kl-divergence, alignment/foundations/why-alignment, pretraining/objectives/exposure-bias]
+created: 2026-12-06
+last_reviewed: 2026-12-06
+review_interval_days: 10
+key_formulas:
+  - label: SFT — maximise the likelihood of a demonstration
+    tex: '\mathcal{L}_{\text{SFT}}=-\sum_{t=1}^{T}\log\pi_\theta(y_t\mid x,y_{<t})'
+    symbols:
+      - { s: 'y_t', m: 'the $t$-th token of the written answer' }
+      - { s: '\pi_\theta(y_t\mid\cdot)', m: 'probability the model gives that token' }
+  - label: Bradley-Terry — how a reward model reads a preference
+    tex: 'P(y_w\succ y_l\mid x)=\sigma\big(r(x,y_w)-r(x,y_l)\big)'
+    symbols:
+      - { s: 'y_w,\;y_l', m: 'the preferred (winner) and rejected (loser) answer' }
+      - { s: 'r(x,y)', m: 'a scalar score for the whole answer' }
+      - { s: '\sigma', m: 'the sigmoid, $1/(1+e^{-z})$' }
+  - label: DPO — the same preference, without a reward model
+    tex: '\mathcal{L}_{\text{DPO}}=-\log\sigma\!\Big(\beta\Big[\log\tfrac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}-\log\tfrac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Big]\Big)'
+    symbols:
+      - { s: '\pi_{\text{ref}}', m: 'the frozen SFT model' }
+      - { s: '\beta', m: 'strength of the pull back to the reference (typically 0.1)' }
+  - label: Group-relative advantage (GRPO) — score a sample against its siblings
+    tex: 'A_i=\frac{r_i-\operatorname{mean}(r_1,\dots,r_G)}{\operatorname{std}(r_1,\dots,r_G)}'
+    symbols:
+      - { s: 'r_i', m: 'reward of the $i$-th of $G$ answers sampled for the same prompt' }
+      - { s: 'A_i', m: 'how much better than its group the $i$-th answer was; positive is pushed up' }
+recall:
+  answer: |
+    There are three kinds of training signal. A **demonstration** says "produce exactly this", with a target for every token: dense and stable, but it can only copy, never says "not this", and is limited by the writer. A **preference** says "A is better than B" for whole answers: cheap to collect, captures qualities easier to judge than to write (helpfulness, tone, safety), and gives negative signal; it's used through a reward model plus RL, or directly with DPO. A **verifiable reward** says "this answer passed the check": exact and cheap per label, but only exists for checkable tasks, and only teaches if the model already succeeds sometimes.
+
+    The second axis is where the answers come from. SFT and DPO learn from a fixed dataset (offline); RL learns from the model's own samples (on-policy). On-policy training finds out what the model's own habits lead to, can exceed the data, and forgets less, but costs generation compute and only reinforces what the model can already sample.
+
+    So the rule of thumb: format, syntax, persona and new task shapes → SFT. Qualities you can compare but not specify → preferences (DPO first, RLHF for the last mile). Correctness you can check → RLVR. Missing knowledge → none of these: retrieval or continued pretraining. Real recipes chain them: SFT first so good answers are samplable, then preferences and RL.
+  chains:
+    - claim: 'SFT can''t teach a model what not to do.'
+      because: 'its loss only raises the probability of the demonstrated tokens; a bad answer never appears in training, so nothing pushes it down.'
+    - claim: 'RL can''t teach a format the model never produces.'
+      because: 'it only reinforces sampled answers; if no sample has the format, every reward is equal and every advantage is 0.'
+    - claim: 'Preferences beat demonstrations for qualities like helpfulness.'
+      because: 'people agree more on which answer is better than they can write the ideal one, and the model can be pushed beyond what any labeller wrote.'
+    - claim: 'RLVR is harder to hack than RLHF.'
+      because: 'its reward is a program checking a ground truth, not a learned network with blind spots; but a weak checker (tests that don''t cover the spec) can still be gamed.'
+    - claim: 'On-policy training forgets less than SFT.'
+      because: 'it moves the model towards solutions close to its current distribution (low KL), while SFT pulls it towards someone else''s text, wherever that is.'
+    - claim: 'SFT on facts the model doesn''t know increases hallucination.'
+      because: 'it trains the model to state things confidently without supporting knowledge, a habit that generalises (Gekhman et al., 2024).'
+  numbers:
+    - { meaning: 'LIMA: 65B LLaMA with 1,000 curated SFT examples, judged equal to or better than GPT-4', value: '43% of prompts' }
+    - { meaning: 'InstructGPT inter-labeller agreement on preferences (training labellers)', value: 'about 73%' }
+    - { meaning: 'Typical DPO β', value: '0.1 (range about 0.01–0.5)' }
+    - { meaning: 'Chance a group of 8 samples gives zero GRPO signal when the pass rate is 5%', value: '0.95⁸ + 0.05⁸ ≈ 66%' }
+    - { meaning: 'Qwen-32B base, AIME 2024: large-scale RL vs SFT distillation from R1', value: '47.0% vs 72.6%' }
+  traps:
+    - '"Use RLHF to teach the model the JSON schema." Format is a demonstration problem; SFT (or constrained decoding) does it in one pass.'
+    - '"Fine-tune on our docs so it knows our product." Neither SFT nor RL reliably adds knowledge; use RAG or continued pretraining, and beware hallucination from SFT on unknown facts.'
+    - '"DPO is RL." DPO is a supervised loss on a fixed set of pairs: offline, no sampling, no reward model.'
+    - '"RLVR on a small model will make it reason like R1." If it rarely solves the problems, the reward is almost always 0; distill first.'
+    - '"Preferences are objective." Labellers agree only about 63–77% of the time; noisy labels cap what a reward model can learn.'
+  redraw: 'A 3×3 grid: rows demonstration / preference / verifiable reward; columns "what it says", "what it can teach", "what it can''t". Then the decision path: knowledge? → RAG/CPT; can you write the ideal output? → SFT; can a program check it? → RLVR; can you compare outputs? → preferences.'
+references:
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+  - title: Zhou et al. (2023). LIMA — Less Is More for Alignment
+    url: https://arxiv.org/abs/2305.11206
+  - title: Gekhman et al. (2024). Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?
+    url: https://arxiv.org/abs/2405.05904
+  - title: Rafailov et al. (2023). Direct Preference Optimization — Your Language Model is Secretly a Reward Model
+    url: https://arxiv.org/abs/2305.18290
+  - title: Shao et al. (2024). DeepSeekMath — Pushing the Limits of Mathematical Reasoning (introduces GRPO)
+    url: https://arxiv.org/abs/2402.03300
+  - title: DeepSeek-AI (2025). DeepSeek-R1 — Incentivizing Reasoning Capability in LLMs via Reinforcement Learning
+    url: https://arxiv.org/abs/2501.12948
+  - title: Lambert et al. (2024). Tülu 3 — Pushing Frontiers in Open Language Model Post-Training
+    url: https://arxiv.org/abs/2411.15124
+  - title: Shenfeld, Pari and Agrawal (2025). RL's Razor — Why Online Reinforcement Learning Forgets Less
+    url: https://arxiv.org/abs/2509.04259
+  - title: Chen et al. (2025). Retaining by Doing — The Role of On-Policy Data in Mitigating Forgetting
+    url: https://arxiv.org/abs/2510.18874
+  - title: Hugging Face TRL — dataset formats per trainer
+    url: https://huggingface.co/docs/trl/dataset_formats
+practice:
+  recall:
+    - q: What does each of the three training signals tell the model?
+      type: concept
+      level: 1
+      a: |
+        - **Demonstration:** "produce exactly this answer", a target at every token.
+        - **Preference:** "this whole answer is better than that one".
+        - **Verifiable reward:** "this whole answer passed (1) or failed (0) a programmatic check".
+
+        **Catch.** They differ in information per label: a demonstration specifies everything; a preference gives about one bit; a pass/fail reward gives one bit, but an exact one.
+    - q: Why can't SFT teach a model to stop doing something?
+      type: why
+      level: 1
+      a: |
+        **Answer.** The SFT loss only raises the probability of demonstrated tokens; bad answers never appear, so nothing pushes them down.
+
+        **Example.** A model is sycophantic ("Great question!"). SFT on 5,000 non-sycophantic answers makes good answers more likely, but the old habit keeps some probability and comes back on prompts unlike the training set.
+
+        **Fix.** Preference pairs (chosen: direct answer, rejected: flattering one) put explicit pressure *against* the bad behaviour.
+    - q: What is the SFT loss for a 3-token answer whose tokens got probabilities 0.5, 0.2 and 0.9?
+      type: calculate
+      level: 1
+      a: |
+        **Answer.** Sum 2.408, mean 0.803 nats per token.
+
+        **How.** $-\ln 0.5 = 0.693$, $-\ln 0.2 = 1.609$, $-\ln 0.9 = 0.105$.
+
+        **Reading it.** The middle token dominates the loss and gets the biggest gradient. Each token is corrected separately, which is what "dense signal" means.
+    - q: Why are preferences used for helpfulness instead of more demonstrations?
+      type: why
+      level: 2
+      a: |
+        **Answer.** Judging is easier and more consistent than writing, and preferences let the model improve past its writers.
+
+        **Why.** "Which of these two answers is more helpful?" takes seconds; writing the most helpful answer takes minutes and varies by writer. Preferences also carry negative signal (the rejected answer).
+
+        **Example.** InstructGPT collected about 13k demonstrations but rankings over 4–9 answers for about 33k prompts, giving many more comparisons per labeller hour.
+
+        **Catch.** Labellers agree only about 73% of the time, so the signal is noisy.
+    - q: What does DPO change compared with RLHF with PPO?
+      type: compare
+      level: 2
+      a: |
+        **Same.** The objective: maximise reward while staying close to the reference model (KL penalty).
+
+        **Different.** DPO solves that objective in closed form, so the policy itself acts as the reward model. The training is a classification-like loss on (prompt, chosen, rejected) triples.
+
+        **Gains.** No reward model, no sampling during training, no value model; simpler and more stable.
+
+        **Costs.** Offline: it only sees the pairs in the dataset, not its own new answers. It can over-optimise (pushing both likelihoods down), and has a length bias.
+    - q: What makes a reward "verifiable", and what are good examples?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** A program can compute it from the answer and a ground truth, without a learned model.
+
+        **Examples.** A math final answer matching the reference; code passing unit tests; output satisfying a constraint ("exactly 3 bullets", "valid JSON for this schema"); a SQL query returning the right rows.
+
+        **Not verifiable.** "Helpful", "polite", "a good summary": these need a reward model or an LLM judge.
+    - q: In GRPO, what advantages do 8 samples with rewards [1, 0, 0, 1, 0, 0, 0, 0] get?
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** +1.732 for the two correct answers, −0.577 for the six wrong ones.
+
+        **How.** Mean 0.25, standard deviation $\sqrt{0.25 \times 0.75} = 0.433$. $(1-0.25)/0.433 = 1.732$ and $(0-0.25)/0.433 = -0.577$.
+
+        **Reading it.** Rare successes get a big push up. If all 8 had the same reward, every advantage would be 0: no learning from that prompt.
+    - q: Why does on-policy training forget less than SFT?
+      type: why
+      level: 3
+      a: |
+        **Answer.** RL improves the model with answers it already produces, so it changes the model's distribution as little as needed; SFT pulls the model towards someone else's text, however far away that is.
+
+        **Evidence.** *RL's Razor* (2025) found forgetting tracks the KL divergence between the fine-tuned and base model on the new task, and RL reaches solutions with smaller KL than SFT at equal task accuracy. *Retaining by Doing* (2025) found on-policy data is the key ingredient.
+
+        **Use.** For a narrow skill on a model you can't afford to break, prefer on-policy methods, or mix replay data into SFT.
+  grill:
+    - q: 'Your 7B support bot: (a) breaks the JSON schema 8% of the time, (b) users say it''s wordy, (c) computes refund amounts wrong 15% of the time, (d) doesn''t know the new return policy. Which tool for each?'
+      type: scenario
+      level: 3
+      a: |
+        - **(a) JSON:** SFT on a few thousand schema-valid examples, plus constrained decoding at inference for a hard guarantee. Check: schema validity on held-out prompts.
+        - **(b) Wordy:** preference pairs (concise chosen, wordy rejected) with DPO. SFT can't easily say "shorter than you'd write". Check: length and win rate; watch for answers that get short but unhelpful.
+        - **(c) Refunds:** it's checkable, so RLVR with a reward from a refund calculator, or better, a tool call. Check: exact-match accuracy.
+        - **(d) Policy:** not a training problem. Use RAG; policies change monthly.
+
+        **Shape.** Constraint → signal type → method → cost → check, for each.
+    - q: '"We''ll use GRPO to teach our 1.5B model competition math." What goes wrong, and what do you do instead?'
+      type: trap
+      level: 3
+      a: |
+        **Problem.** If the 1.5B model solves 1–5% of the problems, a group of 8 samples is all-wrong 66–92% of the time: zero advantage, no gradient. Compute is spent generating answers that teach nothing.
+
+        **Instead.** Distil first: SFT on reasoning traces from a strong model (R1-Distill-Qwen-1.5B came from SFT alone). Then run RLVR on problems at the edge of its ability (pass rate roughly 20–80%), so groups have mixed rewards.
+
+        **Evidence.** For Qwen-32B, R1's paper found distillation beat large-scale RL (72.6% vs 47.0% on AIME 2024).
+    - q: When would you choose RLHF with PPO over DPO today?
+      type: compare
+      level: 3
+      a: |
+        **DPO by default:** cheaper, stable, no reward model to train or host. Most open recipes use it for the preference stage.
+
+        **PPO or another online RL method when:**
+        - you need **online** data: the model's new answers should be scored as it improves, so it can't exploit gaps in a fixed dataset;
+        - you already have a good reward model or judge and want to keep optimising against it;
+        - you mix in verifiable rewards and want one RL loop.
+
+        **Middle ground.** Online or iterative DPO: regenerate pairs from the current model each round. Tülu 3 built its DPO pairs from its own SFT model's answers for this reason.
+    - q: Can SFT teach a model to say "I don't know"?
+      type: scenario
+      level: 3
+      a: |
+        **Partly.** You can add demonstrations that answer "I don't know", but they only help if they match what the model actually doesn't know. Otherwise it learns to refuse questions it could answer, or keeps guessing on others.
+
+        **The trap.** Training on answers the model doesn't know (new facts) makes it *more* confident without knowledge: Gekhman et al. (2024) found such examples are learned slowly and increase hallucination once learned.
+
+        **Better.** Use the model's own knowledge boundary: sample, mark which questions it gets wrong, and build preferences or rewards where "I don't know" beats a wrong answer but loses to a right one. That is on-policy by construction.
+    - q: How do you train a hybrid model that can think or not think on demand (like Qwen3's /think and /no_think)?
+      type: scenario
+      level: 3
+      a: |
+        **Mechanism.** It's a format, so it starts as SFT: mix examples with a reasoning block (`<think>…</think>` then the answer) and examples with an empty think block, each tagged by a flag in the prompt or template (`/think`, `/no_think`, `enable_thinking=False`).
+
+        **Qwen3's pipeline.** Long chain-of-thought cold-start SFT → reasoning RL (GRPO) → "thinking mode fusion" SFT on both modes → general RL across tasks.
+
+        **Why RL too.** SFT teaches the switch; RL is what makes the thinking mode actually correct and decides how long to think.
+
+        **Current note.** In 2025 Qwen moved back to separate Instruct and Thinking models (Qwen3-2507), reporting better quality than one hybrid. Details are on the reasoning page in this area.
+  runit:
+    - prompt: 'SFT: a 3-token answer gets probabilities [0.5, 0.2, 0.9]. DPO: β = 0.1, chosen log-ratio +0.5, rejected log-ratio −0.3. Print the DPO loss.'
+      code: |
+        import numpy as np
+        # Probability the SFT model gave each token of one 3-token target answer
+        p = np.array([0.5, 0.2, 0.9])
+        nll = -np.log(p)
+        print("per-token loss:", np.round(nll, 3))
+        print("sum:", round(nll.sum(), 3), " mean:", round(nll.mean(), 3))
+        # DPO on one preference pair
+        beta = 0.1
+        logratio_chosen   = +0.5   # log pi_theta(y_w|x) - log pi_ref(y_w|x)
+        logratio_rejected = -0.3   # log pi_theta(y_l|x) - log pi_ref(y_l|x)
+        margin = beta * (logratio_chosen - logratio_rejected)
+        dpo_loss = -np.log(1 / (1 + np.exp(-margin)))
+        print("DPO margin:", round(margin, 3), " loss:", round(dpo_loss, 4))
+        print(round(dpo_loss, 4))
+      answer: 0.6539
+      tolerance: 0.01
+      explain: 'SFT: three separate per-token losses (0.693, 1.609, 0.105). DPO: one number for the whole pair. The margin β·(0.5 − (−0.3)) = 0.08 gives σ(0.08) = 0.520 and loss −ln 0.520 = 0.654, barely below ln 2 = 0.693 (no preference learned yet). The gradient widens the gap between the two answers'' log-ratios.'
+    - prompt: 'GRPO with groups of 8 samples. If the model passes 5% of the time on a prompt, how often does a group carry no learning signal (all rewards equal)? Print that probability.'
+      code: |
+        import numpy as np
+        G = 8                                  # samples per prompt (group size)
+        for p in (0.01, 0.05, 0.2, 0.5, 0.95):  # model's pass rate on the prompt
+            no_signal = (1 - p) ** G + p ** G   # all wrong or all right: every advantage is 0
+            print(f"pass rate {p:4.2f}: P(group gives no learning signal) = {no_signal:.3f}")
+        rewards = np.array([1, 0, 0, 1, 0, 0, 0, 0], dtype=float)
+        adv = (rewards - rewards.mean()) / (rewards.std() + 1e-8)
+        print("advantages:", np.round(adv, 3))
+        print(round((1 - 0.05) ** G + 0.05 ** G, 3))
+      answer: 0.663
+      tolerance: 0.01
+      explain: 'At a 5% pass rate, 66% of groups are all-wrong and teach nothing; at 1% it''s 92%. Prompts the model always solves (95%) are just as useless. RL learns most at middling pass rates, which is why recipes filter prompts by difficulty, and why weak models are distilled before RL.'
+  breakit:
+    - title: DPO made every answer longer
+      symptoms: 'After DPO on a public preference dataset, win rate against the SFT model went up 12 points under an LLM judge, but average answer length grew from 210 to 480 tokens and users complained about padding.'
+      postmortem: 'In the preference data, the chosen answers were longer on average than the rejected ones, and both the labellers and the LLM judge favoured length. DPO learned "longer wins". Fixes: balance chosen/rejected lengths in the data, use a length-controlled judge (as AlpacaEval 2.0 does) for evaluation, and try a length-normalised variant (SimPO, or DPO with a length penalty). Always report length next to win rate.'
+    - title: RLVR on the base model learned nothing for 2,000 steps
+      symptoms: 'GRPO on a 3B base model with a math reward: reward flat near 0.02, loss noisy around zero, KL barely moving.'
+      postmortem: 'The reward required the answer inside \boxed{}, a format the base model almost never produced, so nearly every group was all-zero and every advantage was 0. Fixes: a short SFT stage on formatted solutions, a partial reward for the format, or prompts easy enough to give a 20–80% pass rate. RL can only reinforce behaviour it samples.'
+  explain:
+    prompt: Explain when you'd use SFT, preference tuning or RL, in under a minute.
+    script: |
+      It depends on what signal I can produce. If I can write the ideal output, like a JSON format, a persona or a tool-call syntax, I use supervised fine-tuning: it gives a target at every token and is cheap and stable. But it only copies, so it can't teach the model what not to do and can't exceed the data.
+
+      If I can't write the ideal answer but can say which of two is better, like for tone, helpfulness or safety, I use preferences: DPO by default, or a reward model with PPO when I need online data. Preferences give negative signal and can push past the writers, but the reward can be hacked, so there's a KL penalty to the reference model.
+
+      If a program can check the answer, like math, code or constraints, I use RL with verifiable rewards, usually GRPO. That trains on the model's own samples, can improve far beyond the data, and forgets less, but only works where the model already succeeds sometimes. And if the problem is missing knowledge, none of these: I'd use retrieval or continued pretraining. In practice you chain them: SFT first, then preferences and RL.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+import ScenarioDrill from '../../../../components/ScenarioDrill.astro';
+
+## Before you start
+
+<Refresher title="The post-training pipeline">
+Pretraining gives knowledge. SFT teaches assistant behaviour from written example answers, but it never sees bad answers, practises only on perfect text, and can't beat its examples. Preference tuning (a reward model + RL, or DPO) learns from "A is better than B"; RLVR rewards answers a program can check. See [the post-training pipeline](/fine-tuning/foundations/post-training-pipeline/).
+</Refresher>
+
+<Refresher title="RL vocabulary in one paragraph">
+In RL terms the model is a **policy** $\pi_\theta$: given a prompt (the state), it produces an answer (a sequence of actions, one token each). A **reward** $r(x, y)$ scores the finished answer. **On-policy** means training on answers sampled from the current model; **off-policy** or **offline** means training on answers from somewhere else (a dataset, another model). The **advantage** of an answer is how much better it scored than expected; positive advantages get pushed up.
+</Refresher>
+
+<Refresher title="KL divergence as a leash">
+$\mathrm{KL}(\pi_\theta \Vert \pi_{\text{ref}})$ measures how far the trained model's distribution has moved from the reference (usually the SFT model). Preference and RL objectives subtract $\beta \cdot \mathrm{KL}$, so the model gains reward without drifting into text the reward model over-rates. See [KL in alignment](/foundations/math/kl-divergence/#kl-in-alignment-the-leash-on-the-policy).
+</Refresher>
+
+## The problem
+
+You've built a 7B assistant with SFT. Four complaints come in:
+
+1. It breaks your JSON schema in **8%** of responses.
+2. Users say it's **wordy** and opens with "Great question!".
+3. It gets **15%** of refund calculations wrong.
+4. It doesn't know the **return policy** that changed last month.
+
+You could throw more SFT at all four. That's the most common mistake in practice: SFT fixes (1) but barely moves (2), helps (3) only up to the quality of your written solutions, and for (4) can actively make things worse, because a model trained on facts it didn't know learns to state things confidently anyway. Each problem needs a different **signal**. Choosing well saves weeks of labelling and GPU time.
+
+The question for this page: **for a given problem, what kind of signal can you produce, and what does that signal teach?**
+
+<Checkpoint q="Why is 'add more SFT data' a poor default for every model problem?">
+SFT only teaches by imitation. It fixes problems where you can write the ideal output (format), barely moves habits it can't push against (wordiness), is capped by the quality of the demonstrations (correctness), and can't reliably add knowledge; SFT on unknown facts even increases hallucination.
+</Checkpoint>
+
+## The idea: three signals, two axes
+
+Every post-training method is defined by two choices.
+
+**Axis 1: what does a label say?**
+
+| Signal | A label says | Information per label | Example |
+| --- | --- | --- | --- |
+| **Demonstration** | "produce exactly this" | everything: a target for every token | a written answer to a prompt |
+| **Preference** | "A is better than B" | about one bit, relative | a labeller picks the better of two answers |
+| **Verifiable reward** | "this passed / failed" | one bit, but exact | the final answer equals 42; the tests pass |
+
+The usual one-liner is "SFT is token-level, RLHF is sentence-level". That's this axis, and it matters because of **credit assignment**. Take one 200-token answer:
+
+- **SFT gives 200 targets:** at every position, "the next token should be this one". Each token gets its own correction, so the model knows exactly which token was wrong.
+- **A preference or a reward gives one number** for the whole answer, say 0.8 or "A beats B". The training has to work out which of the 200 token choices deserved the credit or the blame. It does that by seeing many answers: tokens that keep appearing in high-scoring answers get pushed up. That's why preference and RL methods need many more examples, or many more sampled answers, per unit of learning.
+
+Dense signal is efficient but can only copy. A whole-answer score is sparse, but it can reward things only visible at the end (a correct result, overall helpfulness), and any answer that scores well, not just one fixed answer.
+
+**Axis 2: whose answers does it learn from?**
+
+- **Offline:** a fixed dataset written or generated before training (SFT, DPO). The model never finds out how *its own* answers would be judged, including the new mistakes it makes as it changes.
+- **On-policy:** answers sampled from the model being trained, scored during training (PPO, GRPO, online DPO, on-policy distillation). The model learns which of *its* habits score well or badly, mistakes included, and can discover good answers nobody wrote. The price is generating answers at every step.
+
+Putting both axes together:
+
+| | SFT | DPO | RLHF (PPO) / RLVR (GRPO) |
+| --- | --- | --- | --- |
+| Signal per answer | one target per token | one preference per pair | one score per answer |
+| Whose answers | fixed dataset | fixed dataset | the model's own samples |
+| Negative signal ("not this") | no | yes (the rejected answer) | yes (low reward) |
+| Can exceed the data | no | somewhat | yes |
+| Cost per training step | one forward/backward pass | two answers + reference model | generate + score + update |
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Methods placed on the two axes. On-policy distillation combines dense per-token signal with on-policy samples."
+	chart={`flowchart TB
+    subgraph OFF["Offline: fixed dataset"]
+      SFT["SFT: demonstrations"]
+      DPO["DPO / IPO / KTO: preferences"]
+      RFT["Rejection-sampling SFT: filtered own samples"]
+    end
+    subgraph ON["On-policy: model's own samples"]
+      PPO["RLHF with PPO: reward model"]
+      GRPO["RLVR with GRPO / PPO: checker"]
+      OPD["On-policy distillation: teacher scores each token"]
+      ODPO["Online / iterative DPO"]
+    end
+    SFT -.->|"same dense signal, own samples"| OPD
+    DPO -.->|"regenerate pairs each round"| ODPO
+    style SFT fill:#2980b9,color:#fff
+    style OPD fill:#2980b9,color:#fff
+    style RFT fill:#2980b9,color:#fff
+    style DPO fill:#e67e22,color:#fff
+    style ODPO fill:#e67e22,color:#fff
+    style PPO fill:#e67e22,color:#fff
+    style GRPO fill:#27ae60,color:#fff`}
+/>
+</Redraw>
+
+The rest of the page takes each signal in turn: its loss, a worked number, what it can teach and what it can't.
+
+<Checkpoint q="Place DPO and GRPO on the two axes, and say what each position means in practice.">
+**DPO.** Axis 1, the label: a preference. Each example says which of two whole answers is better, a relative, whole-answer signal (about one bit per pair), not a per-token target. Axis 2, the source: offline. The pairs are collected before training and don't change, so DPO never sees how its *new* answers would be judged.
+
+**GRPO.** Axis 1: usually a verifiable reward (pass/fail from a checker), though it accepts any reward function, including a reward model. Axis 2: on-policy. At every step it samples a group of answers from the current model, scores them, and pushes up the ones that beat their group.
+
+**What it means in practice.** DPO is cheap and stable, but limited to the mistakes present in its dataset. A failure the model develops during training goes unnoticed. GRPO catches the model's current mistakes and can find answers better than any in a dataset, but pays for generating answers at every step, and learns nothing on prompts where every sample gets the same reward.
+</Checkpoint>
+
+## Demonstrations: SFT
+
+### How it works
+
+SFT maximises the probability of each token of a written answer, given the prompt and the tokens before it:
+
+$$
+\mathcal{L}_{\text{SFT}}=-\sum_{t=1}^{T}\log\pi_\theta(y_t\mid x,y_{<t})
+$$
+
+**Worked example.** The model gives the three tokens of a target answer probabilities 0.5, 0.2 and 0.9.
+
+| Token | $p$ | Loss $-\ln p$ |
+| --- | --- | --- |
+| 1 | 0.5 | 0.693 |
+| 2 | 0.2 | **1.609** |
+| 3 | 0.9 | 0.105 |
+| Sum (mean) | | 2.408 (0.803) |
+
+Each token gets its own correction, and the one the model got most wrong (token 2) gets the biggest. That's what a **dense** signal means: no guessing about which part of the answer was the problem.
+
+### What it can teach
+
+- **Format and syntax:** chat turns, JSON, XML, tool-call syntax, citation style.
+- **Persona and style:** voice, language, level of formality.
+- **New task shapes:** "given a ticket, output a category and a summary".
+- **A starting point for RL:** making good answers likely enough to be sampled.
+
+How little data this takes is striking. **LIMA** fine-tuned 65B LLaMA on **1,000** carefully chosen examples, and its answers were judged equal to or better than GPT-4's on **43%** of prompts. The authors' **superficial alignment hypothesis**: almost all knowledge comes from pretraining, and SFT mostly teaches which format and style to use.
+
+### What it can't teach
+
+The three structural limits are explained with examples in [why SFT isn't enough](/fine-tuning/foundations/post-training-pipeline/#why-sft-isnt-enough). In short: no "not this" (only good answers are seen), no practice recovering from its own mistakes (exposure bias), and no way to beat the examples. In the worked example above, notice that every term in the loss is about a token of the *good* answer. There is no term that could lower a bad one.
+
+The fourth limit decides when *not* to fine-tune:
+
+- **New knowledge, safely.** Gekhman et al. (2024) fine-tuned on questions the model did and didn't already know. The unknown ones were learned **more slowly**, and once learned, they **increased hallucination**: the model learned to answer confidently without the knowledge behind it.
+
+<Callout variant="trap" title='"Fine-tune it on our documents so it knows them"'>
+SFT and RL change behaviour; they're unreliable ways to add facts. A model trained on Q&A about facts it didn't know learns to *sound* sure, which spreads to other questions. For facts that change, use RAG; for a large body of domain text, use continued pretraining, then SFT. This is the central point of the decision between fine-tuning and RAG, covered next in this area.
+</Callout>
+
+<Checkpoint q="Give two things SFT can teach and two it can't, with the reason for one of the 'can't's.">
+Can: format and syntax; persona and style (also new task shapes). Can't: avoid a behaviour, or exceed the demonstrator (also recover from its own errors, add knowledge safely). Reason: the loss only raises the probability of demonstrated tokens, so nothing pushes a bad behaviour down.
+</Checkpoint>
+
+## Preferences: RLHF and DPO
+
+### Why compare instead of write
+
+For many qualities you can't write a specification, but you recognise the better answer. Is this answer helpful? Too long? Condescending? Safe? A labeller can compare two answers in seconds, more consistently than they can write the ideal one. And the rejected answer gives the **negative signal** SFT lacks.
+
+The standard way to turn comparisons into a score is the **Bradley-Terry model**: the chance that answer $y_w$ beats $y_l$ depends only on the difference in their scores,
+
+$$
+P(y_w\succ y_l\mid x)=\sigma\big(r(x,y_w)-r(x,y_l)\big)
+$$
+
+**Worked example.** A reward model scores answer A at 1.2 and answer B at 0.4. It predicts A wins with probability $\sigma(0.8) = 1/(1+e^{-0.8}) = 0.690$. Training adjusts $r$ so that preferred answers get higher scores.
+
+### Two ways to use preferences
+
+**RLHF with PPO (the standard).** Train a reward model with the Bradley-Terry loss, then run RL: sample answers from the policy, score them with the reward model, update with PPO, with a KL penalty to the SFT model. Four models in memory (policy, reference, reward, value), and the reward model has blind spots the policy will find.
+
+**DPO (the popular default).** Rafailov et al. (2023) showed that the KL-regularised objective has a closed-form optimum, so you can write the reward in terms of the policy itself and train directly on the pairs:
+
+$$
+\mathcal{L}_{\text{DPO}}=-\log\sigma\!\Big(\beta\Big[\log\tfrac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}-\log\tfrac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Big]\Big)
+$$
+
+**Worked example.** $\beta = 0.1$. Training so far has raised the chosen answer's log-probability by 0.5 relative to the reference and lowered the rejected one's by 0.3. Margin $= 0.1 \times (0.5 - (-0.3)) = 0.08$; $\sigma(0.08) = 0.520$; loss $= -\ln 0.520 = 0.654$, barely below the $\ln 2 = 0.693$ of no preference at all. The gradient keeps widening the gap.
+
+| | RLHF (reward model + PPO) | DPO |
+| --- | --- | --- |
+| Models in memory | 4 (policy, reference, reward, value) | 2 (policy, reference) |
+| Samples during training | yes (on-policy) | no (offline pairs) |
+| Stability and tuning effort | harder | simpler |
+| Exploits | reward-model blind spots | the pairs: length bias, over-optimisation |
+| Typical use now | frontier labs, with strong reward models | the preference stage of most open recipes (Tülu 3, Zephyr, Llama 3) |
+
+### What preferences teach, and their limits
+
+- **Teach:** helpfulness, conciseness, tone, harmlessness, refusing correctly, honesty: anything easier to judge than to write.
+- **Noisy labels:** in InstructGPT, labellers agreed with each other only about 73% of the time. A reward model can't be more consistent than its data.
+- **Reward hacking:** the policy finds what the reward model over-rates: length, confident tone, flattery (sycophancy).
+- **Offline DPO only sees its pairs.** Online or iterative DPO regenerates pairs from the current model. Tülu 3 built its preference data from its own SFT model's answers against other models'.
+
+<Callout variant="insight" title="DPO and RLHF optimise the same objective">
+DPO isn't a different goal; it's a different way to solve the same KL-regularised reward maximisation. The difference is the data: RLHF scores the model's fresh answers as it improves (online), while DPO uses pairs collected beforehand (offline). Most of the practical trade-offs follow from that.
+</Callout>
+
+<Checkpoint q="A reward model scores A at 1.2 and B at 0.4. What probability does Bradley-Terry give A winning, and what would DPO need instead of a reward model?">
+$\sigma(1.2-0.4)=\sigma(0.8)\approx0.69$. DPO needs no reward model: it uses the policy's own log-probability ratios against the reference on (chosen, rejected) pairs, scaled by β.
+</Checkpoint>
+
+## Verifiable rewards: RLVR
+
+### How it works
+
+Where correctness can be checked, replace the reward model with a program: $r = 1$ if the final answer matches, the tests pass or the constraint holds, else $r = 0$. Then run on-policy RL. The popular optimiser is **GRPO** (DeepSeekMath, 2024): for each prompt, sample a group of $G$ answers and score each against its siblings,
+
+$$
+A_i=\frac{r_i-\operatorname{mean}(r_1,\dots,r_G)}{\operatorname{std}(r_1,\dots,r_G)}
+$$
+
+Then raise the probability of every token in answers with positive advantage and lower it in negative ones. There's no value model, because the group mean is the baseline.
+
+**Worked example.** 8 samples, two correct: rewards $[1,0,0,1,0,0,0,0]$. Mean 0.25, std $\sqrt{0.25\times0.75}=0.433$. Correct answers get $+0.75/0.433 = +1.732$; wrong ones get $-0.25/0.433 = -0.577$. Rare successes get a strong push.
+
+### The zero-signal problem
+
+If all $G$ samples get the same reward, every advantage is 0 and the prompt teaches nothing. With pass rate $p$, the chance of that is $(1-p)^G + p^G$:
+
+| Pass rate $p$ | P(no signal), $G = 8$ |
+| --- | --- |
+| 1% | 92% |
+| 5% | 66% |
+| 20% | 17% |
+| 50% | 1% |
+| 95% | 66% |
+
+So RL learns most from prompts the model **sometimes** solves. That's why recipes filter prompts by difficulty, use a format SFT stage first, and **distill weak models before RL**. In the R1 paper, large-scale RL on the Qwen-32B base reached 47.0% on AIME 2024; SFT on R1's samples reached 72.6%.
+
+### What it teaches, and its limits
+
+- **Teaches:** correctness on math, code, SQL, constraint following; with long generations, reasoning behaviour such as checking and backtracking (R1-Zero: 15.6% → 71.0% on AIME, pure RL from a base model).
+- **Limits:** only checkable tasks; only prompts at the edge of the model's ability; a weak checker can be gamed (code that special-cases the tests); long generations make each step expensive.
+
+<Callout variant="trap" title='"RL can teach anything if you define the reward"'>
+RL can only **reinforce** what the model samples; it can't conjure a behaviour from nothing. If the model never puts the answer in `\boxed{}`, a reward that needs `\boxed{}` is always 0. Teach the format with SFT or add a partial format reward, then let RL improve correctness.
+</Callout>
+
+<Checkpoint q="Why do RL recipes filter prompts by difficulty?">
+Prompts the model always fails or always solves give every sample the same reward, so all advantages are 0 and there's no gradient. At a 5% pass rate, 66% of groups of 8 are uninformative. Middling pass rates give mixed groups and the most learning per sample.
+</Checkpoint>
+
+## Offline vs on-policy: forgetting and the hybrids
+
+The second axis matters as much as the first.
+
+**On-policy forgets less.** Two 2025 papers looked at why RL fine-tuning damages general skills less than SFT:
+
+- *RL's Razor* (Shenfeld, Pari, Agrawal) found forgetting is predicted by the **KL divergence between the fine-tuned and base model on the new task**. Among solutions that reach the same task accuracy, RL tends to find ones with smaller KL, because it only ever moves towards answers the model already gives.
+- *Retaining by Doing* (Chen et al.) found that **on-policy data** is the ingredient that reduces forgetting, more than the choice of loss.
+
+**Hybrids that borrow the best of each:**
+
+- **Rejection-sampling fine-tuning:** sample many answers from the model, keep the ones that pass a check or score well, and run SFT on them. The signal is still imitation, but on the model's own (filtered) answers. R1 built 600k of its 800k SFT samples this way.
+- **On-policy distillation:** the student samples; a teacher gives a log-probability for **every token** of the student's answer. Dense like SFT, on-policy like RL. Used for Qwen3's small models, and in multi-teacher form (MOPD) to merge domain experts.
+- **Online / iterative DPO:** regenerate preference pairs from the current model each round.
+
+<Checkpoint q="What is the claimed reason RL forgets less than SFT?">
+RL moves the model only towards answers it already samples, so it tends to reach solutions with low KL divergence from the base model. Forgetting tracks that KL (RL's Razor). SFT pulls towards someone else's text, however far it is.
+</Checkpoint>
+
+## Which tool for which problem
+
+The core table. "First" is what you reach for; "then" is what you add if the first isn't enough.
+
+| Problem | First | Then | Why |
+| --- | --- | --- | --- |
+| Output format, JSON/XML schema | SFT | constrained decoding for a guarantee | you can write the exact target |
+| Chat template, turn-taking, persona | SFT | — | pure imitation |
+| Tool-call **syntax** (name, argument JSON) | SFT | — | a format |
+| **Choosing** tools over a long multi-step task | SFT on traces | on-policy RL with task success as reward | success is only visible at the end |
+| Wordiness, tone, flattery | DPO | RLHF / online DPO | easier to compare than to write; needs "not this" |
+| Harmlessness, refusal calibration | SFT on refusals + preferences | RL with a rule-based or judge reward | balance helpful vs harmful by comparison |
+| Math, code, SQL correctness | SFT / distillation | **RLVR** | checkable; RL exceeds the demonstrations |
+| Long reasoning (o1/R1 style) | long chain-of-thought SFT (cold start) | **RLVR (GRPO)** | SFT gives the format; RL makes it correct |
+| Thinking on/off (hybrid modes) | SFT mixing both modes with a flag | RL across both modes | the switch is a format; quality comes from RL |
+| Saying "I don't know" | preferences or rewards built from the model's own errors | — | must follow the model's own knowledge boundary |
+| Missing or changing knowledge | **not post-training:** RAG | continued pretraining for a large domain | SFT on unknown facts increases hallucination |
+| Small model, strong skill | distillation (SFT, then on-policy) | RLVR at its level | RL on a weak model gets no signal |
+
+<DecisionTree
+	title="Which training signal fits this problem?"
+	start="know"
+	nodes={[
+		{ id: 'know', q: 'Is the model missing knowledge (facts it has never seen, or facts that change)?', options: [{ label: 'Yes', result: 'rag' }, { label: 'No, it is a behaviour or skill problem', next: 'write' }] },
+		{ id: 'write', q: 'Can you write the ideal output for each prompt, for example a format, persona or syntax?', options: [{ label: 'Yes', next: 'enough' }, { label: 'No', next: 'check' }] },
+		{ id: 'enough', q: 'Is the problem only about format or style, not about the model avoiding a habit or exceeding the examples?', options: [{ label: 'Yes', result: 'sft' }, { label: 'No', next: 'check' }] },
+		{ id: 'check', q: 'Can a program check whether an answer is correct (math, tests, schema, constraint)?', options: [{ label: 'Yes', next: 'samples' }, { label: 'No', next: 'compare' }] },
+		{ id: 'samples', q: 'Does the model already succeed on a reasonable share of prompts (roughly 10–90%)?', options: [{ label: 'Yes', result: 'rlvr' }, { label: 'No, it almost never succeeds', result: 'distill' }] },
+		{ id: 'compare', q: 'Can people or an LLM judge reliably say which of two answers is better?', options: [{ label: 'Yes', result: 'pref' }, { label: 'No', result: 'spec' }] },
+	]}
+	results={[
+		{ id: 'rag', title: 'Not a post-training problem: RAG or continued pretraining', body: 'Retrieval for facts that change or must be cited; continued pretraining for a large body of domain text, followed by SFT. Don\'t SFT on facts the model doesn\'t know: it increases hallucination.' },
+		{ id: 'sft', title: 'SFT', body: 'A few hundred to a few thousand high-quality demonstrations, loss on answer tokens only. Add constrained decoding if a format must be guaranteed.' },
+		{ id: 'rlvr', title: 'RLVR (GRPO or PPO with a checker)', body: 'Filter prompts to middling pass rates, keep a KL penalty or reference, and watch for checker exploits (for example code that special-cases tests).' },
+		{ id: 'distill', title: 'SFT or distillation first, then RLVR', body: 'Teach the format and basic skill with SFT on good solutions (from a stronger model if needed), or add a partial format reward, until the pass rate gives mixed groups. Then RL.' },
+		{ id: 'pref', title: 'Preference tuning: DPO first', body: 'Build (chosen, rejected) pairs, ideally from your own model\'s answers. Use DPO; move to online DPO or RLHF with PPO if the offline pairs run out of signal. Control for length.' },
+		{ id: 'spec', title: 'Define the target first', body: 'If nobody can write it, check it or compare it, the problem is under-specified. Write a rubric or spec; rubric-based LLM judging can then give a reward.' },
+	]}
+/>
+
+<Checkpoint q="A model's answers are correct but read as condescending. Which signal, and why not SFT alone?">
+Preferences (DPO): condescension is easy to recognise in a pair but hard to specify, and you need to push the existing habit down, which SFT can't do because it has no negative examples.
+</Checkpoint>
+
+## What each costs
+
+| | SFT | DPO | RLHF (PPO) | RLVR (GRPO) |
+| --- | --- | --- | --- | --- |
+| Label | written answer | chosen/rejected pair | comparisons → reward model | prompt + ground truth + checker |
+| Human cost per label | highest (minutes of writing) | low (seconds of judging) | low per label, many needed | almost none once the checker exists |
+| Typical data | 1k (LIMA) to about 1M (Tülu 3) | 10k–300k pairs | tens of thousands of comparisons | thousands to hundreds of thousands of prompts |
+| Compute per step | 1 forward + backward pass | 2 answers × (policy + reference) | generate + score + 4 models | generate $G$ answers per prompt + check |
+| Main risk | copying errors; forgetting | length bias; over-optimisation | reward hacking; instability | zero signal; checker exploits |
+
+**A worked comparison.** One RLVR step on 64 prompts with $G = 8$ answers of 1,000 tokens means generating $64 \times 8 \times 1{,}000 = 512{,}000$ tokens before the first gradient. The same step in SFT reads 64 ready-made answers. That's why RL dominates post-training compute for reasoning models, while SFT and DPO stay cheap.
+
+## Using it: the data decides the method
+
+In TRL the dataset format is the signal:
+
+```python
+# SFT: demonstrations
+{"messages": [{"role": "user", "content": "Classify: 'card declined twice'"},
+              {"role": "assistant", "content": "{\"category\": \"payments\"}"}]}
+
+# DPO: preferences (works with KTO / ORPO / SimPO-style trainers too)
+{"prompt": [{"role": "user", "content": "Explain a 401 error"}],
+ "chosen":   [{"role": "assistant", "content": "The request lacks valid credentials..."}],
+ "rejected": [{"role": "assistant", "content": "Great question! So, errors are..."}]}
+
+# RLVR (GRPOTrainer): prompts + a ground truth; the reward is code
+{"prompt": [{"role": "user", "content": "Refund for 3 items at $19.99 minus 10%?"}],
+ "answer": "53.97"}
+```
+
+```python
+def refund_reward(completions, answer, **kwargs):
+    """1.0 if the last number in the answer equals the ground truth (to the cent)."""
+    import re
+    out = []
+    for c, a in zip(completions, answer):
+        nums = re.findall(r"-?\d+\.?\d*", c[-1]["content"])
+        out.append(1.0 if nums and abs(float(nums[-1]) - float(a)) < 0.005 else 0.0)
+    return out
+```
+
+**Rules of thumb that hold up:**
+
+- Do **SFT first**, always, unless the model already follows the format.
+- Build preference pairs from **your own model's** answers where possible; off-the-shelf pairs teach someone else's distribution.
+- Before RLVR, **measure the pass rate** per prompt, and keep the middle band.
+- Evaluate **outside the task** after every stage; forgetting shows up there first.
+
+<ScenarioDrill
+	title="Pick the signal, then adapt when the problem changes"
+	drills={[
+		{
+			title: 'Support assistant',
+			stages: [
+				{
+					prompt: 'A 7B base model must answer support tickets in your **JSON schema** with a polite tone. You have **3,000 written example replies**.',
+					why: 'Format and tone that you can write down are imitation problems. SFT on the 3,000 replies teaches the schema and the voice in one cheap pass.',
+					options: [
+						{ label: 'SFT', verdict: 'best', note: 'You can write the target, so imitate it.' },
+						{ label: 'DPO', verdict: 'no', note: 'There are no pairs yet, and a base model needs the format first.' },
+						{ label: 'GRPO with a schema-validity reward', verdict: 'ok', note: 'Could work once the model sometimes emits the schema, but SFT is far cheaper and comes first.' },
+					],
+				},
+				{
+					prompt: 'Format is now fine, but users rate answers as **wordy** and **over-apologetic**. Writers can\'t agree on the ideal length, but easily pick the better of two.',
+					why: 'Easy to compare, hard to specify, and you need to push a habit down. Collect pairs from the current model\'s own answers and run DPO, watching length and helpfulness together.',
+					options: [
+						{ label: 'More SFT', verdict: 'no', note: 'There\'s no negative signal against the apologising habit, and writers disagree on the target.' },
+						{ label: 'DPO on own-model pairs', verdict: 'best', note: 'Comparisons are what you can produce, and the rejected answer pushes the habit down.' },
+						{ label: 'RLVR', verdict: 'no', note: 'There is no programmatic check for "not wordy" that wouldn\'t be gamed by short, unhelpful answers.' },
+					],
+				},
+				{
+					prompt: 'Now **15% of refund amounts** are wrong. The correct amount can be computed from the order data.',
+					why: 'A checkable target: RLVR with an exact-match reward from a calculator. Even better, give the model a calculator tool and train it to call it.',
+					options: [
+						{ label: 'RLVR with exact-match reward (or tool use)', verdict: 'best', note: 'Exact, cheap reward; RL improves beyond written examples.' },
+						{ label: 'DPO', verdict: 'ok', note: 'Pairs of correct vs wrong amounts would help, but a checker gives the same information online and for free.' },
+						{ label: 'SFT on worked solutions', verdict: 'ok', note: 'Helps, but is capped by the solutions and doesn\'t learn from the model\'s own mistakes.' },
+					],
+				},
+				{
+					prompt: 'Next month the **refund policy changes**, and will keep changing quarterly.',
+					why: 'Changing facts are a knowledge problem. Put the policy in retrieval; keep the trained behaviour (format, tone, calculation) as it is.',
+					options: [
+						{ label: 'Retrain with SFT each quarter', verdict: 'no', note: 'Slow, risks forgetting, and SFT on new facts can increase hallucination.' },
+						{ label: 'RAG over the policy documents', verdict: 'best', note: 'Updates instantly, can cite its source, no training needed.' },
+					],
+				},
+			],
+		},
+		{
+			title: 'Small math model',
+			stages: [
+				{
+					prompt: 'You want a **1.5B** model that solves competition math. It currently solves **2%** of your training problems.',
+					why: 'At a 2% pass rate about 85% of groups of 8 are all-wrong, so GRPO wastes most compute. Distil first: SFT on solutions from a strong reasoning model.',
+					options: [
+						{ label: 'GRPO right away', verdict: 'no', note: 'Mostly zero-advantage groups: almost no gradient.' },
+						{ label: 'SFT / distillation from a strong model', verdict: 'best', note: 'Shows it trajectories it can\'t find itself; R1-Distill-Qwen-1.5B came from SFT alone.' },
+						{ label: 'DPO', verdict: 'ok', note: 'Possible with correct vs wrong pairs, but distillation gives far more signal per example.' },
+					],
+				},
+				{
+					prompt: 'After distillation it solves **35%**. You want more, and have a checker for final answers.',
+					why: 'Now groups have mixed rewards. RLVR with GRPO on prompts in the middle difficulty band improves beyond the teacher\'s samples, and forgets less than more SFT.',
+					options: [
+						{ label: 'GRPO on mid-difficulty prompts', verdict: 'best', note: 'Mixed groups give strong advantages; on-policy learning.' },
+						{ label: 'More distillation', verdict: 'ok', note: 'Still useful, but capped by the teacher and off-policy.' },
+						{ label: 'On-policy distillation', verdict: 'ok', note: 'A strong alternative if a teacher is available: dense signal on its own samples, often cheaper than RL.' },
+					],
+				},
+			],
+		},
+	]}
+/>
+
+## The whole idea in six lines
+
+1. **Demonstrations** (SFT): a target per token. Teach format, syntax, persona and task shape. Can't say "not this", can't exceed the writer, can't safely add knowledge.
+2. **Preferences** (DPO, or a reward model + PPO): "A beats B". Teach qualities easier to judge than to write, with negative signal. Risks: noisy labels, length bias, reward hacking.
+3. **Verifiable rewards** (RLVR, usually GRPO): pass/fail from a checker. Teach correctness and reasoning beyond the data. Need checkable tasks and a non-trivial pass rate.
+4. **Offline vs on-policy:** learning from the model's own samples costs generation compute, but exceeds the data and forgets less.
+5. **Missing knowledge** is not a post-training problem: use RAG or continued pretraining.
+6. **Chain them:** SFT so good answers are samplable, then preferences and RL; distil into small models before RL.
+
+Back to the overview: [the post-training pipeline](/fine-tuning/foundations/post-training-pipeline/).

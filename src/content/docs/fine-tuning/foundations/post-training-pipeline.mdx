@@ -1,0 +1,376 @@
+---
+title: 'The Post-Training Pipeline: Pretraining → SFT → Preferences → RLVR'
+description: The mental model of how a base model becomes an assistant. What each training stage is, what it fixes, why SFT alone isn't enough, why the stages come in this order, and what real recipes look like.
+tags: [fine-tuning, post-training, sft, rlhf, rlvr]
+format: learn
+sidebar:
+  order: 1
+level: beginner
+prerequisites: [pretraining/objectives/causal-language-modeling]
+related: [fine-tuning/foundations/sft-vs-preference-and-rl, alignment/foundations/why-alignment, fine-tuning/peft/peft-overview]
+created: 2026-12-06
+last_reviewed: 2026-12-06
+review_interval_days: 14
+recall:
+  answer: |
+    Pretraining on trillions of tokens teaches a model language and most of what it knows, but only to continue text: ask a base model a question and it may continue with more questions. Post-training changes what the model does with what it knows. It's cheap and powerful: people preferred InstructGPT's 1.3B post-trained model over the 175B GPT-3 base, for about 1.8% of GPT-3's pretraining compute.
+
+    Post-training has three stages. **SFT** trains on written example answers: it teaches the model to answer, in the assistant format. But SFT only ever sees good answers, practises on perfect text while generating from its own, and can't be better than its examples. **Preference tuning** learns from judgements of which of two answers is better: it improves qualities that are easier to judge than to write, such as helpfulness, tone and safety. **RLVR** lets the model try problems whose answers a program can check, and rewards the correct ones: it improves correctness and produced the reasoning models.
+
+    The order matters because each stage builds on the last: SFT makes the model produce proper answers, and only then is there something to compare or check. Real recipes follow it: InstructGPT (SFT → reward model → PPO), Tülu 3 (SFT → DPO → RLVR) and DeepSeek-R1 (SFT and RL alternating), and the big model is then distilled into smaller ones.
+  chains:
+    - claim: 'A base model with the right knowledge can still be a bad assistant.'
+      because: 'pretraining rewards predicting the next token of internet text, so it continues the prompt the way text usually continues, not the way a helpful answer would.'
+    - claim: 'Post-training is cheap compared with pretraining, yet changes the model a lot.'
+      because: 'it doesn''t teach new knowledge; it selects which of the behaviours the model already learned gets expressed.'
+    - claim: 'SFT alone isn''t enough.'
+      because: 'it only sees good answers (no "not this"), practises on perfect text but generates from its own, and is capped by the quality of its examples.'
+    - claim: 'Preferences are used for helpfulness, tone and safety.'
+      because: 'judging which of two answers is better is far easier and more consistent than writing the perfect answer.'
+    - claim: 'SFT comes before preference tuning and RLVR.'
+      because: 'the later stages improve answers the model already gives; a base model rarely gives a proper answer, so there''s nothing useful to compare or check yet.'
+  numbers:
+    - { meaning: 'Human preference: InstructGPT 1.3B vs GPT-3 175B', value: '1.3B preferred, with 100× fewer parameters' }
+    - { meaning: 'InstructGPT 175B post-training compute vs GPT-3 pretraining', value: '4.9 (SFT) + 60 (RL) = 64.9 vs 3,640 petaflop/s-days ≈ 1.8%' }
+    - { meaning: 'InstructGPT data: SFT prompts · reward-model prompts · RL prompts', value: 'about 13k · 33k · 31k' }
+    - { meaning: 'DeepSeek-R1-Zero on AIME 2024, before → after RL with checkable rewards', value: '15.6% → 71.0%' }
+  traps:
+    - '"Post-training teaches the model new knowledge." It mostly changes behaviour; knowledge comes from pretraining or retrieval.'
+    - '"A bigger base model always beats a smaller tuned one." InstructGPT''s 1.3B tuned model was preferred over 175B GPT-3.'
+    - '"RLHF, DPO and GRPO are three versions of one method." RLHF is a source of reward (human preferences), DPO is a loss that skips RL, GRPO is an RL optimiser.'
+    - '"Post-training is always cheap." SFT and DPO are; large-scale RL for reasoning models can rival pretraining compute.'
+  redraw: 'The pipeline as four boxes: pretraining → SFT → preference tuning → RLVR. Under each write its data, the analogy (library / worked examples / critic / answer key) and the one thing it fixes. Then draw SFT''s three limits as arrows to the stages that fix them.'
+references:
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+  - title: Lambert et al. (2024). Tülu 3 — Pushing Frontiers in Open Language Model Post-Training
+    url: https://arxiv.org/abs/2411.15124
+  - title: DeepSeek-AI (2025). DeepSeek-R1 — Incentivizing Reasoning Capability in LLMs via Reinforcement Learning
+    url: https://arxiv.org/abs/2501.12948
+  - title: Qwen Team (2025). Qwen3 Technical Report
+    url: https://arxiv.org/abs/2505.09388
+  - title: Thinking Machines Lab (2025). On-Policy Distillation
+    url: https://thinkingmachines.ai/blog/on-policy-distillation/
+  - title: Ma et al. (2026). MOPD — Multi-Teacher On-Policy Distillation for Capability Integration in LLM Post-Training
+    url: https://arxiv.org/abs/2606.30406
+  - title: Lambert (2025). Reinforcement Learning from Human Feedback (book)
+    url: https://rlhfbook.com/
+practice:
+  recall:
+    - q: What does each stage of LLM training add, from pretraining to RLVR?
+      type: concept
+      level: 1
+      a: |
+        - **Pretraining:** language, knowledge and skills, from predicting the next token of huge amounts of text. Result: a base model that continues text.
+        - **SFT:** the assistant behaviour (answer the question, in turns, in the right format), from written example answers.
+        - **Preference tuning:** qualities easier to judge than to write (helpfulness, tone, safety), from "this answer is better than that one".
+        - **RLVR:** correctness on tasks a program can check (math, code), from trying and being told right or wrong.
+
+        **Catch.** Pretraining gives almost all the knowledge; the other stages change behaviour.
+    - q: Why isn't a pretrained base model already a good assistant?
+      type: why
+      level: 1
+      a: |
+        **Answer.** It was trained to continue internet text, not to help.
+
+        **Example.** Prompt "How do I treat a fever in a toddler?" and a base model may continue with "How do I treat a cough?", like a list of forum questions, because that's a likely continuation.
+
+        **Why it matters.** The knowledge is there: InstructGPT's 1.3B post-trained model was preferred over 175B GPT-3. The gap is behaviour.
+    - q: What are SFT's three limits?
+      type: concept
+      level: 1
+      a: |
+        1. **It only sees good answers.** It can make good behaviour more likely, but has no way to say "not this" about a bad habit.
+        2. **It practises on perfect text but generates from its own.** In training, every next token is predicted after the correct previous tokens. In use, after its own, so after one mistake it's somewhere it never practised (exposure bias).
+        3. **It can't beat its examples.** The best it can do is copy the writers, mistakes included.
+
+        **Follow-up.** Preference tuning fixes 1 (the rejected answer says "not this"); training on the model's own attempts (RL) addresses 2 and 3.
+    - q: Why does SFT come before preference tuning and RLVR?
+      type: why
+      level: 1
+      a: |
+        **Answer.** The later stages improve answers the model already gives.
+
+        **Why.** Preference tuning compares the model's answers; RLVR checks them. A base model rarely produces a proper answer at all, so there would be nothing useful to compare or check.
+
+        **Analogy.** You learn from worked examples before a critic's feedback on your drafts is useful.
+    - q: Name three post-training recipes and their stages.
+      type: concept
+      level: 2
+      a: |
+        - **InstructGPT (2022):** SFT → reward model → RL (PPO).
+        - **Tülu 3 (2024):** SFT → DPO → RLVR.
+        - **DeepSeek-R1 (2025):** a small SFT stage → RL for reasoning → a large SFT stage on the model's own best answers → RL again. The SFT data then trains small models (distillation).
+    - q: Roughly how much compute did InstructGPT's post-training cost compared with pretraining?
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** About 1.8%.
+
+        **How.** 175B SFT: 4.9 petaflop/s-days; 175B RL: 60. Total 64.9, against 3,640 for GPT-3 pretraining: 64.9 / 3,640 ≈ 0.0178.
+
+        **Catch.** That was 2022. Today's reasoning models spend far more on RL.
+  grill:
+    - q: '"Our fine-tuned model doesn''t know our new product." Which post-training stage fixes that?'
+      type: trap
+      level: 1
+      a: |
+        **Answer.** None of them. It's a knowledge problem, not a behaviour problem.
+
+        **Why.** Post-training changes how the model uses what it knows. New or changing facts belong in retrieval (RAG), or for a large body of text, continued pretraining.
+
+        **Follow-up.** The fine-tune vs RAG decision is covered in this area's foundations.
+    - q: Users compare a 7B base model with a 1B model that went through SFT and preference tuning. Which do they prefer, and why?
+      type: scenario
+      level: 2
+      a: |
+        **Answer.** Very likely the 1B tuned model, for assistant-style requests.
+
+        **Why.** The base model knows more but answers like internet text. The tuned model answers the question, in the expected format and tone.
+
+        **Evidence.** InstructGPT 1.3B was preferred over GPT-3 175B.
+
+        **Catch.** On knowledge-heavy questions the gap narrows: a small model can't express knowledge it never learned.
+    - q: An interviewer asks "What's the difference between RLHF, DPO and GRPO?" Give the one-minute map.
+      type: compare
+      level: 2
+      a: |
+        **Answer.** They're on different axes.
+
+        - **RLHF** names where the reward comes from: human preferences, turned into a reward model, then RL.
+        - **DPO** is a way to learn from preference pairs directly, with no reward model and no RL loop.
+        - **GRPO** is an RL algorithm (like PPO) that can use any reward; it's mostly used with checkable rewards (RLVR).
+
+        **Follow-up.** The mechanics come later: the next page compares the signals, and the alignment area covers each method.
+  runit:
+    - prompt: InstructGPT 175B post-training (SFT 4.9 + RL 60 petaflop/s-days) as a percentage of GPT-3 pretraining (3,640). Print the percentage.
+      code: |
+        gpt3_pretrain = 3640.0   # petaflop/s-days
+        sft_175b = 4.9
+        ppo_ptx_175b = 60.0
+        post = sft_175b + ppo_ptx_175b
+        print(f"post-training total: {post} pf/s-days")
+        print(f"share of GPT-3 pretraining: {post / gpt3_pretrain:.2%}")
+        print(round(100 * post / gpt3_pretrain, 2))
+      answer: 1.78
+      tolerance: 0.01
+      unit: '%'
+      explain: '64.9 / 3,640 ≈ 1.78%. Making the model behave cost under 2% of teaching it language, which is why post-training was such a good deal.'
+  explain:
+    prompt: Explain the LLM post-training pipeline in under a minute.
+    script: |
+      Pretraining on trillions of tokens teaches a model language and most of what it knows, but it only learns to continue text, so a base model isn't a helpful assistant. Post-training fixes behaviour, not knowledge, and it's cheap: for InstructGPT it was under 2% of the pretraining compute, and people preferred a 1.3B tuned model to 175B GPT-3.
+
+      It has three stages. Supervised fine-tuning trains on written example answers, so the model learns to answer in the assistant format. But it only sees good answers, practises on perfect text, and can't beat its examples. So next, preference tuning learns from judgements of which of two answers is better, for things like helpfulness and safety. Then reinforcement learning with verifiable rewards lets the model try checkable problems, like math or code, and rewards correct answers; that's what produced reasoning models.
+
+      The order matters: SFT first makes the model give proper answers, and only then can you compare or check them. Real recipes, like Tülu 3 or DeepSeek-R1, follow this, and then distill the big model into small ones.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+
+## Before you start
+
+<Refresher title="Next-token prediction">
+A language model gives a probability to every possible next token, given the tokens so far. Pretraining shows it trillions of tokens of text and adjusts the weights to raise the probability of the token that actually came next. Generating text is just sampling one token at a time from those probabilities. See [causal language modeling](/pretraining/objectives/causal-language-modeling/).
+</Refresher>
+
+## The problem
+
+Give a pretrained base model the prompt "How do I treat a fever in a toddler?" It may continue:
+
+> How do I treat a cough? How do I know if it's serious? Posted by worried_mom in Parenting…
+
+That's a perfectly good continuation of internet text, which is what pretraining optimised. It isn't an answer.
+
+The knowledge is in there. The problem is **behaviour**. The InstructGPT paper (Ouyang et al., 2022) measured how big that gap is:
+
+- people preferred answers from a **1.3B** post-trained model over the **175B** GPT-3 base, a model with 100× more parameters;
+- the 175B post-training cost **4.9 + 60 = 64.9** petaflop/s-days (SFT + RL), against **3,640** for GPT-3 pretraining: about **1.8%**.
+
+So post-training is the cheapest, highest-leverage step in building an assistant.
+
+<Checkpoint q="If a 1.3B tuned model beats a 175B base model, what does that say post-training adds?">
+Mostly behaviour, not knowledge. The 175B model knows more; it just doesn't express it as helpful answers. Post-training changes which of the model's possible behaviours comes out.
+</Checkpoint>
+
+## The idea
+
+**Pretraining decides what the model can do. Post-training decides what it does.**
+
+Think of how a person becomes good at a job:
+
+| Stage | Like… | The model learns from | What it fixes |
+| --- | --- | --- | --- |
+| Pretraining | reading a whole library | trillions of tokens of raw text | knowledge, language, skills |
+| **SFT** (supervised fine-tuning) | studying worked examples from a teacher | written example answers to prompts | answers the question, in the assistant format |
+| **Preference tuning** | a critic saying which of your two drafts is better | judgements "answer A is better than B" | helpfulness, tone, safety |
+| **RLVR** (RL with verifiable rewards) | a practice exam with an answer key | its own attempts, marked right or wrong by a program | correctness on math, code and other checkable tasks |
+
+Each stage is a different kind of **feedback**: example answers, comparisons, right/wrong. The rest of this page explains what each stage does and why one isn't enough. How the feedback signals differ in detail is the subject of the next page.
+
+<Checkpoint q="Which stage gives the model its knowledge, and what do the other stages change?">
+Pretraining gives almost all the knowledge, language and skills. SFT, preference tuning and RLVR change behaviour: whether the model answers at all, in what format and tone, and how reliably it gets checkable answers right.
+</Checkpoint>
+
+## The stages one by one
+
+### Pretraining: what the model can do
+
+Next-token prediction on raw text: about 15 trillion tokens for Llama 3. This is where almost all the compute and almost all the knowledge goes. The result is a **base model**: fluent, knowledgeable, and with no idea it's supposed to help. Details are in the [pretraining area](/pretraining/objectives/causal-language-modeling/).
+
+### SFT: show it what an answer looks like
+
+**Supervised fine-tuning** (also called instruction tuning) trains on pairs of a prompt and a written answer, produced by people or by a stronger model. The loss is the same next-token loss as pretraining, but only on the answer tokens, and the text is wrapped in a **chat template** that marks who is speaking.
+
+- **What it teaches:** to answer instead of continue, the turn structure, formats (lists, JSON, tool calls), persona and style.
+- **How much data:** surprisingly little. InstructGPT used about 13k prompts; the LIMA paper got a strong assistant from 1,000 carefully chosen examples; Tülu 3 used about 940k.
+
+### Why SFT isn't enough
+
+SFT gets a model to behave like an assistant. It has three built-in limits, and each one is a reason the later stages exist.
+
+**1. It only ever sees good answers.** SFT's loss raises the probability of the tokens in the example answer, and nothing else. A bad answer never appears in training, so there's nothing that pushes it *down*.
+
+*Example.* Your model opens every reply with "Great question!". You add 5,000 examples that start directly with the answer. The habit becomes less likely, but it isn't forbidden: it keeps some probability and comes back on prompts that don't look like your examples. You can add good examples, but you can't say "not this".
+
+**2. It practises on perfect text, but generates from its own.** In training, the model predicts each next token after the *correct* previous tokens, taken from the example. This is called **teacher forcing**. In use, it predicts after the tokens *it* generated. As long as it doesn't slip, the two look the same. After one mistake, it's in a situation it never practised: continuing from a wrong step.
+
+*Example.* In a math solution, the model writes "12 × 4 = 46" in step two. Every training example had correct steps, so it has never seen text that continues from a wrong one. It doesn't notice and repair the mistake; it builds the rest of the solution on 46. This gap between training and use is called **exposure bias**. It's explained in more detail in the [exposure bias page](/pretraining/objectives/exposure-bias/), and its effect on fine-tuned models is covered in the SFT section of this area.
+
+**3. It can't be better than its examples.** The best a perfectly trained SFT model can do is reproduce its writers, including their mistakes and their style. For hard tasks, such as competition math or long code, people can't write enough perfect answers, and the model can't learn to go beyond the ones they did write.
+
+| SFT's limit | What would fix it | Stage that provides it |
+| --- | --- | --- |
+| Never sees a bad answer | an explicit "this one is worse" | preference tuning |
+| Practises only on perfect text | practice on its own answers, mistakes included | RL (preference RL or RLVR) |
+| Capped by its examples | feedback that rewards *any* better answer, not one fixed answer | RL, especially RLVR |
+
+There's also a fourth trap: SFT is a poor way to add **knowledge**. A model fine-tuned on facts it didn't know learns to state things confidently anyway. The [next page](/fine-tuning/foundations/sft-vs-preference-and-rl/#what-it-cant-teach) covers this.
+
+<Checkpoint q="Name SFT's three limits, and which later stage addresses each.">
+1. It only sees good answers, so it can't learn "not this": preference tuning, where the rejected answer pushes the habit down. 2. It practises on perfect text but generates from its own, so it never learns to continue from its mistakes (exposure bias): RL, which trains on the model's own answers. 3. It can't beat its examples: RL, especially RLVR, which rewards any correct answer the model finds.
+</Checkpoint>
+
+### Preference tuning: learn what "better" means
+
+Writing the perfect answer is hard. Judging which of two answers is better is easy, fast and more consistent. Preference tuning uses that.
+
+The data is a prompt with two answers and a label saying which one people preferred. There are two main ways to learn from it:
+
+- **RLHF** (reinforcement learning from human feedback), the classic route: first train a separate **reward model** that learns to score answers the way people would; then let the assistant generate answers, score them, and update it to get higher scores. ChatGPT was built this way.
+- **DPO** (direct preference optimization), the popular shortcut: learn directly from the pairs, with no reward model and no generating during training. Cheaper and simpler.
+
+**What it teaches:** helpfulness, harmlessness, tone, conciseness, honesty. These are qualities you recognise more easily than you can write.
+
+**Its main risk: reward hacking.** A reward model is a learned guess at what people like, and it has blind spots. If it slightly over-rates long answers, the assistant learns to write long answers whether or not they help. Every RL method keeps the model close to its SFT starting point to limit this.
+
+### RLVR: reward what you can check
+
+Some answers can be checked by a program: does the final math answer match the key, do the unit tests pass, does the output follow the instruction "exactly three bullet points"? **RLVR** uses that check as the reward. The model attempts each problem several times, and correct attempts are made more likely.
+
+- **What it teaches:** correctness, and given room for long answers, **reasoning**: trying an approach, checking it, backtracking. This is how o1-style and R1-style reasoning models were trained.
+- **The evidence:** DeepSeek-R1-Zero applied it directly to a base model and went from **15.6% to 71.0%** on the AIME 2024 math competition.
+- **Its limits:** it only works where a checker exists, and only on problems the model sometimes solves. If every attempt is wrong, every reward is 0 and there's nothing to learn from.
+
+<Callout variant="misconception" title='"RLHF, DPO and GRPO are three versions of the same thing"'>
+They are on different axes. **RLHF** names a source of reward: human preferences, through a reward model. **DPO** is a way to learn from preference pairs that skips the reward model and RL entirely. **GRPO** is an RL algorithm, like PPO, that can use any reward, and is mostly used with verifiable rewards. A precise sentence: "Tülu 3 uses DPO for preferences, then RLVR; R1 uses GRPO with verifiable rewards." The alignment area explains each one.
+</Callout>
+
+<Checkpoint q="In one line each: what does SFT, preference tuning and RLVR learn from, and what does each mainly fix?">
+SFT learns from written example answers, copying them; it fixes the assistant behaviour and format. Preference tuning learns from judgements of which of two answers is better; it fixes qualities easier to judge than to write (helpfulness, tone, safety). RLVR learns from its own attempts, marked right or wrong by a program; it fixes correctness on checkable tasks such as math and code.
+</Checkpoint>
+
+## Three recipes, and where things are now
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Three landmark post-training recipes. Blue = learning from examples (SFT), orange = preferences, green = RL with verifiable rewards."
+	chart={`flowchart TB
+    subgraph I["InstructGPT, 2022"]
+      direction LR
+      I0["GPT-3 base"] --> I1["SFT ~13k prompts"] --> I2["Reward model ~33k prompts"] --> I3["RL (PPO) ~31k prompts"]
+    end
+    subgraph T["Tulu 3, 2024"]
+      direction LR
+      T0["Llama 3.1 base"] --> T1["SFT ~940k"] --> T2["DPO preference pairs"] --> T3["RLVR math / instructions"]
+    end
+    subgraph R["DeepSeek-R1, 2025"]
+      direction LR
+      R0["V3 base"] --> R1["Small SFT: long reasoning examples"] --> R2["RL for reasoning"] --> R3["Large SFT on own best answers ~800k"] --> R4["RL for all tasks"]
+      R3 --> R5["Distill: SFT small models"]
+    end
+    I ~~~ T
+    T ~~~ R
+    style I1 fill:#2980b9,color:#fff
+    style T1 fill:#2980b9,color:#fff
+    style R1 fill:#2980b9,color:#fff
+    style R3 fill:#2980b9,color:#fff
+    style R5 fill:#2980b9,color:#fff
+    style I2 fill:#e67e22,color:#fff
+    style I3 fill:#e67e22,color:#fff
+    style T2 fill:#e67e22,color:#fff
+    style T3 fill:#27ae60,color:#fff
+    style R2 fill:#27ae60,color:#fff
+    style R4 fill:#27ae60,color:#fff`}
+/>
+</Redraw>
+
+**InstructGPT (2022): the standard.** SFT → reward model → RL. This is the "RLHF" behind ChatGPT, and the version interviewers mean by default.
+
+**Tülu 3 (2024): the open recipe.** SFT on about 940k examples, then DPO on preference pairs, then RLVR on math and precise instruction following. Each stage improved different things: DPO mainly chat quality and instruction following, RLVR mainly math and following constraints.
+
+**DeepSeek-R1 (2025): reasoning.** R1-Zero showed that RL alone can produce long reasoning, but its answers mixed languages and were hard to read. R1 fixed that by alternating: a small SFT stage on a few thousand long reasoning examples, RL for reasoning, then a large SFT stage on about 800k of the model's own best answers (sampled and filtered), and a final RL stage for general helpfulness and safety. The same 800k examples then trained small Qwen and Llama models with SFT alone: **distillation**.
+
+**Where things are now (2025–2026):**
+
+- **Multi-stage pipelines** that alternate SFT and RL are the norm. Qwen3 used four stages, then distilled into its small models.
+- **Distillation for small models**, increasingly **on-policy**: the small model writes its own answer and a big teacher model grades every token of it. That's cheaper and works better than running RL on each small model.
+- **Specialist teachers, merged.** Train separate RL experts per domain (math, code, agents), then fuse them into one model with **multi-teacher on-policy distillation (MOPD)**: Xiaomi's MiMo-V2-Flash (2026), also used in Solar Open 2.
+- **RL compute is growing fast,** and multi-step tool use (agents) is the current frontier.
+
+<Callout variant="trap" title="Post-training is not always cheap any more">
+The "about 2% of pretraining" figure is from InstructGPT in 2022. SFT and DPO are still cheap. Large-scale RL for reasoning is not, because the model generates long answers for every problem at every step. In 2025 xAI said Grok 4's RL used compute on the scale of pretraining. In an interview, say which kind of post-training you mean.
+</Callout>
+
+<Checkpoint q="What did DeepSeek-R1 add on top of R1-Zero's pure RL, and why?">
+SFT stages around the RL: a small SFT stage on long reasoning examples first, then a large SFT stage on the model's own best answers, then a final RL stage. R1-Zero reasoned well but mixed languages and was hard to read. SFT fixed readability, and the later stages added general helpfulness.
+</Checkpoint>
+
+## Why this order
+
+Each stage makes the next one work.
+
+1. **Pretraining before everything:** no amount of post-training adds knowledge the base model lacks.
+2. **SFT before preferences and RL:** the later stages improve answers the model already gives. A base model rarely gives a proper answer, so there's nothing useful to compare or check. After SFT, good answers are common enough to work with.
+3. **Preferences, then RLVR:** preferences cover general quality and safety, where no checker exists; RLVR then sharpens checkable skills, where the reward can't be fooled the way a learned reward model can.
+4. **Distillation last:** once a big model has the behaviour, copying it into small models is cheaper and better than repeating everything for each one.
+
+<Checkpoint q="Why can't you start post-training with preference tuning or RLVR on a base model?">
+Both improve answers the model already produces: preferences compare them, RLVR checks them. A base model rarely produces a proper answer, so comparisons are between two non-answers and checks almost always fail. SFT first makes proper answers common.
+</Checkpoint>
+
+## Where each part is covered
+
+| Question | Where |
+| --- | --- |
+| Which signal fixes which problem? SFT vs preferences vs RL in detail | [SFT vs preference tuning vs RL](/fine-tuning/foundations/sft-vs-preference-and-rl/) (next page) |
+| Should I fine-tune at all, or prompt, or use RAG? | the next foundations pages |
+| How SFT works: loss, templates, what it learns, exposure bias | the SFT section of this area |
+| Doing it cheaply | [PEFT](/fine-tuning/peft/peft-overview/) |
+| Reward models, PPO, DPO, GRPO, RLVR | the alignment area, starting from [why alignment](/alignment/foundations/why-alignment/) |
+
+## The whole idea in five lines
+
+1. **Pretraining** gives knowledge and skills; a base model only continues text.
+2. **SFT** learns from written example answers and turns the model into an assistant. But it never sees bad answers, practises only on perfect text, and can't beat its examples.
+3. **Preference tuning** learns from "A is better than B" (via a reward model and RL, or directly with DPO): helpfulness, tone, safety. Its risk is reward hacking.
+4. **RLVR** lets the model attempt checkable problems and rewards correct answers: correctness and reasoning.
+5. **The order matters:** SFT makes proper answers common, later stages compare and check them, and distillation copies the result into small models.
+
+Next: [SFT vs preference tuning vs RL](/fine-tuning/foundations/sft-vs-preference-and-rl/), the decision page for which tool fixes which problem.

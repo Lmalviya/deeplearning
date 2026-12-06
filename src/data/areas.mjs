@@ -59,10 +59,12 @@ export const AREAS = [
 		blurb: 'When to fine-tune, parameter-efficient methods, and teaching new capabilities.',
 		topics: [
 			{ id: 'foundations', label: 'Foundations' },
+			{ id: 'sft', label: 'How SFT works' },
+			{ id: 'data', label: 'SFT data' },
 			{ id: 'peft', label: 'Parameter-efficient (PEFT)' },
-			{ id: 'objectives', label: 'Objectives & capabilities' },
-			{ id: 'hyperparameters', label: 'Hyperparameters' },
-			{ id: 'diagnostics', label: 'Diagnostics' },
+			{ id: 'training', label: 'Running a fine-tune' },
+			{ id: 'failure-modes', label: 'What goes wrong' },
+			{ id: 'capabilities', label: 'Teaching a skill' },
 		],
 	},
 	{

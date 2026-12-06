@@ -548,30 +548,18 @@ concepts:
     level: advanced
     definition: An ordered playbook for loss spikes, divergence and NaNs, with causes at scale and standard remedies.
     aliases: [loss spike, loss spikes, training instability, divergence, NaN loss, NaNs, restart and skip]
-  - id: full-fine-tuning
-    title: Full Fine-Tuning (When It Is Worth It)
-    path: fine-tuning/foundations/full-fine-tuning
+  - id: post-training-pipeline
+    title: 'The Post-Training Pipeline: Pretraining → SFT → Preferences → RLVR'
+    path: fine-tuning/foundations/post-training-pipeline
+    level: beginner
+    definition: The stages that turn a base model into an assistant (SFT, preference tuning, RL with verifiable rewards), what each fixes, and how modern recipes chain them.
+    aliases: [post-training pipeline, post-training, LLM post-training, RLVR, reinforcement learning with verifiable rewards]
+  - id: sft-vs-preference-and-rl
+    title: 'SFT vs Preference Tuning vs RL: Which Tool Fixes Which Problem'
+    path: fine-tuning/foundations/sft-vs-preference-and-rl
     level: intermediate
-    definition: Training all weights of a pretrained model on task or instruction data; powerful, memory-hungry and prone to forgetting.
-    aliases: [full fine-tuning, full fine-tune, full finetuning, full-parameter fine-tuning]
-  - id: catastrophic-forgetting
-    title: Catastrophic Forgetting
-    path: fine-tuning/foundations/catastrophic-forgetting
-    level: intermediate
-    definition: Loss of previously learned abilities when fine-tuning on a narrow new objective, detected with a regression suite.
-    aliases: [catastrophic forgetting, forgetting, replay, rehearsal, EWC, WiSE-FT, regression suite, regression eval]
-  - id: fine-tuning-decision-framework
-    title: Fine-Tuning Decision Framework (Symptom → Root Cause → Intervention)
-    path: fine-tuning/foundations/fine-tuning-decision-framework
-    level: intermediate
-    definition: Diagnose the symptom and root cause before choosing the cheapest effective intervention and training method.
-    aliases: [decision framework, intervention menu, when to fine-tune, fine-tuning decision]
-  - id: capability-gap-diagnosis
-    title: Capability-Gap Diagnosis (Knowledge, Vocabulary, Instruction Following, Formatting)
-    path: fine-tuning/foundations/capability-gap-diagnosis
-    level: intermediate
-    definition: Tests that separate vocabulary vs content mismatch and comprehension, instruction-following, knowledge, reasoning and formatting failures.
-    aliases: [capability gap, knowledge gap, instruction-following gap, content gap, vocabulary mismatch, distribution mismatch, fertility ratio]
+    definition: What demonstrations, preferences and verifiable rewards can each teach a model, what each costs, and how to choose one for a given problem.
+    aliases: [SFT vs RLHF, SFT vs RL, SFT vs DPO, on-policy vs offline, training signal choice]
   - id: peft-overview
     title: 'PEFT: Why It Exists and How to Choose'
     path: fine-tuning/peft/peft-overview
@@ -638,108 +626,6 @@ concepts:
     level: advanced
     definition: Jointly initialising quantized weights and LoRA factors so Q + BA approximates the original weights.
     aliases: [LoftQ]
-  - id: domain-adaptation
-    title: Domain Adaptation (Continued Pretraining, Tokenizer Extension, CPT → SFT)
-    path: fine-tuning/objectives/domain-adaptation
-    level: intermediate
-    definition: Adapting a model to a specialised domain with continued pretraining on domain text, optional tokenizer extension, then SFT.
-    aliases: [domain adaptation, continued pretraining, continued pre-training, DAPT, domain-adaptive pretraining, CPT, tokenizer extension, vocabulary extension]
-  - id: instruction-tuning
-    title: Instruction Tuning (SFT)
-    path: fine-tuning/objectives/instruction-tuning
-    level: intermediate
-    definition: Supervised fine-tuning on instruction–response pairs with response-only loss to make a base model follow requests.
-    aliases: [instruction tuning, instruction-tuning, SFT, supervised fine-tuning, loss masking, self-instruct, LIMA, Alpaca]
-  - id: sft-data-preparation
-    title: SFT Data Preparation Pipeline
-    path: fine-tuning/objectives/sft-data-preparation
-    level: intermediate
-    definition: Cleaning, deduplicating, masking, splitting and batching instruction data without silent bugs.
-    aliases: [SFT data preparation, sequence packing, packing, near-duplicate detection, MinHash, decontamination]
-  - id: chat-templates
-    title: Chat Templates and Special Tokens
-    path: fine-tuning/objectives/chat-templates
-    level: beginner
-    definition: The rule and special tokens that serialise a multi-role conversation into one token sequence.
-    aliases: [chat template, chat templates, ChatML, apply_chat_template, generation prompt, special tokens]
-  - id: tool-calling
-    title: Tool Use and Function Calling
-    path: fine-tuning/objectives/tool-calling
-    level: intermediate
-    definition: Training and diagnosing models that emit structured tool calls, use results, and decide when not to call.
-    aliases: [tool use, tool calling, function calling, tool calls, BFCL, parallel function calling]
-  - id: structured-output
-    title: Structured Output and Constrained Decoding
-    path: fine-tuning/objectives/structured-output
-    level: intermediate
-    definition: Producing schema-valid output; separating validity from content and using grammar-constrained decoding.
-    aliases: [structured output, constrained decoding, grammar-constrained decoding, JSON mode, guided decoding]
-  - id: code-models
-    title: Training Code Models
-    path: fine-tuning/objectives/code-models
-    level: intermediate
-    definition: Code-specific data, execution feedback (rejection sampling, RL) and repository context for training code LLMs.
-    aliases: [code models, code LLM, code generation, execution feedback, rejection sampling, OSS-Instruct, WizardCoder, The Stack]
-  - id: fill-in-the-middle
-    title: Fill-in-the-Middle (FIM)
-    path: fine-tuning/objectives/fill-in-the-middle
-    level: intermediate
-    definition: Rearranging documents into prefix-suffix-middle order so a causal model learns code infilling.
-    aliases: [fill-in-the-middle, FIM, infilling, PSM, SPM, FIM rate]
-  - id: reasoning-training
-    title: Reasoning Training (CoT Distillation, Thinking Tokens, the R1 Recipe)
-    path: fine-tuning/objectives/reasoning-training
-    level: advanced
-    definition: Training multi-step reasoning with chain-of-thought distillation, rejection sampling and RL with verifiable rewards.
-    aliases: [reasoning training, chain-of-thought, chain of thought, CoT, CoT distillation, thinking tokens, DeepSeek-R1, R1-Zero, perturbation test, RLVR]
-  - id: multilingual
-    title: Multilingual Capability (Diagnosis and Adaptation)
-    path: fine-tuning/objectives/multilingual
-    level: intermediate
-    definition: Diagnosing language gaps via tokenizer coverage, data volume and cross-lingual transfer, and choosing fixes by cost.
-    aliases: [multilingual, cross-lingual transfer, token tax, curse of multilinguality, language confusion]
-  - id: refusal-calibration
-    title: Safety and Refusal Calibration
-    path: fine-tuning/objectives/refusal-calibration
-    level: intermediate
-    definition: Measuring and balancing over-refusal and under-refusal, and fixing keyword-triggered refusals.
-    aliases: [refusal calibration, over-refusal, under-refusal, exaggerated safety, XSTest]
-  - id: slm-training
-    title: Small Language Model (SLM) Training
-    path: fine-tuning/objectives/slm-training
-    level: intermediate
-    definition: Data quality, synthetic data, distillation and capability focus as the levers for strong small models.
-    aliases: [SLM training, small language model, small language models, SLM, SLMs, Phi-3, textbooks are all you need, synthetic data, tied embeddings]
-  - id: knowledge-distillation
-    title: Knowledge Distillation
-    path: fine-tuning/objectives/knowledge-distillation
-    level: intermediate
-    definition: Training a small student on a large teacher's outputs or distributions, with temperature-softened KL.
-    aliases: [knowledge distillation, distillation, distil, distill, soft labels, teacher model, student model, logit distillation, response distillation]
-  - id: llm-vs-slm
-    title: LLM vs SLM (Choosing Model Size)
-    path: fine-tuning/objectives/llm-vs-slm
-    level: intermediate
-    definition: Where large models genuinely beat small ones and vice versa, and how to choose or route between them.
-    aliases: [LLM vs SLM, model size choice, model routing, LLM routing]
-  - id: fine-tuning-hyperparameters
-    title: Fine-Tuning Hyperparameters
-    path: fine-tuning/hyperparameters/fine-tuning-hyperparameters
-    level: intermediate
-    definition: Learning rate, schedule, epochs, batch size and search strategy for full and LoRA fine-tuning.
-    aliases: [fine-tuning hyperparameters, fine-tuning learning rate, LoRA learning rate, number of epochs, ASHA]
-  - id: fine-tuning-triage
-    title: Fine-Tuning Triage (Underfit, Overfit, Forgetting, Data Problems)
-    path: fine-tuning/diagnostics/fine-tuning-triage
-    level: intermediate
-    definition: Diagnosing an underperforming fine-tune from train/val curves, capability evals and output inspection.
-    aliases: [fine-tuning triage, overfitting, underfitting, data problem, data quality issues]
-  - id: rag-vs-fine-tuning
-    title: RAG vs Fine-Tuning
-    path: fine-tuning/foundations/rag-vs-fine-tuning
-    level: intermediate
-    definition: Choosing between retrieval at query time (knowledge) and weight updates (behaviour), and combining them.
-    aliases: [RAG, retrieval-augmented generation, retrieval augmented generation, RAG vs fine-tuning, RAFT]
 missing:
   - term: Lion optimizer
     aliases: [Lion]
