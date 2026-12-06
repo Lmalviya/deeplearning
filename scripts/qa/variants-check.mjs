@@ -19,58 +19,72 @@ const sb = await page.evaluate(() => {
 	const links = [...document.querySelectorAll('#starlight__sidebar a')].map((a) => a.textContent.trim());
 	return { boxes: document.querySelectorAll('#starlight__sidebar input.sb-check').length, ia3: links.some((t) => /IA³|IA3/.test(t)), round: document.querySelector('.sb-round')?.textContent ?? '' };
 });
-check('sidebar has 11 tick boxes', sb.boxes === 11, `${sb.boxes}; ${sb.round.trim()}`);
+check('sidebar has 14 tick boxes (11 PEFT + 3 foundations)', sb.boxes === 14, `${sb.boxes}; ${sb.round.trim()}`);
 check('no IA³ in sidebar', !sb.ia3);
 
-// Decision tree: walk every path.
-const tree = page.locator('.dtree');
-const seen = new Set();
-async function walk(depth = 0) {
-	const result = tree.locator('.dt-result-title');
-	if (await result.count()) {
-		seen.add(await result.textContent());
-		return;
-	}
-	const n = await tree.locator('.dt-options button').count();
-	for (let i = 0; i < n; i++) {
-		await tree.locator('.dt-options button').nth(i).click();
-		await walk(depth + 1);
-		await tree.getByRole('button', { name: '← Back one step' }).click();
-	}
-}
-await tree.scrollIntoViewIfNeeded();
-await walk();
-check('decision tree reaches all 6 results', seen.size === 6, [...seen].join(', '));
-await tree.screenshot({ path: `${outDir}/tree.png` });
-
-// Drills: every option in every stage shows feedback; twists advance.
-const drill = page.locator('.sdrill');
-await drill.scrollIntoViewIfNeeded();
-const nDrills = await drill.locator('.sd-tab').count();
-let stages = 0;
-let ok = true;
-for (let d = 0; d < nDrills; d++) {
-	await drill.locator('.sd-tab').nth(d).click();
-	for (;;) {
-		const opts = drill.locator('.sd-opt');
-		const n = await opts.count();
-		let best = 0;
-		for (let i = 0; i < n; i++) {
-			await opts.nth(i).click();
-			if (!(await drill.locator('.sd-feedback').isVisible())) ok = false;
-			if (await opts.nth(i).evaluate((e) => e.classList.contains('sd-best'))) best++;
+// Decision tree: walk every path. Drills: every option shows feedback, one best per stage.
+async function checkTree(label, expected, shot) {
+	const tree = page.locator('.dtree');
+	const seen = new Set();
+	async function walk() {
+		const result = tree.locator('.dt-result-title');
+		if (await result.count()) {
+			seen.add(await result.textContent());
+			return;
 		}
-		if (best !== 1) ok = false;
-		stages++;
-		const twist = drill.getByRole('button', { name: 'Now the problem changes →' });
-		if (await twist.count()) await twist.click();
-		else break;
+		const n = await tree.locator('.dt-options button').count();
+		for (let i = 0; i < n; i++) {
+			await tree.locator('.dt-options button').nth(i).click();
+			await walk();
+			await tree.getByRole('button', { name: '← Back one step' }).click();
+		}
+	}
+	await tree.scrollIntoViewIfNeeded();
+	await walk();
+	check(`${label}: decision tree reaches all ${expected} results`, seen.size === expected, [...seen].join(', '));
+	if (shot) await tree.screenshot({ path: `${outDir}/${shot}` });
+}
+async function checkDrills(label, shot) {
+	const drill = page.locator('.sdrill');
+	await drill.scrollIntoViewIfNeeded();
+	const nDrills = await drill.locator('.sd-tab').count();
+	let stages = 0;
+	let ok = true;
+	for (let d = 0; d < nDrills; d++) {
+		await drill.locator('.sd-tab').nth(d).click();
+		for (;;) {
+			const opts = drill.locator('.sd-opt');
+			const n = await opts.count();
+			let best = 0;
+			for (let i = 0; i < n; i++) {
+				await opts.nth(i).click();
+				if (!(await drill.locator('.sd-feedback').isVisible())) ok = false;
+				if (await opts.nth(i).evaluate((e) => e.classList.contains('sd-best'))) best++;
+			}
+			if (best !== 1) ok = false;
+			stages++;
+			const twist = drill.getByRole('button', { name: 'Now the problem changes →' });
+			if (await twist.count()) await twist.click();
+			else break;
+		}
+	}
+	check(`${label}: every drill stage gives feedback and has exactly one best option`, ok && nDrills > 0, `${nDrills} drills, ${stages} stages`);
+	if (shot) {
+		await drill.locator('.sd-tab').nth(0).click();
+		await drill.locator('.sd-opt').nth(0).click();
+		await drill.screenshot({ path: `${outDir}/${shot}` });
 	}
 }
-check('every drill stage gives feedback and has exactly one best option', ok, `${nDrills} drills, ${stages} stages`);
-await drill.locator('.sd-tab').nth(0).click();
-await drill.locator('.sd-opt').nth(3).click();
-await drill.screenshot({ path: `${outDir}/drill.png` });
+
+await checkTree('LoRA variants', 6, 'tree.png');
+await checkDrills('LoRA variants', 'drill.png');
+
+// Fine-tuning foundations pages.
+for (const [slug, results] of [['sft-vs-preference-and-rl', 6], ['when-to-fine-tune', 6]]) {
+	await page.goto(`${BASE}/fine-tuning/foundations/${slug}/`, { waitUntil: 'networkidle' });
+	await checkTree(slug, results, `${slug}-tree.png`);
+	await checkDrills(slug, `${slug}-drill.png`);
+}
 
 // Q&A hub
 await page.goto(BASE + '/fine-tuning/peft/lora-family-qna/', { waitUntil: 'networkidle' });
@@ -108,6 +122,17 @@ await hub.screenshot({ path: `${outDir}/hub.png` });
 for (const old of ['adapter-tuning', 'prompt-tuning', 'prefix-tuning']) {
 	await page.goto(`${BASE}/fine-tuning/peft/${old}/`, { waitUntil: 'networkidle' });
 	check(`/${old}/ redirects to merged page`, page.url().includes('/adapters-prompt-prefix-tuning/'), page.url());
+}
+
+// Old fine-tuning foundations URLs redirect to their replacements.
+for (const [old, target] of [
+	['fine-tuning-decision-framework', '/fine-tuning/foundations/when-to-fine-tune/'],
+	['rag-vs-fine-tuning', '/fine-tuning/foundations/when-to-fine-tune/'],
+	['capability-gap-diagnosis', '/fine-tuning/foundations/when-to-fine-tune/'],
+	['full-fine-tuning', '/fine-tuning/peft/peft-overview/'],
+]) {
+	await page.goto(`${BASE}/fine-tuning/foundations/${old}/`, { waitUntil: 'networkidle' });
+	check(`/foundations/${old}/ redirects`, page.url().includes(target), page.url());
 }
 
 console.log(out.join('\n'));

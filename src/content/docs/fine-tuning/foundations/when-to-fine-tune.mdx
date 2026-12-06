@@ -1,0 +1,613 @@
+---
+title: 'When to Fine-Tune: Prompting vs RAG vs Fine-Tuning'
+description: How to decide whether a model problem needs training at all. Diagnose the gap, climb the cheapest-first ladder from prompting to RAG to fine-tuning, the evidence on RAG vs fine-tuning for knowledge, how to combine them (RAFT), and when cost or latency alone justifies fine-tuning.
+tags: [fine-tuning, rag, decision-making]
+format: learn
+sidebar:
+  order: 3
+level: intermediate
+prerequisites: [fine-tuning/foundations/sft-vs-preference-and-rl]
+related: [fine-tuning/foundations/post-training-pipeline, fine-tuning/peft/peft-overview]
+created: 2026-12-06
+last_reviewed: 2026-12-06
+review_interval_days: 10
+key_formulas:
+  - label: Monthly cost of tokens added to every request
+    tex: 'C_{\text{month}}=\frac{T_{\text{extra}}\times R_{\text{month}}}{10^{6}}\times p'
+    symbols:
+      - { s: 'T_{\text{extra}}', m: 'extra input tokens per request: a long instruction prompt, or retrieved RAG context' }
+      - { s: 'R_{\text{month}}', m: 'requests per month' }
+      - { s: 'p', m: 'price per million input tokens (lower for cached tokens)' }
+  - label: Break-even of a fine-tune that removes those tokens
+    tex: 'm^{*}=\frac{C_{\text{project}}}{C_{\text{month}}}'
+    symbols:
+      - { s: 'C_{\text{project}}', m: 'one-off cost of the fine-tune: data, training, evaluation, engineering time' }
+      - { s: 'm^{*}', m: 'months until the fine-tune has paid for itself' }
+recall:
+  answer: |
+    Before training anything, diagnose what kind of gap you have. A **knowledge** gap (the model doesn't know the facts) is fixed by putting the facts in the context: retrieval (RAG). A **behaviour or format** gap (it knows, but answers the wrong way) is first tried with prompting, then fixed with fine-tuning. A **skill** gap (it fails even with the facts in front of it) needs fine-tuning or RL, or a bigger model. A **domain-language** gap (it can't read the jargon) may need continued pretraining. The quick test: paste the needed facts into the prompt. If it now answers correctly, it was a knowledge gap.
+
+    Then climb the ladder cheapest first, with an eval set built before you start: prompt and few-shot (hours) → RAG (days) → fine-tuning (weeks) → continued pretraining (weeks plus a lot of compute). Move up only when the eval shows the current rung has stopped improving.
+
+    For knowledge, RAG wins clearly. Ovadia et al. found RAG beat unsupervised fine-tuning on every task, for old and new facts; on fresh news, Mistral 7B went from 48% to 88% with RAG but only to 50% with fine-tuning. Fine-tuning and RAG combine well when fine-tuning teaches the *behaviour* of using documents: RAFT trains on questions with the right document plus distractors and cited reasoning. Fine-tuning is also justified for cost and latency (removing a long prompt, distilling into a small model), privacy, or offline deployment, but prompt caching can cut the prompt's cost by 90% and change that sum.
+  chains:
+    - claim: 'Paste-the-facts is the fastest diagnostic for a knowledge gap.'
+      because: 'if the model answers correctly once the facts are in the context, the reasoning and format were fine; only the knowledge was missing, so retrieval will fix it.'
+    - claim: 'RAG beats fine-tuning for injecting facts.'
+      because: 'a fact in the context is used directly and can be cited; a fact in the weights must be learned from many repetitions, and training on unknown facts teaches confident guessing.'
+    - claim: 'Fine-tuning for knowledge needs paraphrases.'
+      because: 'models learn a fact only after seeing it stated many different ways; Ovadia et al. found accuracy rose with every extra paraphrase.'
+    - claim: 'Fine-tuning and RAG are not alternatives for behaviour problems.'
+      because: 'RAG supplies facts but doesn''t change how the model answers; fine-tuning changes how it answers but is a poor store of facts. Many systems need both.'
+    - claim: 'Naively adding RAG to a domain fine-tuned model can make it worse.'
+      because: 'the model was never trained to read retrieved documents, so distractors confuse it; in RAFT''s results, domain fine-tuning + RAG scored 42.6 vs 61.1 without RAG on HuggingFace APIs.'
+    - claim: 'Prompt caching weakens the cost argument for fine-tuning.'
+      because: 'cached input tokens cost about 10% of normal, so a long fixed prompt becomes 10× cheaper and the fine-tune takes 10× longer to pay back.'
+  numbers:
+    - { meaning: 'Ovadia et al., Mistral 7B on Aug–Nov 2023 news: base · RAG · fine-tuned · fine-tuned with paraphrases', value: '48.1% · 87.5% · 50.4% · 58.8%' }
+    - { meaning: 'Same, Llama 2 7B: base vs plain fine-tuning', value: '35.3% → 21.9% (fine-tuning made it worse)' }
+    - { meaning: 'RAFT (Llama 2 7B) vs GPT-3.5 + RAG on HuggingFace API calls', value: '74.0 vs 29.1' }
+    - { meaning: 'RAFT training mix', value: 'oracle document present in about 80% of examples, plus 4 distractors; chain-of-thought answers with quotes' }
+    - { meaning: 'A 2,000-token prompt × 1M requests/month at USD 3 per million tokens', value: 'USD 6,000/month uncached, about USD 600 cached' }
+    - { meaning: 'Starter eval set before any training', value: '50–200 cases, covering the failures you care about' }
+  traps:
+    - '"Fine-tune it on our documents so it knows them." Use RAG; fine-tuning on unknown facts adds confident hallucination.'
+    - '"Long context makes RAG obsolete." It works for small, stable corpora, but costs more per query, is slower, and gets less reliable as the context grows.'
+    - '"Fine-tuning is expensive because of GPUs." A LoRA run on a 7B model costs little compute; data, evaluation and maintenance cost more.'
+    - 'Fine-tuning without a baseline eval: you can''t tell whether it helped or what it broke.'
+    - '"RAG or fine-tuning?" is often the wrong question: format via fine-tuning, facts via RAG.'
+  redraw: 'The ladder as five rungs (prompt → few-shot → RAG → fine-tune → continued pretraining) with the cost on the left and "move up when…" on the right. Next to it, the four gap types with their quick tests and the rung each one points to.'
+references:
+  - title: Ovadia et al. (2024). Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs (EMNLP 2024)
+    url: https://arxiv.org/abs/2312.05934
+  - title: Zhang et al. (2024). RAFT — Adapting Language Model to Domain Specific RAG
+    url: https://arxiv.org/abs/2403.10131
+  - title: Lewis et al. (2020). Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks
+    url: https://arxiv.org/abs/2005.11401
+  - title: Gekhman et al. (2024). Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?
+    url: https://arxiv.org/abs/2405.05904
+  - title: Liu et al. (2023). Lost in the Middle — How Language Models Use Long Contexts
+    url: https://arxiv.org/abs/2307.03172
+  - title: Anthropic docs — Prompt caching
+    url: https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching
+  - title: OpenAI docs — Model optimization (prompting, RAG, fine-tuning)
+    url: https://platform.openai.com/docs/guides/model-optimization
+practice:
+  recall:
+    - q: What are the four kinds of capability gap, and what fixes each?
+      type: concept
+      level: 1
+      a: |
+        - **Knowledge** (doesn't know the facts) → RAG; continued pretraining for a large, stable domain.
+        - **Behaviour / format** (knows, answers wrong) → prompting first, then fine-tuning.
+        - **Skill** (fails even with the facts given) → fine-tuning with worked examples, RL if checkable, or a bigger model.
+        - **Domain language** (can't read the jargon, splits terms into many tokens) → continued pretraining, sometimes tokenizer extension.
+    - q: How do you test whether a failure is a knowledge gap?
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Put the needed facts into the prompt and ask again.
+
+        **Reading it.** Correct now → knowledge gap → RAG. Still wrong with the facts right there → a skill or behaviour gap, which retrieval won't fix.
+
+        **Catch.** Use several failing cases, not one, and keep the facts in roughly the form retrieval would return them.
+    - q: What is the cheapest-first ladder, and when do you move up a rung?
+      type: concept
+      level: 1
+      a: |
+        **Ladder.** Zero-shot prompt → better prompt + few-shot examples → RAG → fine-tuning (LoRA first) → continued pretraining.
+
+        **Move up when** the eval set shows the current rung has plateaued *and* the remaining failures are the kind the next rung fixes (facts → RAG; format or style that prompts can't hold → fine-tuning).
+
+        **Why cheapest first.** Each rung up costs roughly 10× more time and adds maintenance (an index to keep fresh, a model to retrain).
+    - q: What did Ovadia et al. find when comparing RAG and fine-tuning for knowledge?
+      type: concept
+      level: 2
+      a: |
+        **Answer.** RAG beat unsupervised fine-tuning on every task, for facts the model had seen and for brand-new ones.
+
+        **Numbers.** On Aug–Nov 2023 news, Mistral 7B went 48.1% → 87.5% with RAG, but only → 50.4% with fine-tuning (58.8% with 10 paraphrases per chunk). Plain fine-tuning *hurt* Llama 2 7B: 35.3% → 21.9%.
+
+        **Second finding.** Fine-tuning learns facts better when each fact appears in many paraphrases.
+    - q: What does RAFT train on, and why?
+      type: concept
+      level: 2
+      a: |
+        **Data.** A question, the document that contains the answer (the "oracle"), several distractor documents, and a chain-of-thought answer that quotes the oracle. In about 20% of examples the oracle is removed.
+
+        **Why.** At test time retrieval is imperfect. The model has to learn to find the useful document, ignore the rest, and cite what it uses. The paper's analogy: studying for an open-book exam, not just memorising (fine-tuning) or turning up without studying (plain RAG).
+    - q: Give three reasons to fine-tune that have nothing to do with quality.
+      type: concept
+      level: 1
+      a: |
+        - **Cost and latency:** remove a long instruction prompt from every request, or distil into a smaller, faster model.
+        - **Privacy and control:** run an open model in your own environment instead of sending data to an API.
+        - **Offline or edge deployment:** no network for retrieval or a large hosted model.
+
+        **Catch.** Check the cost sum with prompt caching first; it often removes most of the prompt cost without training.
+  grill:
+    - q: 'A legal team wants their 7B model to "know" 20,000 internal contracts that change weekly. Fine-tune or RAG?'
+      type: scenario
+      level: 2
+      a: |
+        **Constraint.** Large, changing knowledge; answers must be traceable to a contract.
+
+        **Choice.** RAG: index the contracts, retrieve relevant clauses, answer with citations.
+
+        **Why not fine-tuning.** Weekly retraining; facts learned unreliably (needs many paraphrases); no citations; SFT on unknown facts raises hallucination.
+
+        **Where fine-tuning still helps.** If the model handles retrieved clauses badly (ignores them, wrong format), fine-tune it RAFT-style on (question, relevant clause, distractors, cited answer).
+
+        **Check.** Accuracy with citations on a held-out set of real questions.
+    - q: Your RAG chatbot retrieves the right document 95% of the time, but answers are still wrong 20% of the time. What's going on, and what do you do?
+      type: scenario
+      level: 3
+      a: |
+        **Diagnosis.** Retrieval works; the model fails to *use* the documents. It's a behaviour or skill gap, not a knowledge gap.
+
+        **First.** Inspect failures: is it ignoring the document, distracted by other retrieved chunks, or wrong when reasoning over it? Try prompt fixes (put the best chunk first, fewer chunks, ask for quotes before answering).
+
+        **Then.** RAFT-style fine-tuning on your domain: oracle + distractors + chain-of-thought answers with quotes.
+
+        **Check.** Accuracy on cases where retrieval was correct, so you measure the generator alone.
+    - q: '"Long context windows are 1M tokens now. Why do we still need RAG?"'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** For small, stable corpora, putting everything in context (with prompt caching) can be the simplest option. It stops being one as the corpus grows.
+
+        **Limits.**
+        - **Size:** most real corpora are far bigger than any window.
+        - **Cost and latency per query:** every query pays for the whole context; caching helps only while the content is unchanged.
+        - **Reliability:** models use information in the middle of long contexts less reliably (Liu et al., "Lost in the Middle").
+        - **Access control:** RAG can filter documents per user.
+
+        **Current practice.** Retrieve broadly, then reason over a medium-sized context.
+    - q: Your 2,000-token system prompt runs on 1M requests a month at USD 3 per million input tokens. A fine-tune to remove it would cost USD 20,000. Is it worth it?
+      type: calculate
+      level: 2
+      a: |
+        **Uncached.** 2,000 tokens × 1M requests = 2B tokens a month; at USD 3 per million that's USD 6,000 per month → break-even in 20,000 / 6,000 ≈ 3.3 months. Probably yes.
+
+        **Cached at 10%.** USD 600 per month → 33 months. Probably not, unless you also need lower latency or a smaller model.
+
+        **Also count.** Retraining when the base model or the instructions change, and the evals to make sure nothing broke.
+    - q: An interviewer asks "When would you fine-tune instead of using RAG?" Give a structured answer.
+      type: scenario
+      level: 2
+      a: |
+        **Shape.** Gap → choice → mechanism → cost → check.
+
+        - **Gap:** "I'd first test whether it's knowledge or behaviour, by pasting the facts into the prompt."
+        - **Choice:** "Knowledge → RAG. Format, style, tool syntax or task behaviour that prompting can't hold → fine-tuning, usually LoRA."
+        - **Mechanism:** "Fine-tuning changes how the model answers; it's a poor store of facts and can increase hallucination."
+        - **Cost:** "RAG costs per query; fine-tuning costs up front, plus retraining."
+        - **Check:** "An eval set built before either, comparing against the baseline."
+
+        **Bonus.** "Often both: fine-tune for format, RAG for facts, or RAFT to teach the model to use retrieved documents."
+  runit:
+    - prompt: 'Ovadia et al., Mistral 7B on Aug–Nov 2023 news: base 0.481, RAG 0.875, fine-tuned 0.504, fine-tuned with paraphrases 0.588. How many times bigger is the RAG gain than the plain fine-tuning gain?'
+      code: |
+        # Mistral 7B on the current-events set (Ovadia et al., Table 2)
+        base, rag, ft, ft_para = 0.481, 0.875, 0.504, 0.588
+        print(f"gain from RAG               : {rag - base:+.3f}")
+        print(f"gain from fine-tuning       : {ft - base:+.3f}")
+        print(f"gain from FT with paraphrase: {ft_para - base:+.3f}")
+        print(f"RAG gain / FT gain          : {(rag - base) / (ft - base):.1f}x")
+        print(round((rag - base) / (ft - base), 1))
+      answer: 17.1
+      tolerance: 0.01
+      unit: '×'
+      explain: 'RAG added 39.4 points; fine-tuning added 2.3, about 17× less. Ten paraphrases per chunk raised the fine-tuning gain to 10.7 points, still far behind. For new facts, put them in the context.'
+    - prompt: 'A 2,000-token prompt × 1M requests/month at USD 3 per million tokens, cached tokens billed at 10%. A fine-tune that removes it costs USD 20,000. Print the break-even in months without caching.'
+      code: |
+        prompt_tokens = 2_000
+        requests_per_month = 1_000_000
+        price_per_m = 3.00            # $ per million input tokens (example price)
+        cache_read = 0.10             # cached tokens billed at 10% (typical prompt-caching discount)
+        project_cost = 20_000         # $ one-off: data, training, evals, engineer time
+
+        uncached = prompt_tokens * requests_per_month / 1e6 * price_per_m
+        cached = uncached * cache_read
+        print(f"prompt cost per month, uncached: ${uncached:,.0f}")
+        print(f"prompt cost per month, cached  : ${cached:,.0f}")
+        print(f"break-even, uncached: {project_cost / uncached:.1f} months")
+        print(f"break-even, cached  : {project_cost / cached:.1f} months")
+        print(round(project_cost / uncached, 2))
+      answer: 3.33
+      tolerance: 0.01
+      unit: months
+      explain: 'USD 6,000 a month uncached pays back the fine-tune in 3.3 months. With caching it''s USD 600 a month and 33 months, so the same decision flips. Always run the sum with caching before fine-tuning for cost.'
+  breakit:
+    - title: Fine-tuned on the product manual, then it invented features
+      symptoms: 'A team fine-tuned a 7B model on 3,000 Q&A pairs generated from their product manual. On the training questions it was excellent. In production it answered confidently about settings and features the product doesn''t have, more often than the base model did.'
+      postmortem: 'Most training answers contained facts the base model didn''t know. The model learned the style "state a specific setting confidently" faster than the facts themselves, so on new questions it produced plausible specifics from nothing: the pattern Gekhman et al. measured, and Ovadia et al. saw when plain fine-tuning dropped Llama 2 7B from 35% to 22%. Fix: move the manual into RAG with citations; keep fine-tuning only for answer format and tone, on examples where the facts are in the provided context.'
+  explain:
+    prompt: Explain how you decide between prompting, RAG and fine-tuning, in under a minute.
+    script: |
+      First I build a small eval set, 50 to 200 real cases, and get a baseline. Then I diagnose the gap. The quickest test is to paste the needed facts into the prompt: if the model now gets it right, it's a knowledge gap, and that's a job for retrieval. If it still fails with the facts in front of it, it's behaviour or skill, which retrieval won't fix.
+
+      Then I climb the cheapest rung first: better prompt and few-shot examples, then RAG, then fine-tuning, usually LoRA, then continued pretraining for a whole new domain. I only move up when the eval plateaus.
+
+      The rule of thumb is knowledge in RAG, behaviour in fine-tuning. The evidence is strong: in Ovadia et al., RAG lifted Mistral 7B from 48 to 88 percent on new facts, fine-tuning only to 50. And they combine well: RAFT fine-tunes the model to use retrieved documents and ignore distractors. Finally, fine-tuning can pay for itself on cost alone by removing a long prompt, but I check the sum with prompt caching first, because caching can make that prompt ten times cheaper.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+import ScenarioDrill from '../../../../components/ScenarioDrill.astro';
+
+## Before you start
+
+<Refresher title="What fine-tuning changes, and what it doesn't">
+Fine-tuning (SFT, preference tuning, RL) changes how a model behaves: format, style, which answers it prefers, how reliably it solves checkable tasks. It is a poor way to add facts: a model fine-tuned on facts it didn't know learns to state things confidently anyway. See [SFT vs preference tuning vs RL](/fine-tuning/foundations/sft-vs-preference-and-rl/#what-it-cant-teach).
+</Refresher>
+
+<Refresher title="RAG in one paragraph">
+**Retrieval-augmented generation (RAG)** answers a question in two steps. First, *retrieve*: turn the question into a vector with an embedding model, and find the most similar chunks of your documents in a vector index. Second, *generate*: put those chunks into the prompt next to the question, so the model answers from them. Nothing about the model changes. To update its knowledge, you update the index.
+</Refresher>
+
+## The problem
+
+A team's support assistant gives wrong answers about their product. Someone says "let's fine-tune it". Six weeks later they have 5,000 labelled examples, a training pipeline, and a model that's *more* confidently wrong about features. A better prompt and an index over the product docs would have fixed it in a week.
+
+The options differ in cost by orders of magnitude:
+
+| Option | Time to first result | Up-front cost | Ongoing cost | Changes the model? |
+| --- | --- | --- | --- | --- |
+| Better prompt, few-shot examples | hours | almost none | extra tokens on every request | no |
+| RAG | days | build an index and retrieval pipeline | index upkeep + context tokens per request | no |
+| Fine-tuning (LoRA) | weeks | data, training, evaluation | retraining when the base model or data changes | yes |
+| Continued pretraining | weeks to months | large domain corpus + much more compute | as above, larger | yes |
+
+**Training compute is rarely the expensive part.** A LoRA run on a 7B model with 10k examples takes a few GPU-hours. The data, the evaluation, and keeping a custom model up to date take people's time for as long as the model is in use.
+
+<Checkpoint q="Why is 'fine-tune it' a costly default even though training a LoRA is cheap?">
+The cost is in collecting and checking the data, building evaluations, and retraining whenever the base model or the requirements change. And if the gap was missing knowledge, fine-tuning doesn't fix it and can make the model more confidently wrong.
+</Checkpoint>
+
+## The idea
+
+Two steps, in this order:
+
+1. **Diagnose the gap.** Find out *why* the model fails. Different causes need different fixes.
+2. **Climb the cheapest-first ladder,** measuring on a fixed eval set at every rung, and move up only when the current rung has stopped improving.
+
+The rule that falls out of it, and the one interviewers want to hear: **knowledge goes in the context (RAG); behaviour goes in the weights (fine-tuning).**
+
+## Diagnose the gap first
+
+Every failure falls into one of four kinds:
+
+| Gap | What it looks like | Quick test | Points to |
+| --- | --- | --- | --- |
+| **Knowledge** | wrong or made-up facts about your product, recent events, internal data | paste the needed facts into the prompt: does it now answer correctly? | RAG |
+| **Behaviour / format** | right facts, wrong shape: ignores the JSON schema, wrong tone, too long, doesn't call the tool | does a clearer prompt with 3–5 examples fix it on most cases? | prompting, then fine-tuning |
+| **Skill** | fails even with the facts in front of it: wrong reasoning, wrong SQL | given the facts *and* a worked example, does it still fail? | fine-tuning or RL, or a bigger model |
+| **Domain language** | misreads jargon, splits domain terms into many tokens | compare tokens per word on your text vs general text; probe definitions | continued pretraining (sometimes tokenizer extension) |
+
+**A worked example.** A bank's assistant gets 40 of 200 eval questions wrong. You sort the 40 failures:
+
+- **22 are knowledge gaps.** With the relevant policy paragraph pasted in, 20 become correct. That points to RAG.
+- **12 are format gaps.** The answer is right but not in the required "summary + steps" structure. A prompt with three examples fixes 8.
+- **6 are skill gaps.** Fee calculations are wrong even with the fee table pasted in.
+
+So: RAG first (it could fix up to 20 failures), prompt fixes next (8 more), and only the remaining handful (4 formatting, 6 calculation) needs fine-tuning or a tool such as a calculator. Fine-tuning first would have attacked 10 problems and left 22 unsolved.
+
+<Callout variant="insight" title="The paste-the-facts test">
+It's the single most useful diagnostic. If a model answers correctly once the facts are in its context, its reasoning and format were fine. Only the knowledge was missing, and retrieval supplies knowledge. If it still fails with the facts right there, retrieval won't help, however good it is.
+</Callout>
+
+<Checkpoint q="A model gives wrong drug dosages. With the dosage table pasted in, it's still wrong 30% of the time. What kind of gap is that 30%?">
+A skill gap (reading or calculating from the table), not a knowledge gap: the facts were in context and it still failed. Retrieval alone won't fix it. Try worked examples in the prompt, then fine-tuning, a calculation tool, or a stronger model.
+</Checkpoint>
+
+## The cheapest-first ladder
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Climb only when the eval set shows the current rung has plateaued, and the remaining failures are the kind the next rung fixes."
+	chart={`flowchart TB
+    E["Eval set + baseline (50-200 cases)"] --> P1["1. Better prompt: instructions, format, constraints"]
+    P1 -->|"plateau"| P2["2. Few-shot examples in the prompt"]
+    P2 -->|"failures are missing facts"| R["3. RAG: retrieve facts into the context"]
+    P2 -->|"failures are format, style, behaviour"| F["4. Fine-tune (LoRA first)"]
+    R -->|"model misuses retrieved docs"| F
+    F -->|"domain language itself is foreign"| C["5. Continued pretraining, then fine-tune"]
+    style E fill:#7f8c8d,color:#fff
+    style R fill:#2980b9,color:#fff
+    style F fill:#e67e22,color:#fff
+    style C fill:#c0392b,color:#fff`}
+/>
+</Redraw>
+
+**1. Better prompt.** Clear instructions, the output format spelled out, constraints and edge cases. Fixes a surprising share of "format" failures. *Cost:* tokens on every request. *Move up when:* the remaining failures persist across prompt variants.
+
+**2. Few-shot examples.** Three to five input-output examples in the prompt. Often enough for format and style. *Cost:* more tokens per request (examples can be 1–3k tokens). *Move up when:* the examples needed don't fit, the model still drifts, or the prompt cost is too high.
+
+**3. RAG.** For knowledge gaps: retrieve the facts and put them in the context. *Cost:* building and maintaining an index, plus 1–4k context tokens per request. *Move up when:* retrieval finds the right document but the model still misuses it, which is a behaviour gap.
+
+**4. Fine-tuning,** usually LoRA. For behaviour, format, style, tool use and skills that prompting can't hold, and for using retrieved documents well. *Cost:* data, training, evaluation, retraining. *Move up when:* the domain's *language* itself is foreign (heavy jargon, a new programming language, another script).
+
+**5. Continued pretraining,** then fine-tuning. Next-token training on a large raw domain corpus (often billions of tokens), so the model learns the domain's vocabulary and patterns. *Cost:* the most compute and data, and the most forgetting risk. Covered in the SFT section of this area.
+
+<Callout variant="trap" title="Skipping straight to fine-tuning">
+The commonest mistake is jumping from rung 1 to rung 4 because fine-tuning feels like "real ML". Without rungs 2–3 you don't know which failures needed training. And you'll have no baseline to show the fine-tune helped.
+</Callout>
+
+<Checkpoint q="Retrieval returns the right document 95% of the time, but answers are wrong 20% of the time. Which rung next, and why?">
+Fine-tuning, but for behaviour: the model isn't using the documents it's given. Retrieval works, so knowledge isn't the problem. First try prompt fixes (fewer chunks, best chunk first, quote before answering); then fine-tune RAFT-style so the model learns to use the right document and ignore distractors.
+</Checkpoint>
+
+## RAG vs fine-tuning, head to head
+
+### The evidence for "knowledge in the context"
+
+**Ovadia et al. (2024)** compared the two directly. Three 7B models (Llama 2, Mistral, Orca 2) were given knowledge either by unsupervised fine-tuning on the source text (continued next-token training) or by RAG over the same text. They were tested on knowledge-heavy MMLU subjects (anatomy, astronomy, college biology and chemistry, prehistory) and on 910 questions about US news from August–November 2023, after the models' training cutoff.
+
+| Mistral 7B, Aug–Nov 2023 news | Accuracy |
+| --- | --- |
+| Base model | 48.1% |
+| Fine-tuned on the articles | 50.4% |
+| Fine-tuned on articles + 10 paraphrases each | 58.8% |
+| Fine-tuned + RAG | 81.0% |
+| **Base + RAG** | **87.5%** |
+
+What it shows:
+
+- **RAG won everywhere,** for facts the model had seen in pretraining (MMLU) and for brand-new ones. RAG added 39.4 points; fine-tuning added 2.3, about 17× less.
+- **Plain fine-tuning can hurt.** Llama 2 7B *dropped* from 35.3% to 21.9% after fine-tuning on the news articles.
+- **Repetition is how models learn facts.** Accuracy rose with every additional paraphrase. To teach a fact by training, it has to appear many times, in many forms.
+- **Adding fine-tuning to RAG didn't help here** (81.0% vs 87.5%): training on the raw text didn't make the model better at using retrieved text.
+
+The second piece of evidence is on the [previous page](/fine-tuning/foundations/sft-vs-preference-and-rl/#what-it-cant-teach): SFT on facts the model doesn't know teaches it to answer confidently without knowledge, which increases hallucination.
+
+<Callout variant="trap" title='"Fine-tune it on our documents so it knows them"'>
+The intuition says weights are where knowledge lives, so put the documents in the weights. In practice the model learns facts slowly and unreliably from fine-tuning, can't cite them, has to be retrained when they change, and learns to sound sure about things it doesn't know. Put documents in an index; fine-tune only for how the model should *use* them.
+</Callout>
+
+### Why RAG wins for knowledge
+
+The evidence says *that* RAG wins. Five mechanisms explain *why*. Each one is a separate argument you can make in an interview.
+
+**1. A fact in the context is read, not learned.** With RAG the model sees the exact sentence ("Refunds are allowed within 45 days") at the moment it answers, and only has to copy or reason from it. Without retrieval, the fact must be stored in the weights. That takes many exposures in different wordings: Ovadia et al. found accuracy kept rising with every extra paraphrase. Facts that appear only once or twice in the training data are often not retained at all. A company document usually states each fact exactly once.
+
+**2. Freshness is an index update, not a training run.** When the refund window changes from 45 to 30 days, RAG needs the document replaced and re-embedded: minutes. A fine-tuned model needs new training data, a training run, a full evaluation (did anything else break?) and a redeployment. Until then it confidently gives the old answer, and may still mix the old and new facts afterwards.
+
+**3. Answers can be grounded and checked.** RAG can show the passage it used, so a user or auditor can verify the answer, and the system can say "not found in the documents" when retrieval returns nothing relevant. A fine-tuned model can't say where an answer came from, so a wrong answer looks exactly like a right one. In regulated domains (finance, health, legal) traceability is often a requirement, not a nice-to-have.
+
+**4. Access control happens at query time.** Retrieval can filter documents by the user's permissions: an intern's question searches only documents an intern may read. Anything trained into the weights is available to every user, and a determined user can sometimes extract it with the right prompts. You can't revoke a fact from the weights for one user.
+
+**5. The model itself doesn't change, so nothing else breaks.** RAG leaves the weights untouched: no forgetting of general skills, no new habits. Fine-tuning on facts the model didn't know teaches it to answer confidently without knowledge (Gekhman et al.), and plain fine-tuning even lowered Llama 2 7B from 35.3% to 21.9% in Ovadia et al.
+
+### Side by side
+
+| Axis | RAG | Fine-tuning |
+| --- | --- | --- |
+| Best for | facts: product docs, policies, recent events | behaviour: format, style, tool syntax, task skills |
+| Freshness | update the index in minutes | retrain (days to weeks) |
+| Citations and audit | can show the source passage | can't say where an answer came from |
+| Hallucination | lower when retrieval is good; grounded in text | can increase if trained on unknown facts |
+| Access control | filter documents per user | everything trained in is available to everyone |
+| Cost profile | per query: extra context tokens + retrieval | up front: data + training; cheaper per query |
+| Latency | adds a retrieval step and longer prompts | none added; can reduce it (shorter prompts, smaller model) |
+| Data needed | the documents themselves | hundreds to thousands of curated examples |
+| Failure mode | bad retrieval → wrong or no answer | forgetting, overfitting, confident errors |
+
+<Callout variant="misconception" title='"RAG or fine-tuning" is a choice between alternatives'>
+They fix different gaps. A production assistant often needs both: RAG for what it should know, fine-tuning for how it should answer. "Which one?" is the wrong question. Ask "which gap does each failure come from?"
+</Callout>
+
+<Checkpoint q="Give three reasons RAG beats fine-tuning for a company's internal documents.">
+Any three of the five mechanisms:
+
+1. **Read, not learned:** the fact is in the context when the model answers. Learning it into the weights needs many paraphrased exposures, and documents state each fact once. Evidence: +39 points vs +2 for Mistral 7B in Ovadia et al.
+2. **Freshness:** a changed document is an index update in minutes; a fine-tuned model needs new data, retraining, re-evaluation and redeployment, and gives the old answer until then.
+3. **Grounding:** RAG can cite the passage and say "not found"; a fine-tuned model's wrong answers look exactly like right ones.
+4. **Access control:** retrieval filters documents by the user's permissions; anything trained in is available to every user and can be extracted.
+5. **No side effects:** the weights don't change, so there's no forgetting and no learned habit of confident guessing (Gekhman et al.).
+</Checkpoint>
+
+## Combining them
+
+### Fine-tune for format, RAG for facts
+
+The most common production pattern. Retrieval provides the facts. A light fine-tune, or just a good prompt, teaches the response style, structure, tone and tool calls. Training examples should contain the facts *in the context*, so the model learns to use them, not to memorise them.
+
+### RAFT: train the model to use retrieved documents
+
+Retrieval is never perfect: some retrieved chunks are irrelevant, and sometimes the right one is missing. **RAFT** (retrieval-augmented fine-tuning; Zhang et al., 2024) trains for exactly that. The paper calls it studying for an open-book exam, instead of memorising (plain fine-tuning) or turning up without studying (plain RAG).
+
+Each training example contains:
+
+- a question;
+- the **oracle** document that contains the answer, present in about **80%** of examples (removed in the rest, so the model can't rely on it always being there);
+- about **4 distractor** documents that look relevant but aren't;
+- a **chain-of-thought answer** that quotes the oracle (between `##begin_quote##` and `##end_quote##` markers) before giving the answer.
+
+Results on Llama 2 7B (higher is better):
+
+| Model | PubMed QA | HotpotQA | HuggingFace APIs | TensorFlow APIs |
+| --- | --- | --- | --- | --- |
+| Llama 2 7B + RAG | 58.8 | 0.03 | 26.4 | 43.1 |
+| Domain fine-tuning (no docs in training) | 59.7 | 6.4 | 61.1 | 86.6 |
+| Domain fine-tuning + RAG | 71.6 | 4.4 | 42.6 | 60.3 |
+| GPT-3.5 + RAG | 71.6 | 41.5 | 29.1 | 65.6 |
+| **RAFT (Llama 2 7B)** | **73.3** | 35.3 | **74.0** | **86.9** |
+
+Two things to notice:
+
+- **Domain fine-tuning + RAG was *worse* than domain fine-tuning alone** on HuggingFace (42.6 vs 61.1) and TensorFlow (60.3 vs 86.6). A model never trained to read retrieved documents gets confused by them.
+- **The chain-of-thought answers matter.** Without them RAFT scored 9.7 points lower on HotpotQA and 14.9 lower on HuggingFace.
+
+### Fine-tune the retriever
+
+When the model is fine but retrieval misses the right chunks, fine-tune the **embedding model** on (query, relevant passage) pairs from your domain. It's usually cheaper and safer than fine-tuning the generator.
+
+### Long context and prompt caching
+
+Context windows now reach hundreds of thousands to millions of tokens. **Prompt caching** bills a repeated prompt prefix at about 10% of the normal input price after the first request (Anthropic charges 1.25× to write the cache and 0.1× to read it). So for a **small, stable** corpus queried often, putting all of it in a cached prompt can be the simplest design. It stops working when:
+
+- the corpus is bigger than the window;
+- it changes often, which forces cache rewrites;
+- latency matters, since long prompts are slower;
+- accuracy drops because models use the middle of long contexts less reliably ("lost in the middle", Liu et al., 2023).
+
+The common pattern now is a hybrid: retrieve broadly, then let the model reason over a medium-sized context.
+
+<Checkpoint q="In RAFT, why is the oracle document removed from some training examples, and why are distractors added?">
+Retrieval at test time is imperfect. Distractors teach the model to pick the relevant document and ignore the rest. Removing the oracle in some examples stops it from assuming the answer is always present; the paper found that also pushes it to absorb some domain knowledge.
+</Checkpoint>
+
+## Reasons to fine-tune besides quality
+
+Sometimes the model is good enough with a long prompt, but you fine-tune anyway:
+
+- **Cost.** Every request repeats your instructions and examples. Fine-tuning moves them into the weights.
+- **Latency.** Shorter prompts and a smaller model respond faster. Distilling a big model's behaviour into a 1–8B model is common for high-volume tasks.
+- **Privacy and control.** Run an open model in your own environment.
+- **Offline or edge deployment.** On-device, with no network for retrieval or a large hosted model.
+
+Notice what these reasons are about: the **behaviour** that's moved into the weights (instructions, format, style, task skills), or **where the model runs**. None of them is a reason to put *facts* into the weights:
+
+- **Privacy** comes from self-hosting, not from fine-tuning. A self-hosted open model with RAG over your own documents is just as private, and keeps all five benefits above.
+- **Latency** comes from shorter prompts and smaller models. A small fine-tuned model can still retrieve; retrieval itself usually adds tens of milliseconds, much less than generation.
+
+<Callout variant="trap" title='"We need privacy, so we fine-tune on our data"'>
+Privacy is solved by where the model runs, not by how it learned. The usual design is a self-hosted model, fine-tuned for format, style and task behaviour, with RAG for the facts. Put facts into the weights only when retrieval is truly impossible at answer time (fully offline, on-device), and then with a dedicated recipe: heavy paraphrasing, mixing in general data, filtering out what the model can't learn, and evaluating hallucination. That recipe needs the SFT and continued-pretraining pages first; it's covered later in this area, after them.
+</Callout>
+
+**The cost sum.** A 2,000-token prompt, 1M requests a month, \$3 per million input tokens (an example price):
+
+$$
+C_{\text{month}}=\frac{2{,}000\times10^{6}}{10^{6}}\times\$3=\$6{,}000
+$$
+
+A \$20,000 fine-tuning project pays for itself in 20,000 / 6,000 ≈ 3.3 months. With prompt caching, the prompt costs about \$600 a month and break-even moves to **33 months**: the same decision flips.
+
+<Callout variant="trap" title="Run the cost sum with caching first">
+Many "fine-tune to save money" cases disappear once a fixed system prompt is cached. Fine-tuning still wins when you also want lower latency, a smaller self-hosted model, or behaviour that prompts don't hold reliably.
+</Callout>
+
+<Checkpoint q="A 2,000-token prompt costs USD 6,000 a month uncached. Roughly what does it cost with prompt caching, and what does that do to a USD 20,000 fine-tune's break-even?">
+About \$600 a month (cached reads at about 10%). Break-even goes from about 3.3 months to about 33 months, so the cost argument alone no longer justifies the fine-tune.
+</Checkpoint>
+
+## Evaluate before you change anything
+
+None of this works without measurement. Before trying any rung:
+
+1. **Collect 50–200 real cases,** weighted towards the failures you care about, with the expected answer or a rubric.
+2. **Record the baseline:** the current model and prompt on that set.
+3. **Change one thing at a time,** and re-run the same set after each rung.
+4. **Also run a general check** after any fine-tune: a few unrelated tasks, to catch what training broke.
+
+An eval set is what turns "it feels better" into "accuracy went from 72% to 85%, and nothing else regressed".
+
+<Checkpoint q="Why build the eval set before trying the first fix?">
+Without a fixed baseline you can't tell whether a change helped, which rung fixed what, or what got worse. It also tells you which kind of gap the failures are, which decides the next rung.
+</Checkpoint>
+
+## Decide
+
+<DecisionTree
+	title="Prompt, RAG, fine-tune or continued pretraining?"
+	start="eval"
+	nodes={[
+		{ id: 'eval', q: 'Do you have an eval set (50–200 real cases) and a baseline score?', options: [{ label: 'Yes', next: 'facts' }, { label: 'No', result: 'build' }] },
+		{ id: 'facts', q: 'Paste the needed facts into the prompt. Does it now answer correctly?', options: [{ label: 'Yes, mostly', next: 'size' }, { label: 'No, it still fails', next: 'prompt' }] },
+		{ id: 'size', q: 'Is the knowledge small and stable enough to fit in a cached prompt?', options: [{ label: 'Yes', result: 'context' }, { label: 'No, large or changing', result: 'rag' }] },
+		{ id: 'prompt', q: 'Do clearer instructions plus 3–5 examples fix most of the remaining failures?', options: [{ label: 'Yes', result: 'promptok' }, { label: 'No', next: 'lang' }] },
+		{ id: 'lang', q: 'Is the domain language itself foreign to the model (heavy jargon, a new language or code dialect)?', options: [{ label: 'Yes', result: 'cpt' }, { label: 'No', result: 'ft' }] },
+	]}
+	results={[
+		{ id: 'build', title: 'Build the eval set first', body: 'Collect real failing and passing cases with expected answers, record the current score, then come back. Every later choice depends on it.' },
+		{ id: 'context', title: 'Put it in the prompt (with caching)', body: 'A small, stable body of knowledge can live in a cached system prompt. Re-check when it grows or starts changing.' },
+		{ id: 'rag', title: 'RAG', body: 'Index the documents, retrieve relevant chunks, answer with citations. If the model then misuses good retrievals, add RAFT-style fine-tuning.' },
+		{ id: 'promptok', title: 'Stay with prompting', body: 'Ship it. Consider fine-tuning later only for cost or latency, after running the sum with prompt caching.' },
+		{ id: 'cpt', title: 'Continued pretraining, then fine-tuning', body: 'Next-token training on a large domain corpus, then SFT for the task. The most expensive option; confirm smaller rungs failed first.' },
+		{ id: 'ft', title: 'Fine-tune (LoRA first)', body: 'Behaviour, format or skill that prompting can\'t hold. Pick the signal with [SFT vs preference tuning vs RL](/fine-tuning/foundations/sft-vs-preference-and-rl/); keep facts out of the training targets.' },
+	]}
+/>
+
+<ScenarioDrill
+	title="Choose, then adapt when the problem changes"
+	drills={[
+		{
+			title: 'HR policy assistant',
+			stages: [
+				{
+					prompt: 'An HR assistant answers wrongly about **leave policies**. With the relevant policy paragraph pasted in, it answers **19 of 20** failing questions correctly. There are **400 policy pages**, updated monthly.',
+					why: 'The paste-the-facts test says knowledge gap. 400 changing pages are too big and too fluid for the prompt, so RAG with citations.',
+					options: [
+						{ label: 'Fine-tune on the policies', verdict: 'no', note: 'Monthly retraining, unreliable fact learning, no citations, and a hallucination risk.' },
+						{ label: 'RAG over the policy pages', verdict: 'best', note: 'Fixes a knowledge gap, updates instantly, cites the policy.' },
+						{ label: 'Put all 400 pages in a cached prompt', verdict: 'ok', note: 'Might fit, but monthly changes rewrite the cache, and every query pays for every page.' },
+					],
+				},
+				{
+					prompt: 'RAG is live. Answers are now factually right, but HR wants every reply in a strict **"Summary / Your options / Next step"** format with a calm tone. Prompting gets it right **70%** of the time.',
+					why: 'A behaviour gap that prompting can\'t hold reliably. A small LoRA fine-tune on examples that include retrieved context, so the model learns the format without memorising facts.',
+					options: [
+						{ label: 'More retrieval', verdict: 'no', note: 'Facts aren\'t the problem.' },
+						{ label: 'LoRA fine-tune for format, with context in the examples', verdict: 'best', note: 'Format is behaviour; keeping the facts in context avoids teaching it to invent policy.' },
+						{ label: 'More few-shot examples', verdict: 'ok', note: 'Worth one more try, but it costs tokens on every request and has plateaued at 70%.' },
+					],
+				},
+				{
+					prompt: 'Traffic grows to **2M requests a month**, and the format prompt plus examples is **3,000 tokens** per request.',
+					why: 'Now cost matters. Run the sum with caching first; if the prompt is a fixed prefix, caching cuts it to about 10%. Fine-tuning also lets you drop the examples and maybe use a smaller model.',
+					options: [
+						{ label: 'Prompt caching first', verdict: 'best', note: 'Cheapest change: a fixed prefix billed at about 10% after the first request.' },
+						{ label: 'Distil into a smaller fine-tuned model', verdict: 'ok', note: 'Worth it if latency also matters, or caching isn\'t enough.' },
+						{ label: 'Remove the format instructions', verdict: 'no', note: 'Undoes the fix unless the fine-tune already learned the format.' },
+					],
+				},
+			],
+		},
+	]}
+/>
+
+## Using it: a minimal eval harness
+
+The same loop at every rung: run the eval set, score, compare against the baseline.
+
+```python
+import json
+
+def run_eval(answer_fn, cases):
+    """answer_fn(question) -> str; cases: [{"q": ..., "expected": ...}]"""
+    correct = 0
+    for c in cases:
+        out = answer_fn(c["q"])
+        correct += int(c["expected"].lower() in out.lower())   # or an LLM judge with a rubric
+    return correct / len(cases)
+
+cases = [json.loads(line) for line in open("eval.jsonl")]
+
+baseline  = run_eval(lambda q: llm(SYSTEM_PROMPT, q), cases)
+few_shot  = run_eval(lambda q: llm(SYSTEM_PROMPT + EXAMPLES, q), cases)
+rag       = run_eval(lambda q: llm(SYSTEM_PROMPT, q, context=retrieve(q, k=4)), cases)
+# Paste-the-facts diagnostic: the gold passage instead of retrieval
+oracle    = run_eval(lambda q: llm(SYSTEM_PROMPT, q, context=gold_passage(q)), cases)
+
+print(f"baseline {baseline:.0%}  few-shot {few_shot:.0%}  RAG {rag:.0%}  oracle context {oracle:.0%}")
+```
+
+The gap between `rag` and `oracle` measures how much retrieval is costing you. The gap between `oracle` and 100% is what retrieval can never fix: behaviour and skill, the job for fine-tuning.
+
+## The whole idea in six lines
+
+1. **Build an eval set first,** 50–200 real cases with a baseline score.
+2. **Diagnose the gap:** knowledge, behaviour/format, skill or domain language. The paste-the-facts test separates knowledge from the rest.
+3. **Climb cheapest first:** prompt → few-shot → RAG → fine-tune → continued pretraining, moving up only when the eval plateaus.
+4. **Knowledge in the context, behaviour in the weights.** RAG beat fine-tuning for facts by a wide margin (Mistral 7B on new facts: +39 vs +2 points).
+5. **Combine them:** fine-tune for format and RAG for facts, or RAFT to teach the model to use retrieved documents.
+6. **Fine-tune for cost or latency** only after running the sum with prompt caching.
+
+Once the answer is "fine-tune", the next question is which signal to use: [SFT vs preference tuning vs RL](/fine-tuning/foundations/sft-vs-preference-and-rl/). How SFT works in detail comes next in this area.

@@ -461,7 +461,7 @@ A 7B model therefore needs about 108 GB before counting activations. A **frozen*
 
 ## The problem
 
-[Full fine-tuning](/fine-tuning/foundations/full-fine-tuning/) updates every weight. For a 7B model that means about 108 GB of weights, gradients and optimizer state, more than any single GPU holds. Every task also produces a full 13.5 GB copy of the model. For GPT-3 (175B) it is 1.2 TB of GPU memory during training and a 350 GB checkpoint per task.
+[Full fine-tuning](/fine-tuning/peft/peft-overview/#when-full-fine-tuning-is-still-the-right-call) updates every weight. For a 7B model that means about 108 GB of weights, gradients and optimizer state, more than any single GPU holds. Every task also produces a full 13.5 GB copy of the model. For GPT-3 (175B) it is 1.2 TB of GPU memory during training and a 350 GB checkpoint per task.
 
 The obvious fixes each give something up:
 

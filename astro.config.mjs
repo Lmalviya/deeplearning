@@ -39,6 +39,10 @@ export default defineConfig({
 		'/fine-tuning/peft/adapter-tuning/': '/fine-tuning/peft/adapters-prompt-prefix-tuning/',
 		'/fine-tuning/peft/prompt-tuning/': '/fine-tuning/peft/adapters-prompt-prefix-tuning/',
 		'/fine-tuning/peft/prefix-tuning/': '/fine-tuning/peft/adapters-prompt-prefix-tuning/',
+		'/fine-tuning/foundations/fine-tuning-decision-framework/': '/fine-tuning/foundations/when-to-fine-tune/',
+		'/fine-tuning/foundations/rag-vs-fine-tuning/': '/fine-tuning/foundations/when-to-fine-tune/',
+		'/fine-tuning/foundations/capability-gap-diagnosis/': '/fine-tuning/foundations/when-to-fine-tune/',
+		'/fine-tuning/foundations/full-fine-tuning/': '/fine-tuning/peft/peft-overview/',
 	},
 	markdown: {
 		processor: unified({

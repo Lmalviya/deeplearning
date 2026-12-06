@@ -419,7 +419,7 @@ The fourth limit decides when *not* to fine-tune:
 - **New knowledge, safely.** Gekhman et al. (2024) fine-tuned on questions the model did and didn't already know. The unknown ones were learned **more slowly**, and once learned, they **increased hallucination**: the model learned to answer confidently without the knowledge behind it.
 
 <Callout variant="trap" title='"Fine-tune it on our documents so it knows them"'>
-SFT and RL change behaviour; they're unreliable ways to add facts. A model trained on Q&A about facts it didn't know learns to *sound* sure, which spreads to other questions. For facts that change, use RAG; for a large body of domain text, use continued pretraining, then SFT. This is the central point of the decision between fine-tuning and RAG, covered next in this area.
+SFT and RL change behaviour; they're unreliable ways to add facts. A model trained on Q&A about facts it didn't know learns to *sound* sure, which spreads to other questions. For facts that change, use RAG; for a large body of domain text, use continued pretraining, then SFT. This is the central point of [when to fine-tune](/fine-tuning/foundations/when-to-fine-tune/#rag-vs-fine-tuning-head-to-head), the next page.
 </Callout>
 
 <Checkpoint q="Give two things SFT can teach and two it can't, with the reason for one of the 'can't's.">

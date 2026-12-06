@@ -560,6 +560,12 @@ concepts:
     level: intermediate
     definition: What demonstrations, preferences and verifiable rewards can each teach a model, what each costs, and how to choose one for a given problem.
     aliases: [SFT vs RLHF, SFT vs RL, SFT vs DPO, on-policy vs offline, training signal choice]
+  - id: when-to-fine-tune
+    title: 'When to Fine-Tune: Prompting vs RAG vs Fine-Tuning'
+    path: fine-tuning/foundations/when-to-fine-tune
+    level: intermediate
+    definition: Diagnosing a model's gap (knowledge, behaviour, skill, domain language) and choosing the cheapest fix, from prompting to RAG to fine-tuning to continued pretraining.
+    aliases: [when to fine-tune, RAG vs fine-tuning, fine-tuning vs RAG, RAFT, retrieval-augmented fine-tuning, capability gap]
   - id: peft-overview
     title: 'PEFT: Why It Exists and How to Choose'
     path: fine-tuning/peft/peft-overview

@@ -50,19 +50,19 @@ await page.waitForTimeout(300);
 check('no card after window blur', await page.locator('#fn-link-preview').isHidden());
 
 // Sidebar ticks.
-const box = page.locator('#starlight__sidebar input.sb-check').first();
+const box = page.locator('#starlight__sidebar input.sb-check:visible').first();
 const nBoxes = await page.locator('#starlight__sidebar input.sb-check').count();
 check('sidebar tick box present', nBoxes > 0, `${nBoxes} box(es)`);
 if (nBoxes) {
 	await box.check();
 	await page.reload({ waitUntil: 'networkidle' });
-	check('tick persists after reload', await page.locator('#starlight__sidebar input.sb-check').first().isChecked());
+	check('tick persists after reload', await page.locator('#starlight__sidebar input.sb-check:visible').first().isChecked());
 	const revised = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('fn:revised:')));
 	check('tick records the page as revised', revised.length > 0, revised.join(','));
 	await page.screenshot({ path: `${outDir}/2-sidebar.png`, clip: { x: 0, y: 0, width: 330, height: 950 } });
 	page.once('dialog', (d) => d.accept());
 	await page.locator('.sb-round-reset').click();
-	check('New round clears ticks', !(await page.locator('#starlight__sidebar input.sb-check').first().isChecked()));
+	check('New round clears ticks', !(await page.locator('#starlight__sidebar input.sb-check:visible').first().isChecked()));
 }
 
 // Section screenshots.

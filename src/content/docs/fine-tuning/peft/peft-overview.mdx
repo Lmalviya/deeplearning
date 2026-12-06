@@ -6,7 +6,7 @@ format: learn
 sidebar:
   order: 1
 level: intermediate
-prerequisites: [fine-tuning/foundations/full-fine-tuning, pretraining/systems/training-memory-budget]
+prerequisites: [fine-tuning/foundations/when-to-fine-tune, pretraining/systems/training-memory-budget]
 related: [fine-tuning/peft/lora, fine-tuning/peft/adapters-prompt-prefix-tuning, fine-tuning/peft/choosing-lora-variant, inference/serving/multi-lora-serving]
 created: 2026-12-02
 last_reviewed: 2026-12-04
@@ -62,6 +62,8 @@ references:
     url: https://arxiv.org/abs/2303.15647
   - title: Biderman et al. (2024). LoRA Learns Less and Forgets Less
     url: https://arxiv.org/abs/2405.09673
+  - title: Schulman et al., Thinking Machines (2025). LoRA Without Regret
+    url: https://thinkingmachines.ai/blog/lora/
   - title: Rajbhandari et al. (2020). ZeRO — Memory Optimizations Toward Training Trillion Parameter Models
     url: https://arxiv.org/abs/1910.02054
   - title: Hugging Face PEFT library
@@ -121,6 +123,17 @@ practice:
         **Memory.** × 16 bytes ≈ 134 MB of training state for the adapter, on top of the 13.5 GB frozen base and activations.
 
         **Follow-up.** On q, k, v and o it doubles to 16.8M; on all linear layers about 40M.
+    - q: When is full fine-tuning still worth it over LoRA?
+      type: compare
+      level: 2
+      a: |
+        **Answer.** When the data is large or the shift is big (continued pretraining on code or math, for example), and you can afford the memory.
+
+        **Why.** LoRA matches full fine-tuning when it's on all layers and has enough capacity for the data ("LoRA Without Regret", 2025), which covers most instruction tuning and all of outcome RL, even at rank 1. Past its capacity, LoRA learns less (Biderman et al., 2024).
+
+        **Cost.** About 112 GB of training state for 7B (ZeRO/FSDP across GPUs), a learning rate around 1e-5 (LoRA's optimum is about 10× higher), full-size checkpoints, and more forgetting.
+
+        **Catch.** "Full is always better" dates from attention-only LoRA. Compare against LoRA on all layers with a properly tuned learning rate.
   grill:
     - q: '"What PEFT method would you use to fine-tune a 70B model for a support chatbot, on one A100 80 GB, serving 500 requests a minute?"'
       type: scenario
@@ -215,12 +228,12 @@ Adam doesn't step with the raw gradient. It keeps two running averages per weigh
 </Refresher>
 
 <Refresher title="Catastrophic forgetting">
-When a model is trained on narrow data, the updates that improve that task can overwrite what it learned in pretraining: general reasoning, instruction following, facts. It's called [catastrophic forgetting](/fine-tuning/foundations/catastrophic-forgetting/). It's uneven and easy to miss, because you usually only evaluate the task you trained on.
+When a model is trained on narrow data, the updates that improve that task can overwrite what it learned in pretraining: general reasoning, instruction following, facts. It's called **catastrophic forgetting**. It's uneven and easy to miss, because you usually only evaluate the task you trained on.
 </Refresher>
 
 ## The problem
 
-You have a pretrained 7B model and a domain dataset. You start [full fine-tuning](/fine-tuning/foundations/full-fine-tuning/) and get an out-of-memory error: training needs about **112 GB** for a model that runs in **14 GB**. That 8× isn't a bug. It's what gradient-based training with Adam stores.
+You have a pretrained 7B model and a domain dataset. You start [full fine-tuning](#when-full-fine-tuning-is-still-the-right-call) and get an out-of-memory error: training needs about **112 GB** for a model that runs in **14 GB**. That 8× isn't a bug. It's what gradient-based training with Adam stores.
 
 | Stored per weight | Precision | Bytes | 7B total |
 | --- | --- | --- | --- |
@@ -371,6 +384,39 @@ Figures like "LoRA reaches 93–99% of full fine-tuning", "prompt tuning 70–90
 $32 \times 2 \times 16 \times (4096+4096) = 8{,}388{,}608$, about 0.12%. At 16 bytes each, about 134 MB, on top of the 13.5 GB frozen base.
 </Checkpoint>
 
+## When full fine-tuning is still the right call
+
+**Full fine-tuning** updates every weight with the same next-token loss. It's the baseline every PEFT method is measured against. The question isn't "is full fine-tuning better?" but "**is the gap big enough to pay 8× the memory, full-size checkpoints, and more forgetting?**"
+
+**Where LoRA matches it.** Thinking Machines' "LoRA Without Regret" (Schulman et al., 2025) mapped out a "low-regret regime" that covers most post-training. LoRA matched full fine-tuning in sample efficiency and final quality when two conditions held:
+
+1. **LoRA is applied to all layers, especially the MLP (and MoE) layers.** Attention-only LoRA underperformed even at the same parameter count: on Llama-3.1-8B, attention-only at rank 256 (0.25B parameters) did worse than MLP-only at rank 128 (0.24B).
+2. **The adapter has enough capacity for the data.** On small-to-medium instruction and reasoning datasets (Tulu 3, OpenThoughts3) it did. For **RL**, even **rank 1** matched full fine-tuning, because a reward carries only about one bit of information per episode, far less than a demonstration's per-token targets.
+
+**Where full fine-tuning wins.**
+
+- **Large datasets and big shifts.** When the data exceeds the adapter's capacity, LoRA falls off the full fine-tuning curve. Biderman et al. (2024) found exactly this for continued pretraining and instruction tuning on code and math at scale: LoRA *learns less*, and also *forgets less*.
+- **Very large batch sizes.** LoRA tolerated them less well, a gap that didn't shrink with rank.
+- **The last points of quality** on a single, high-value model you'll serve on its own, when you have the GPUs.
+
+**What running it involves.**
+
+| | LoRA | Full fine-tuning |
+| --- | --- | --- |
+| Training memory (7B, before activations) | about 14 GB frozen + a small adapter | about 112 GB: needs [ZeRO / FSDP](/pretraining/systems/zero-fsdp/) across GPUs |
+| Typical learning rate | 1e-4 to 2e-4 | about 1e-5: LoRA's optimum was consistently about **10×** higher |
+| Compute per step | slightly more than ⅔ of full fine-tuning | 1× |
+| Checkpoint | the adapter, megabytes | the whole model: 14 GB in BF16, about 112 GB with optimizer state to resume |
+| Forgetting | less | more, because every weight moves |
+
+<Callout variant="trap" title='"Full fine-tuning is always better, LoRA is the budget option"'>
+That was the 2023 view, partly because LoRA was applied to attention only. With LoRA on all layers and a learning rate about 10× the full fine-tuning one, LoRA matches full fine-tuning on most post-training workloads, and on RL even at rank 1. Full fine-tuning's real advantage is at large data scale, such as continued pretraining.
+</Callout>
+
+<Checkpoint q="Name the two conditions under which LoRA matched full fine-tuning in 'LoRA Without Regret', and one case where full fine-tuning still wins.">
+LoRA on all layers (especially the MLPs), and enough adapter capacity for the data. Full fine-tuning still wins on large datasets or big shifts such as continued pretraining on code or math, where LoRA learns less (and forgets less); also at very large batch sizes.
+</Checkpoint>
+
 ## Choosing: start from the constraint
 
 Don't start from a method; start from what binds first.
@@ -380,7 +426,7 @@ Don't start from a method; start from what binds first.
 3. **Is the model small (under about 1B)?** Rule out prompt tuning.
 4. **How much data?** Hundreds of examples → low-rank LoRA with dropout, or a tiny method like IA³. Thousands or more → LoRA r = 16 on all linear layers.
 5. **Many tasks on one base?** Train one LoRA adapter per task, keep them unmerged, and serve them with [multi-LoRA serving](/inference/serving/multi-lora-serving/).
-6. **Still a quality gap after fixing data, target modules and learning rate?** Try a LoRA variant, starting with [DoRA](/fine-tuning/peft/dora/); if a large gap remains, full fine-tuning.
+6. **Still a quality gap after fixing data, target modules and learning rate?** Try a LoRA variant, starting with [DoRA](/fine-tuning/peft/dora/); if a large gap remains, [full fine-tuning](#when-full-fine-tuning-is-still-the-right-call).
 
 For the choice between LoRA, rsLoRA, DoRA, AdaLoRA and QLoRA, with drills, see [Choosing a LoRA variant](/fine-tuning/peft/choosing-lora-variant/).
 
