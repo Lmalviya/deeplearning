@@ -42,6 +42,12 @@ export default defineConfig({
 		'/fine-tuning/foundations/fine-tuning-decision-framework/': '/fine-tuning/foundations/when-to-fine-tune/',
 		'/fine-tuning/foundations/rag-vs-fine-tuning/': '/fine-tuning/foundations/when-to-fine-tune/',
 		'/fine-tuning/foundations/capability-gap-diagnosis/': '/fine-tuning/foundations/when-to-fine-tune/',
+		'/fine-tuning/objectives/instruction-tuning/': '/fine-tuning/sft/instruction-tuning/',
+		'/fine-tuning/objectives/chat-templates/': '/fine-tuning/sft/sft-mechanics/',
+		'/fine-tuning/objectives/knowledge-distillation/': '/fine-tuning/sft/knowledge-distillation/',
+		'/fine-tuning/objectives/domain-adaptation/': '/fine-tuning/sft/continued-pretraining/',
+		'/pretraining/objectives/exposure-bias/': '/fine-tuning/failure-modes/exposure-bias-and-repetition/',
+		'/fine-tuning/sft/exposure-bias-and-repetition/': '/fine-tuning/failure-modes/exposure-bias-and-repetition/',
 		'/fine-tuning/foundations/full-fine-tuning/': '/fine-tuning/peft/peft-overview/',
 	},
 	markdown: {
@@ -92,4 +98,12 @@ export default defineConfig({
 		}),
 		react(),
 	],
+	vite: {
+		// Pre-bundle libraries that client components load with import(). Otherwise the dev
+		// server discovers them mid-session, re-bundles, and a page can end up with two copies
+		// of React ("Invalid hook call") until a full reload. Production builds are unaffected.
+		optimizeDeps: {
+			include: ['mermaid', '@codemirror/view', '@codemirror/state', '@codemirror/commands', '@codemirror/language', '@codemirror/lang-python', '@lezer/highlight', 'd3'],
+		},
+	},
 });

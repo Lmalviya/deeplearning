@@ -1,0 +1,573 @@
+---
+title: 'Continued Pretraining: Teaching a Model a New Domain or New Knowledge'
+description: When SFT isn't enough because the model doesn't know the domain's language or facts. Continued pretraining keeps training a base model with the pretraining objective on domain text. This page covers when it pays off (DAPT, Code Llama, Llemma, Meditron), how to do it without breaking the model (learning-rate re-warming, replay, LoRA vs full), extending the tokenizer for a new language, and a recipe for putting company facts into the weights without increasing hallucination.
+tags: [fine-tuning, continued-pretraining, domain-adaptation, knowledge]
+format: learn
+sidebar:
+  order: 3
+level: intermediate
+prerequisites: [fine-tuning/sft/instruction-tuning, fine-tuning/foundations/when-to-fine-tune]
+related: [fine-tuning/sft/sft-mechanics, nlp/tokenization/subword-tokenization, pretraining/objectives/causal-language-modeling, fine-tuning/failure-modes/exposure-bias-and-repetition]
+created: 2026-12-06
+last_reviewed: 2026-12-06
+review_interval_days: 7
+key_formulas:
+  - label: The continued-pretraining loss (every token, on a mix of domain and replay text)
+    tex: '\mathcal{L}_{\text{CPT}}(\theta)=-\,\mathbb{E}_{x\sim(1-r)\,\mathcal{D}_{\text{domain}}+\,r\,\mathcal{D}_{\text{general}}}\sum_{t=1}^{|x|}\log p_\theta(x_t\mid x_{<t})'
+    symbols:
+      - { s: 'r', m: 'replay fraction: the share of training tokens drawn from general text (about 5% for a close domain, 25% for a far shift such as a new language)' }
+      - { s: 'x', m: 'a raw document; unlike SFT there is no prompt, and no tokens are masked' }
+  - label: Training compute (rule of thumb)
+    tex: 'C\approx 6\,N\,D\qquad \text{GPU-hours}\approx\frac{6ND}{\text{peak FLOP/s}\times\text{MFU}\times 3600}'
+    symbols:
+      - { s: 'N', m: 'number of model parameters' }
+      - { s: 'D', m: 'number of training tokens' }
+      - { s: '\text{MFU}', m: 'model FLOPs utilisation: the fraction of the GPU''s peak you actually achieve (often 30–50%)' }
+  - label: Tokenizer fertility
+    tex: '\text{fertility}=\frac{\#\,\text{tokens}}{\#\,\text{words}}'
+    symbols:
+      - { s: '\text{fertility}', m: 'tokens per word; cost, latency and context use all scale with it' }
+recall:
+  answer: |
+    **Continued pretraining (CPT)** keeps training a **base** model with the pretraining objective (next-token loss on every token) on raw domain text, mixed with some general text. It comes **before** SFT in the pipeline: base → CPT → SFT → preference tuning. SFT teaches behaviour from thousands of examples; CPT changes what the model knows and how well it reads a domain, which takes billions of tokens.
+
+    **When it pays off:** the domain is far from the original pretraining data and you have lots of text. Code Llama (500B code tokens) took Llama 2 7B from 12.2% to 33.5% on HumanEval; DAPT gained 12 points on a CS task but nothing on news, which RoBERTa had already seen.
+
+    **Doing it safely:** **re-warm** the learning rate (raise it back up to a peak), then decay it again; **replay** general data (Ibrahim et al.: 5% for a close shift, 25% for a new language, matching retraining from scratch); measure domain *and* general benchmarks; prefer full fine-tuning (LoRA learns less in CPT); then **redo post-training**, because CPT erodes instruction following.
+
+    **New language:** if fertility is high, extend the tokenizer, initialise each new token from the old pieces it used to split into, and train. **Company facts in the weights:** one pass over the documents doesn't work (the model can repeat the text but can't answer questions about it). Augment heavily (paraphrases, synthetic rewrites: EntiGraph 1.3M → 455M tokens, 39.5% → 56.2%), teach question answering first, CPT with replay, SFT only on known facts plus "I don't know", then recover instruction following. Use RAG when you can.
+  chains:
+    - claim: 'Continued pretraining comes before SFT, not after it.'
+      because: 'it changes what the model knows; SFT then sets behaviour on top. Run on an instruct model, CPT erodes instruction following (Thinking Machines: IF-eval 85 → 79), so post-training has to be redone or recovered.'
+    - claim: 'SFT can''t teach a new domain''s language.'
+      because: 'SFT is thousands of examples that mostly teach format and style; learning a domain''s vocabulary, notation and facts takes exposure to billions of tokens (Code Llama: 500B).'
+    - claim: 'CPT gains are largest when the domain is far from the original pretraining data.'
+      because: 'the model has the least to learn about familiar text: DAPT gained 12.4 points on a CS-papers task but 0 on news, which RoBERTa had seen; Meditron gained only 2.5 points on a 70B model already strong in medicine.'
+    - claim: 'You re-warm the learning rate for CPT.'
+      because: 'pretraining ended at a small learning rate, which learns new data slowly. Warming back up to a peak, then decaying, lets the model learn the new data and then settle. The loss rises at first but settles, with no lasting harm (Gupta et al.).'
+    - claim: 'Replay prevents most forgetting.'
+      because: 'with some general text in every batch, the model keeps practising what it already knew; Ibrahim et al. matched retraining on all data with 5% replay for a close shift and 25% for a new language.'
+    - claim: 'Full fine-tuning beats LoRA for continued pretraining.'
+      because: 'CPT needs a large, high-rank change: Biderman et al. found full fine-tuning learns weight changes of 10–100× higher rank, and scored 0.263 vs 0.224 on HumanEval after 20B tokens; LoRA forgets less.'
+    - claim: 'Training on your documents once doesn''t make the model able to answer questions about them.'
+      because: 'from a fact seen in one form, the model can repeat the text but can''t answer questions about it; it needs many varied restatements (Allen-Zhu & Li) and the model needs to know how to answer questions (pre-instruction-tuning: 30.3% → 45.4%).'
+  numbers:
+    - { meaning: 'Replay that matched retraining from scratch (Ibrahim et al.): close shift · new language', value: '5% · 25%' }
+    - { meaning: 'Code Llama 7B, HumanEval: Llama 2 → after 500B code tokens', value: '12.2% → 33.5%' }
+    - { meaning: 'EntiGraph: source documents → synthetic corpus · closed-book QA (Llama 3 8B)', value: '1.3M → 455M tokens · 39.5% → 56.2%' }
+    - { meaning: 'Knowledge QA, Llama-2 7B: CPT then instruction tuning · pre-instruction-tuning', value: '30.3% · 45.4%' }
+    - { meaning: 'LoRA vs full fine-tuning after 20B tokens of code CPT (HumanEval)', value: '0.224 vs 0.263' }
+    - { meaning: 'Compute rule of thumb', value: '6 × parameters × tokens FLOPs' }
+  traps:
+    - 'Running CPT on an instruct model and expecting it to still follow instructions afterwards.'
+    - 'Judging CPT by domain perplexity alone: perplexity can fall while question answering barely improves (the "perplexity curse").'
+    - 'Computing replay as a share of the domain data instead of the total: 20% replay with 8B domain tokens is 2B general tokens, not 1.6B.'
+    - 'Expecting a few million tokens of documents, seen once, to teach the model your facts.'
+    - 'Extending the vocabulary and leaving the new embeddings random.'
+    - 'Using CPT for facts that change monthly or need citations: that''s RAG.'
+  redraw: 'A flowchart: base model → continued pretraining on domain text plus replayed general text (re-warmed then decayed learning rate) → SFT → preference tuning. Side branch for facts: augment documents → teach question answering → CPT with replay → SFT on known facts + "I don''t know" → recover instruction following → evaluate on paraphrased questions.'
+references:
+  - title: Gururangan et al. (2020). Don't Stop Pretraining — Adapt Language Models to Domains and Tasks (DAPT, TAPT)
+    url: https://arxiv.org/abs/2004.10964
+  - title: Rozière et al. (2023). Code Llama — Open Foundation Models for Code
+    url: https://arxiv.org/abs/2308.12950
+  - title: Azerbayev et al. (2023). Llemma — An Open Language Model for Mathematics
+    url: https://arxiv.org/abs/2310.10631
+  - title: Chen et al. (2023). MEDITRON-70B — Scaling Medical Pretraining for Large Language Models
+    url: https://arxiv.org/abs/2311.16079
+  - title: Ibrahim et al. (2024). Simple and Scalable Strategies to Continually Pre-train Large Language Models
+    url: https://arxiv.org/abs/2403.08763
+  - title: Gupta et al. (2023). Continual Pre-Training of Large Language Models — How to (re)warm your model?
+    url: https://arxiv.org/abs/2308.04014
+  - title: Biderman et al. (2024). LoRA Learns Less and Forgets Less
+    url: https://arxiv.org/abs/2405.09673
+  - title: Cui et al. (2023). Efficient and Effective Text Encoding for Chinese LLaMA and Alpaca
+    url: https://arxiv.org/abs/2304.08177
+  - title: Yamaguchi et al. (2024). How Can We Effectively Expand the Vocabulary of LLMs with 0.01GB of Target Language Text?
+    url: https://arxiv.org/abs/2406.11477
+  - title: Petrov et al. (2023). Language Model Tokenizers Introduce Unfairness Between Languages
+    url: https://arxiv.org/abs/2305.15425
+  - title: Ovadia et al. (2024). Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs
+    url: https://arxiv.org/abs/2312.05934
+  - title: Allen-Zhu & Li (2023). Physics of Language Models, Part 3.1 — Knowledge Storage and Extraction
+    url: https://arxiv.org/abs/2309.14316
+  - title: Jiang et al. (2024). Instruction-tuned Language Models are Better Knowledge Learners
+    url: https://arxiv.org/abs/2402.12847
+  - title: Yang et al. (2024). Synthetic Continued Pretraining (EntiGraph)
+    url: https://arxiv.org/abs/2409.07431
+  - title: Gekhman et al. (2024). Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?
+    url: https://arxiv.org/abs/2405.05904
+  - title: Lu & Thinking Machines Lab (2025). On-Policy Distillation
+    url: https://thinkingmachines.ai/blog/on-policy-distillation/
+practice:
+  recall:
+    - q: What's the difference between continued pretraining and SFT, and when would you use each?
+      type: compare
+      level: 1
+      a: |
+        **Continued pretraining:** raw domain text, next-token loss on every token, billions of tokens, on a base model. It changes what the model knows and how well it reads the domain: its vocabulary, notation and facts.
+
+        **SFT:** (prompt, answer) demonstrations, loss on the answer only, thousands to about a million examples. It teaches behaviour: answer format, style, when to stop.
+
+        **Use CPT** when the model doesn't speak the domain (code dialect, legal or medical text, a new language) and you have a lot of text. **Use SFT** when the knowledge is there but the behaviour is wrong. They stack: CPT first, then SFT.
+    - q: How do you avoid catastrophic forgetting during continued pretraining?
+      type: concept
+      level: 2
+      a: |
+        **Replay:** mix general text back in. Ibrahim et al. matched retraining on all the data with 5% replay for a close shift and 25% for a new language; Meditron used about 1%.
+
+        **Learning rate:** re-warm to a moderate peak, then decay. A higher peak learns more of the new domain but forgets more of the old (Gupta et al.), so choose it by watching both.
+
+        **Measure:** track general benchmarks and instruction following next to the domain metric, from the first checkpoint.
+
+        **Method:** LoRA forgets less but also learns less in CPT (Biderman et al.); full fine-tuning plus replay is the usual choice.
+
+        **After:** redo SFT, or recover instruction following with on-policy distillation from the original instruct model.
+    - q: Why do you re-warm the learning rate when you continue pretraining?
+      type: why
+      level: 2
+      a: |
+        **Pretraining ended with the learning rate decayed to a small value.** At that rate the model learns new data very slowly.
+
+        **So:** raise it back up to a peak, then decay it again. Don't keep it constant: a constant learning rate fell behind training from scratch (Gupta et al.).
+
+        **What to expect:** the loss goes up at first, on old and new data. That's normal: it settles, and in the long run the model does better on the new data than one trained from scratch. The warmup itself is optional: jumping straight to the peak gives a bigger early spike (the "stability gap"), with no lasting harm.
+
+        **The dial:** a higher peak adapts more to the new data; a lower peak keeps more of the old.
+    - q: How would you adapt an English-centric LLM to a new language?
+      type: scenario
+      level: 3
+      a: |
+        **1. Measure fertility.** If the language needs several times more tokens per word than English, every request is slower and costlier and the context holds less.
+
+        **2. Maybe switch base model.** A model whose tokenizer already covers the language is the cheapest fix.
+
+        **3. Otherwise extend the vocabulary.** Train a tokenizer on the language, add the new tokens (Chinese-LLaMA: 32,000 → 49,953, Chinese text about half as many tokens), and initialise each new embedding from the mean of the old pieces it used to split into.
+
+        **4. Continued pretraining** on the language with about 25% replay of the original languages (Ibrahim et al.'s strong-shift setting), re-warmed learning rate.
+
+        **5. Redo SFT** with data in the new language, and evaluate both languages.
+    - q: LoRA or full fine-tuning for continued pretraining?
+      type: compare
+      level: 2
+      a: |
+        **Full, when you can afford it.** Biderman et al. continued Llama-2-7B on 20B tokens: full fine-tuning reached 0.263 on HumanEval vs 0.224 for LoRA at rank 256, and even rank 256 didn't catch up. The reason: continued pretraining needs large weight changes, and full fine-tuning's changes had 10–100× higher rank than typical LoRA settings can represent.
+
+        **LoRA's upside:** it forgets less (in their code runs). If you use it for CPT, use a high rank and also train the embeddings and output layer, as Chinese-LLaMA did.
+  grill:
+    - q: You must put a company's product knowledge into the weights, because the model runs offline and can't use retrieval. How do you do it without increasing hallucination?
+      type: scenario
+      level: 3
+      a: |
+        **1. Augment.** Rewrite every fact many ways: paraphrases, Q&A, summaries, explanations of how entities relate. EntiGraph grew 1.3M tokens into 455M and raised closed-book QA from 39.5% to 56.2%.
+
+        **2. Teach question answering first.** Instruction-tune on Q&A about *other* documents, then train on yours mixed with Q&A (pre-instruction-tuning: 30.3% → 45.4% on Llama-2 7B).
+
+        **3. CPT with replay** and a re-warmed, decayed learning rate.
+
+        **4. SFT only on questions the model now answers correctly**, plus "I don't know" for things outside the documents, so it doesn't learn to guess (Gekhman et al.).
+
+        **5. Recover instruction following** with on-policy distillation from the original instruct model.
+
+        **6. Evaluate** on held-out paraphrased questions, true/false statements, questions it should refuse, and general benchmarks.
+    - q: Your team has 5M tokens of internal documentation and wants to "continue pretraining on it". What do you say?
+      type: trap
+      level: 2
+      a: |
+        **Too small for plain CPT.** Seen once or a few times in one form, facts teach the model to repeat the text, not to answer questions about it, and many epochs mostly memorise the wording. EntiGraph found plain CPT on a 1.3M-token corpus did no better than the base model.
+
+        **Options:** RAG first. If facts must live in the weights, augment the corpus into hundreds of millions of varied tokens and follow the knowledge recipe. CPT on raw text needs billions of tokens to change how a model reads a domain.
+    - q: After CPT, domain perplexity dropped a lot, but accuracy on questions about the documents barely moved. What's going on?
+      type: trap
+      level: 3
+      a: |
+        **The perplexity curse** (Jiang et al.). Low perplexity means the model predicts the documents' wording, not that it can answer a question about a fact when it's asked differently. Llama-2 7B trained on documents went from 9.5% to only 27.6% on questions about them.
+
+        **Fixes:** varied restatements of each fact, Q&A mixed into training (pre-instruction-tuning reached 45.4%), and evaluation on paraphrased questions rather than perplexity.
+    - q: A medical CPT run on a 70B model improved medical benchmarks by 2.5 points. Was it worth it?
+      type: trap
+      level: 3
+      a: |
+        **Maybe not.** That was Meditron: 48.1B medical tokens took Llama-2-70B's average from 60.8% to 63.3%. A strong base model has already seen a lot of medicine, so there's little left to learn, and the run took 128 GPUs.
+
+        **Compare against cheaper options first:** RAG over guidelines, SFT on the task, or a larger base model. CPT pays off most when the domain is far from the original data, like Code Llama (+21 points HumanEval at 7B) or Llemma (MATH 4.5% → 18.0%).
+    - q: Why not just fine-tune on the documents for more epochs at a higher learning rate?
+      type: trap
+      level: 2
+      a: |
+        **More epochs memorise the wording.** The model learns to recite the text but not to answer questions phrased differently.
+
+        **A higher learning rate forgets more** general ability and instruction following.
+
+        **The fix is diversity, not repetition:** many different restatements of each fact, plus replay and a question-answering format. Allen-Zhu & Li: one biography per person gave poor extraction; several rewritten, shuffled biographies made it reliable.
+  runit:
+    - prompt: 'Estimate the GPU-hours to continue pretraining a 7B model on 20B tokens, on GPUs with 312 TFLOP/s peak (A100, bf16) at 40% utilisation. Use C ≈ 6ND. Print the hours, rounded to the nearest whole number.'
+      code: |
+        N = 7e9          # parameters
+        D = 20e9         # training tokens
+        peak = 312e12    # FLOP/s per GPU (A100, bf16)
+        mfu = 0.40       # fraction of peak actually achieved
+
+        flops = 6 * N * D
+        hours = flops / (peak * mfu) / 3600
+        print(f"total compute: {flops:.2e} FLOPs")
+        print(f"on 64 GPUs: {hours / 64:.1f} hours of wall-clock time")
+        print(round(hours))
+      answer: 1870
+      tolerance: 5
+      explain: '6 × 7e9 × 2e10 = 8.4e20 FLOPs; at 312e12 × 0.4 = 1.25e14 FLOP/s per GPU that is 6.7e6 GPU-seconds ≈ 1,870 GPU-hours, about 29 hours on 64 GPUs. The same rule for Llemma 7B (200B tokens) gives about 18,700 GPU-hours; the paper reports about 23,000, so 6ND is a good first estimate.'
+    - prompt: 'You have 8B tokens of domain text and want 20% of all training tokens to be replayed general text. How many billion general tokens do you need? Print it with one decimal.'
+      code: |
+        domain = 8.0     # billion tokens
+        r = 0.20         # replay fraction of the TOTAL
+
+        general = domain * r / (1 - r)
+        total = domain + general
+        print(f"general: {general:.1f}B, total: {total:.1f}B, replay share: {general / total:.0%}")
+        print(round(general, 1))
+      answer: 2.0
+      tolerance: 0.01
+      explain: 'Replay is a share of the total: general / (domain + general) = 0.2, so general = 8 × 0.2 / 0.8 = 2B. Taking 20% of the domain data (1.6B) gives only 16.7% replay.'
+  breakit:
+    - title: The legal assistant that stopped being an assistant
+      symptoms: 'A team took Llama-3-8B-Instruct and trained it for 3 epochs on 300M tokens of their contracts (plain text, constant learning rate, no general data). The model now continues prompts as if writing a contract instead of answering, and still gets most questions about the contracts wrong.'
+      postmortem: 'Four mistakes. CPT on an instruct model erodes instruction following, and nothing restored it: no SFT or on-policy distillation afterwards. No replay, so general skills were overwritten. A constant learning rate with no decay. And contracts seen in one form teach the model to repeat their wording, not to answer questions about them (the perplexity curse). Fix: start from the base model, mix in replay, re-warm then decay the learning rate, augment the documents with Q&A and paraphrases, then redo SFT, or recover the instruct behaviour with on-policy distillation. If the facts change often, use RAG instead.'
+  explain:
+    prompt: Explain continued pretraining and when you'd use it, in under a minute.
+    script: |
+      Continued pretraining keeps training a base model with the pretraining objective, next-token loss on every token, on raw text from a new domain. It's for when the model doesn't speak the domain, like a programming language, legal or medical text, or a new language, and you have billions of tokens. SFT can't do this: it's a few thousand examples that teach format and behaviour. So the order is base, continued pretraining, then SFT and preference tuning. Code Llama is the classic example: 500 billion code tokens took Llama 2 7B from 12 to 33 percent on HumanEval.
+
+      To avoid breaking the model, I re-warm the learning rate and decay it again, replay general data, around 5 percent for a close domain and 25 for a new language, and track general benchmarks alongside the domain metric. Full fine-tuning learns more than LoRA here. For a new language I'd check tokenizer fertility and extend the vocabulary if needed. For company facts I'd use RAG if I can; if they must go into the weights, I'd augment the documents heavily, teach question answering, then fine-tune only on facts the model actually knows.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+
+## Before you start
+
+<Refresher title="Pretraining vs SFT">
+**Pretraining** trains a model to predict the next token of raw text, with the loss on every token, over trillions of tokens. **SFT** trains on (prompt, answer) demonstrations with the loss on the answer only, and mostly teaches format and behaviour (see [instruction tuning](/fine-tuning/sft/instruction-tuning/)).
+</Refresher>
+
+<Refresher title="Base and instruct models">
+A **base** model is the pretrained model: it continues text. An **instruct** (chat) model is a base model after post-training (SFT, preference tuning): it answers. Labs usually release both, for example Llama-3.1-8B and Llama-3.1-8B-Instruct.
+</Refresher>
+
+<Refresher title="Catastrophic forgetting">
+Training a network on new data can overwrite what it learned before: skills that aren't in the new data get worse. The more the new data differs and the harder you train, the more it forgets.
+</Refresher>
+
+## The problem
+
+Fine-tuning with SFT works when the model already has the knowledge and only needs the right behaviour. Sometimes it doesn't:
+
+- **A domain's language.** A hospital's notes say "pt c/o SOB, hx CHF, d/c'd on lasix". A general model reads this poorly, and 5,000 SFT examples won't teach it a whole field's abbreviations, notation and conventions.
+- **A programming language or internal code.** Your company's code uses an in-house language or framework the model has barely seen.
+- **A new human language.** An English-centric model writes poor Hindi, and its tokenizer splits each Hindi word into about 6.6 tokens (vs about 1 for English), so every request costs more and the context window holds less.
+- **Facts the model doesn't have**, which must be answered without retrieval: an offline device, or a latency budget with no room for search.
+
+SFT can't fix these. It's thousands of examples that mostly teach format and style, and SFT on facts the model doesn't know [increases hallucination](/fine-tuning/foundations/when-to-fine-tune/). Teaching a domain takes **exposure**: billions of tokens of it, the same way the model learned everything else.
+
+## The idea
+
+**Keep pretraining.** Take the base model and continue training it with the same next-token loss, on every token, on raw domain text, mixed with some general text so it doesn't forget. Then run post-training (SFT, preference tuning) on the result.
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Continued pretraining sits between pretraining and post-training. Facts need extra steps (later section)."
+	chart={`flowchart LR
+  A["base model"] --> B["<b>continued pretraining</b><br/>domain text + replayed general text<br/>re-warmed, then decayed learning rate"]
+  B --> C["SFT"]
+  C --> D["preference tuning / RL"]
+  D --> E["domain assistant"]`}
+/>
+</Redraw>
+
+| | Continued pretraining | SFT |
+|---|---|---|
+| **Data** | raw domain text: papers, code, manuals, web pages in a language | (prompt, answer) demonstrations |
+| **Loss on** | every token | the answer only |
+| **Scale** | billions of tokens | thousands to about a million examples |
+| **Learning rate** | close to pretraining's (about 1e-4) | much lower (about 1e-5 to 5e-6 for full fine-tuning) |
+| **Teaches** | vocabulary, notation, facts, how the domain's text goes | format, style, behaviour |
+| **Starts from** | the base model | the base model or the CPT model |
+| **Output** | another base model: it still continues text | an assistant |
+
+The name varies: **continued pretraining (CPT)**, **domain-adaptive pretraining (DAPT)**, continual pretraining, or "mid-training" when a lab does it as the last stage of its own pretraining.
+
+<Callout variant="insight" title="Learned after SFT, run before it">
+CPT comes before SFT in the pipeline, but it's easier to understand by contrast with SFT, which is why this page comes after the SFT pages. If you only have an instruct model, CPT will erode its instruction following; the later sections show how to recover it.
+</Callout>
+
+## When CPT pays off
+
+### The evidence
+
+| Study | Starting model | Domain data | Result |
+|---|---|---|---|
+| **DAPT** (Gururangan et al., 2020) | RoBERTa-base | 2–8B tokens per domain: biomedical, CS papers, news, reviews | CS citation task 63.0 → 75.4; chemistry 81.9 → 84.2; **news 93.9 → 93.9** |
+| **Code Llama** (2023) | Llama 2 | 500B tokens: 85% code, 8% text about code, 7% general text | HumanEval at 7B: 12.2% → 33.5% |
+| **Llemma** (2023) | Code Llama | Proof-Pile-2, 55B tokens (math papers, math web pages, math code) | MATH at 7B: 4.5% → 18.0%, beating Google's Minerva 8B (14.1%) |
+| **Meditron** (2023) | Llama 2 70B | 48.1B medical tokens with about 1% replay | medical benchmark average 60.8% → 63.3% |
+
+Three lessons:
+
+1. **The further the domain is from the original data, the bigger the gain.** RoBERTa had seen plenty of news, so DAPT on news gained nothing. Code and math were under-represented in Llama 2, so Code Llama and Llemma gained a lot. Llama 2 70B already knew much medicine, so Meditron gained 2.5 points.
+2. **Starting from a pretrained model beats starting from scratch.** Code Llama found initialising from Llama 2 beat training the same architecture only on code with the same budget. And Code Llama 7B roughly matched Llama 2 70B on Python.
+3. **The wrong domain hurts.** In the DAPT paper, adapting to an unrelated domain made results worse (one news task fell from 86.6 to 76.4).
+
+DAPT also tested **task-adaptive pretraining (TAPT)**: continuing pretraining only on the unlabelled text of the task itself. It's about 60× cheaper, and DAPT followed by TAPT was best on 7 of 8 tasks. When you have little domain text, the task's own text is still worth training on.
+
+### What it costs
+
+The rule of thumb for training compute is about **6 × parameters × tokens** FLOPs. For a 7B model on 20B tokens, that's 8.4 × 10²⁰ FLOPs: about 1,870 A100 GPU-hours at 40% utilisation, or roughly a day on 64 GPUs. Llemma 7B's 200B tokens took about 23,000 A100-hours. Compare that with SFT, which is usually hours on a few GPUs.
+
+<Checkpoint q="Your model will answer questions about legal contracts. The base model already writes good legal English; it just doesn't follow your firm's answer format. Is continued pretraining the right tool?">
+No. That's a behaviour gap, which SFT fixes with a few thousand examples. CPT pays off when the model doesn't know the domain's language and the domain is far from its pretraining data, and it costs thousands of GPU-hours. Here the domain is already familiar, so the gain would be small, like DAPT on news or Meditron on a strong base.
+</Checkpoint>
+
+## Doing it without breaking the model
+
+Two things go wrong when you continue pretraining: the model **forgets** general skills, and if you started from an instruct model, it **stops following instructions**. Four controls handle this.
+
+### 1. The learning rate: warm it up again, then decay it
+
+Pretraining ends with the learning rate decayed to a small value, and at that rate the model learns new data slowly. So you **re-warm**: raise the learning rate back up to a peak, then decay it again (usually cosine).
+
+Gupta et al. (2023) tested this by continuing a 410M model from one large text corpus (the Pile) on another (SlimPajama). Their takeaways:
+
+- **Warmup isn't necessary.** Jumping straight to the peak learning rate causes a large loss spike at first (they call it the "stability gap"), with no lasting effect. The warmup length (0–2% of the data) barely mattered.
+- **Re-warming raises the loss at first, on both old and new data. Don't worry about it:** the loss settles, and in the long run the model does better on the new data than one trained from scratch.
+- **The peak learning rate is a trade-off.** A higher peak adapts more strongly to the new data; a lower peak keeps more of the old.
+- **Decay after the warmup.** A model kept at a constant learning rate fell behind training from scratch.
+- **Start from the latest pretrained checkpoint.** It gave better results than an earlier one.
+
+A real setting: Meditron used a peak of 1.5e-4 for 70B and 3e-4 for 7B, with 2,000 warmup steps and a cosine decay.
+
+### 2. Replay: mix the old data back in
+
+Mix a fraction $r$ of general text into every batch. The model keeps practising what it already knew, so it forgets less.
+
+How much? Ibrahim et al. (2024) tested this at 405M and 10B parameters:
+
+- **Close shift** (one English web corpus to another): **5% replay** was enough.
+- **Far shift** (English to German): **25% replay**.
+- 50% replay noticeably slowed learning the new data.
+- With re-warming, re-decaying and replay, continued pretraining **matched retraining from scratch** on all the data combined (validation loss within 0.02), for a fraction of the compute.
+
+Real runs: Meditron used about 1% replay, Llemma 5%, Code Llama 15% (text about code plus general text). If you don't have the original pretraining data, which you usually don't, use a similar open web corpus such as FineWeb or RedPajama.
+
+Replay is a share of the **total** tokens. 20% replay with 8B domain tokens means 2B general tokens (2 / 10 = 20%), not 1.6B.
+
+### 3. Full fine-tuning or LoRA
+
+Biderman et al. (2024) continued Llama-2-7B on 20B tokens of code or math:
+
+| | Full fine-tuning | LoRA, rank 256 | LoRA, rank 16 |
+|---|---|---|---|
+| Code: HumanEval | 0.263 | 0.224 | 0.162 |
+| Math: GSM8K | 0.293 | 0.203 (best) | 0.158 |
+| General skills after code CPT (higher = less forgetting) | 0.545 | 0.617 | 0.635 |
+
+**LoRA learns less and forgets less, so use full fine-tuning for CPT.** Even rank 256 didn't catch up. The reason: continued pretraining needs large weight changes, and full fine-tuning's changes had 10–100× higher rank than typical LoRA settings can represent. Use replay to control forgetting instead. If you must use LoRA, use a high rank and also train the embeddings and output layer.
+
+### 4. Measure both sides, then redo post-training
+
+Track the **domain metric** (held-out domain text, domain tasks) and **general benchmarks** at every checkpoint, so you see forgetting as it starts, not at the end.
+
+The CPT model is a base model. Two ways to make it an assistant:
+
+- **You have SFT data:** run your SFT (and preference tuning) on the CPT model. That's what Code Llama - Instruct and Meditron's fine-tuned models did.
+- **You started from an instruct model and have little SFT data:** CPT will have eroded its instruction following. Recover it with **on-policy distillation**, using the original instruct model as the teacher: the CPT model generates answers and the teacher scores every token. In Thinking Machines' experiment, training on internal documents dropped instruction-following (IF-eval) from 85% to 79%; on-policy distillation restored it to 83% while knowledge of the documents rose from 36% to 41%.
+
+<Checkpoint q="You continue pretraining on German text. Which three settings matter most for not breaking the model's English, and roughly what values would you start with?">
+Replay: about 25% English (general) text, since English to German is a far shift in Ibrahim et al. Learning rate: re-warm to a moderate peak, then decay again; a higher peak learns German faster but forgets more English. Method: full fine-tuning, measuring English benchmarks alongside German ones from the first checkpoint. Then redo SFT, or recover instruction following.
+</Checkpoint>
+
+## Extending the tokenizer for a new language
+
+### Why the tokenizer matters
+
+**Fertility** is the number of tokens per word. A tokenizer trained mostly on English text splits other languages into small pieces. With a GPT-2-style tokenizer, Hindi takes about 6.6 tokens per word vs about 1.06 for English. Petrov et al. found the same text can take **up to 15× more tokens** in some languages. LLaMA's original tokenizer encoded many Chinese characters as 3–4 byte tokens each.
+
+High fertility hurts in three ways: each request is **slower and more expensive**, the **context window holds less**, and the model has to assemble words from fragments it rarely saw.
+
+### How to extend it
+
+1. **Train a tokenizer** on text in the new language and **add its new tokens** to the vocabulary. Chinese-LLaMA trained a 20,000-token Chinese tokenizer and merged it with LLaMA's 32,000 tokens, giving 49,953. Chinese text then took about half as many tokens: one 28-character sentence went from 35 tokens to 16.
+2. **Add rows to the embedding and output matrices** for the new tokens. The old rows stay unchanged.
+3. **Initialise the new rows sensibly.** Random vectors make the model produce nonsense around new tokens. A good, simple choice is the **mean of the old embeddings of the pieces the new token used to split into**. Yamaguchi et al. compared methods across 10 languages; mean-based and alignment-based initialisations worked well.
+4. **Continue pretraining** so the model learns the new tokens. Chinese-LLaMA first trained only the embeddings with the rest frozen, then trained LoRA plus the embeddings and output layer, on 20GB of Chinese text (120GB for the larger "Plus" version).
+
+Yamaguchi et al. also showed it can work with very little text, about 5M tokens, by combining a good initialisation with training only the top and bottom two layers.
+
+### When not to
+
+- **The language is already well covered.** Newer tokenizers with 100k–200k-token vocabularies are far better: o200k-class tokenizers take about 1.2 tokens per Hindi word. Choosing such a base model is cheaper than extending one.
+- **You have little text and no CPT budget.** New embeddings are useless until trained.
+- **You can't redo post-training.** New tokens change the input the instruct model expects, so SFT has to be run again.
+
+<Checkpoint q="Why initialise a new token's embedding from the old pieces it used to split into, instead of randomly?">
+Because those pieces' embeddings already carry the token's meaning: before the extension, the model read the word through them. Starting from their mean puts the new token near the right meaning, so training only has to refine it. A random vector means nothing to the model, which produces poor output around the token until a lot of training fixes it.
+</Checkpoint>
+
+## Teaching the model your facts
+
+This is the hardest case: specific facts (your products, your policies, events after the model's cutoff) that must be in the weights, because retrieval isn't possible. If retrieval is possible, use [RAG](/fine-tuning/foundations/when-to-fine-tune/): it's cheaper, updates instantly, and cites sources.
+
+### Three students
+
+Ovadia et al. frame it as three students taking an exam on a topic they didn't know beforehand. The first gets the textbook during the exam (RAG). The second studies the textbook beforehand (fine-tuning). The third loses access to the textbook once the exam is announced (the base model).
+
+The open-book student wins. On news after the model's cutoff, Mistral 7B scored 48.1% as the base model, **87.5% with RAG**, 50.4% after fine-tuning on the articles, and 58.8% when fine-tuned on several paraphrases of each article. Studying beforehand helped a little, and studying the same material in several forms helped more.
+
+### What "knowing a fact" means
+
+Ovadia et al. define it this way: a model knows a fact if it answers questions about it **accurately and consistently**, and reliably tells **true from false statements** about it. Reciting the training sentence isn't enough. This is also how you evaluate: questions phrased differently from the documents, and true/false variants.
+
+Models get facts wrong for five reasons (Wang et al.'s taxonomy, cited by Ovadia et al.), and each has a different fix:
+
+| Cause | Example | Fix |
+|---|---|---|
+| **Domain knowledge deficit** | never saw the field | CPT or RAG |
+| **Outdated information** | events after the cutoff | RAG, or CPT plus the recipe below |
+| **Immemorisation** | saw a rare fact too few times to keep it | many varied restatements (augmentation) |
+| **Forgetting** | lost a fact during later fine-tuning | replay |
+| **Reasoning failure** | knows the fact but doesn't use it, or answers inconsistently | not a knowledge problem: better training data or RL |
+
+### Why training on your documents once doesn't work
+
+**1. From a fact seen in one form, the model can repeat the text but can't answer questions about it.** Allen-Zhu & Li pretrained models on synthetic biographies of 100,000 people. With one biography per person, a model could recite them, but answering questions about people it hadn't been fine-tuned on mostly failed (about 10%). With five differently written biographies per person, sentences shuffled, it reached about 96%. To answer questions about a fact, the model needs to see it stated in different ways.
+
+**2. The perplexity curse.** Jiang et al. trained Llama-2 7B on documents until its perplexity on them was minimal. Question answering about the documents only went from 9.5% to 27.6% (30.3% after standard instruction tuning). Predicting the text is not the same as being able to answer questions about it.
+
+**3. Small corpora don't move the model.** In the EntiGraph paper, plain CPT on a 1.3M-token collection of books did no better than the base model.
+
+**4. SFT on facts the model doesn't know teaches it to guess.** Gekhman et al. found such examples are learned slowly, and once learned they raise hallucination on other questions too.
+
+### The recipe
+
+<Mermaid
+	client:visible
+	caption="Putting facts into the weights. Each step fixes one of the failures above."
+	chart={`flowchart TB
+  A["<b>1. Augment</b><br/>many varied restatements:<br/>paraphrases · Q&A · summaries · entity relations"] --> B["<b>2. Teach question answering first</b><br/>Q&A on other documents, then your documents mixed with Q&A"]
+  B --> C["<b>3. Continued pretraining with replay</b><br/>re-warmed, then decayed learning rate"]
+  C --> D["<b>4. SFT on facts it now knows</b><br/>plus 'I don't know' for the rest"]
+  D --> E["<b>5. Recover instruction following</b><br/>on-policy distillation from the instruct model"]
+  E --> F["<b>6. Evaluate</b><br/>paraphrased questions · true/false ·<br/>questions it should refuse · general benchmarks"]`}
+/>
+
+**1. Augment the documents.** Generate many varied restatements of every fact with a strong model: paraphrases, question-answer pairs, summaries, explanations. **EntiGraph** goes further: it extracts the entities from each document, then has a model write about how pairs and triples of them relate. From 1.3M tokens of books it generated 455M tokens. CPT on that took Llama 3 8B's closed-book accuracy on questions about the books from **39.5% to 56.2%**, above GPT-4 answering without the books (51.3%). That's about 80% of what RAG achieves (RAG took the same model from 39.5% to 60.4%). More synthetic text kept helping: every 10× more added roughly the same gain.
+
+**2. Teach question answering first.** **Pre-instruction-tuning** (Jiang et al.) instruction-tunes the model on Q&A about *other* documents, then trains on your documents mixed with Q&A. Llama-2 7B reached **45.4%** (48.1% with a variant) vs 30.3% for the usual order (train on the documents, then instruction-tune). Allen-Zhu & Li found the same: mixing Q&A data into pretraining made the model much better at answering questions about what it learned.
+
+**3. Continued pretraining with replay**, as in the section above.
+
+**4. SFT only on facts the model now knows.** Build the SFT set from questions it answers correctly after CPT, and add examples where the honest answer is "I don't know" (questions about things not in the documents). That teaches it to answer from knowledge and to abstain otherwise, instead of guessing.
+
+**5. Recover instruction following.** If you started from an instruct model, use on-policy distillation from it, as in Thinking Machines' experiment (IF-eval 85 → 79 → 83, knowledge 36 → 41).
+
+**6. Evaluate like Ovadia's definition.** Use held-out questions phrased differently from the documents, true/false variants of each fact, questions about things that *aren't* in the documents (the model should abstain), and general benchmarks for forgetting.
+
+<Callout variant="trap" title="It still doesn't replace RAG when RAG is possible">
+The weights can't cite a source, can't be updated tomorrow without retraining, and can't enforce who may see which document. EntiGraph's own numbers show the two combine: RAG alone 60.4%, the EntiGraph model with RAG 62.6%. Use RAG whenever you can. Put facts in the weights only when retrieval is impossible, or add them on top of RAG; don't replace RAG with them by default.
+</Callout>
+
+<Checkpoint q="A team trains on their 2M-token product manual for 10 epochs. The model recites manual sentences word for word but fails when customers phrase questions differently. Name two causes and two fixes.">
+Causes: each fact appeared in only one form, so the model learned to repeat it, not to answer questions about it; and low perplexity on the manual (memorising wording) isn't the same as answering questions (the perplexity curse). Fixes: augment the manual into many varied restatements (paraphrases, Q&A, entity relations, as in EntiGraph), and teach question answering first or mix Q&A into training (pre-instruction-tuning). Then evaluate on paraphrased questions, not on manual sentences.
+</Checkpoint>
+
+## Decide
+
+<DecisionTree
+	title="Should you continue pretraining?"
+	start="gap"
+	nodes={[
+		{ id: 'gap', q: 'What does the model lack?', options: [{ label: 'The right behaviour or format', result: 'sft' }, { label: 'Specific facts', next: 'retrieve' }, { label: "The domain's language, or a human language", next: 'fert' }] },
+		{ id: 'retrieve', q: 'Can you retrieve documents at answer time?', options: [{ label: 'Yes', result: 'rag' }, { label: 'No (offline, latency, no infrastructure)', result: 'recipe' }] },
+		{ id: 'fert', q: 'Does the text take several times more tokens per word than English?', options: [{ label: 'Yes', next: 'base' }, { label: 'No', next: 'data' }] },
+		{ id: 'base', q: 'Is there a good base model whose tokenizer already covers it?', options: [{ label: 'Yes', result: 'switch' }, { label: 'No', result: 'extend' }] },
+		{ id: 'data', q: 'Do you have billions of tokens of domain text, and the GPUs to train on them?', options: [{ label: 'Yes', result: 'cpt' }, { label: 'No', result: 'small' }] },
+	]}
+	results={[
+		{ id: 'sft', title: 'SFT, not CPT', body: 'A behaviour gap: a few thousand good examples fix it. CPT would cost thousands of GPU-hours for little gain.' },
+		{ id: 'rag', title: 'RAG', body: 'Cheaper, updates instantly, cites sources. Fine-tune only for answer format, with retrieved context in the examples.' },
+		{ id: 'recipe', title: 'The knowledge recipe', body: "Augment the documents, teach question answering, CPT with replay, SFT on known facts plus \"I don't know\", recover instruction following, evaluate on paraphrased questions." },
+		{ id: 'switch', title: 'Switch base model', body: 'A model whose tokenizer covers the language is cheaper than extending one. Then CPT or SFT as needed.' },
+		{ id: 'extend', title: 'Extend the tokenizer, then CPT', body: 'Add tokens, initialise them from their old pieces, continue pretraining with about 25% replay, then redo SFT.' },
+		{ id: 'cpt', title: 'Continued pretraining', body: 'Start from the base model; re-warm and decay the learning rate; replay 5–25%; full fine-tuning; track domain and general metrics; then SFT.' },
+		{ id: 'small', title: 'Task-adaptive pretraining, then SFT', body: "Continue pretraining on the task's own unlabelled text (cheap), then SFT; or use RAG for the knowledge part." },
+	]}
+/>
+
+## Using it: a minimal CPT run
+
+```python
+from datasets import load_dataset, interleave_datasets
+from transformers import (AutoModelForCausalLM, AutoTokenizer,
+                          DataCollatorForLanguageModeling, Trainer, TrainingArguments)
+
+base = "meta-llama/Llama-3.1-8B"            # the BASE model, not -Instruct
+tok = AutoTokenizer.from_pretrained(base)
+tok.pad_token = tok.eos_token
+model = AutoModelForCausalLM.from_pretrained(base, torch_dtype="bfloat16")
+
+# Domain text plus replayed general text: 80% / 20% of training documents
+domain  = load_dataset("json", data_files="domain/*.jsonl", split="train", streaming=True)
+general = load_dataset("HuggingFaceFW/fineweb-edu", split="train", streaming=True)
+mix = interleave_datasets(
+    [domain.select_columns(["text"]), general.select_columns(["text"])],
+    probabilities=[0.8, 0.2], seed=0)
+
+# Tokenize, then pack into full blocks: no padding, loss on every token
+block = 4096
+def tokenize(batch):
+    return tok([t + tok.eos_token for t in batch["text"]])
+def pack(batch):
+    ids = sum(batch["input_ids"], [])
+    n = len(ids) // block * block
+    return {"input_ids": [ids[i:i + block] for i in range(0, n, block)]}
+ds = mix.map(tokenize, batched=True, remove_columns=["text"])
+ds = ds.map(pack, batched=True, remove_columns=["input_ids", "attention_mask"])
+
+args = TrainingArguments(
+    output_dir="cpt-out",
+    max_steps=5_000,                      # 8 GPUs × 4 × 16 = 512 blocks ≈ 2.1M tokens/step → ≈ 10B tokens
+    per_device_train_batch_size=4, gradient_accumulation_steps=16,
+    learning_rate=1e-4,                   # re-warm to a pretraining-like peak; higher learns more, forgets more
+    warmup_steps=200, lr_scheduler_type="cosine",   # then decay again
+    bf16=True, gradient_checkpointing=True,
+    logging_steps=20, save_steps=500,
+)
+trainer = Trainer(model=model, args=args, train_dataset=ds,
+                  data_collator=DataCollatorForLanguageModeling(tok, mlm=False))  # labels = inputs
+trainer.train()
+```
+
+`probabilities` mixes **documents**, not tokens: if domain documents are much longer than general ones, measure the token share and adjust. A full 8B run needs several GPUs with FSDP or DeepSpeed.
+
+**Checklist:**
+
+- Start from the **base** model, unless you plan to recover the instruct behaviour.
+- **Deduplicate** the domain text and **remove** any benchmark or test documents from it.
+- Replay **5–25%** of the total tokens, depending on how far the domain is.
+- **Re-warm**, then **decay** the learning rate.
+- At every checkpoint, evaluate the **domain metric**, **general benchmarks**, and (for facts) **paraphrased questions**.
+- Afterwards, run **SFT** (or on-policy distillation from the instruct model).
+
+## The whole idea in seven lines
+
+1. **Continued pretraining** keeps training a base model with next-token loss on every token, on raw domain text: it changes what the model knows; SFT changes how it behaves.
+2. **It runs before SFT** and pays off when the domain is far from the original data and you have billions of tokens (Code Llama: HumanEval 12.2% → 33.5% at 7B; DAPT on news: no gain).
+3. **Re-warm, then decay** the learning rate; a higher peak learns more and forgets more.
+4. **Replay** general text: about 5% for a close domain, 25% for a new language, measured as a share of all tokens.
+5. **Full fine-tuning** learns more than LoRA in CPT; afterwards, **redo SFT** or recover instruction following with on-policy distillation.
+6. **New language:** check fertility; extend the vocabulary only if no good base model covers it, initialising new tokens from their old pieces.
+7. **Facts in the weights:** augment heavily, teach question answering first, CPT with replay, SFT only on known facts plus "I don't know", evaluate on paraphrased questions. Use RAG whenever you can.

@@ -1,0 +1,510 @@
+---
+title: 'Instruction Tuning: What SFT Is and What It Teaches'
+description: Why a pretrained model needs supervised fine-tuning to become an assistant, why that isn't just more pretraining on question-answer pairs, how the method evolved (each step fixing the last one's limit), what SFT actually teaches (format and style, not knowledge), and exposure bias, the gap between training on perfect text and generating from your own.
+tags: [fine-tuning, sft, instruction-tuning]
+format: learn
+sidebar:
+  order: 1
+level: beginner
+prerequisites: [fine-tuning/foundations/post-training-pipeline, pretraining/objectives/causal-language-modeling]
+related: [fine-tuning/sft/sft-mechanics, fine-tuning/foundations/sft-vs-preference-and-rl, alignment/foundations/why-alignment]
+created: 2026-12-06
+last_reviewed: 2026-12-06
+review_interval_days: 7
+key_formulas:
+  - label: The SFT objective (answer given prompt)
+    tex: '\mathcal{L}_{\text{SFT}}(\theta)=-\sum_{t=1}^{|y|}\log \pi_\theta\!\left(y_t \mid x,\; y_{<t}\right)'
+    symbols:
+      - { s: 'x', m: 'the prompt (instruction, conversation so far)' }
+      - { s: 'y', m: 'the demonstrated answer, written by a person or a stronger model' }
+      - { s: '\pi_\theta', m: 'the model being trained' }
+  - label: Training vs generation (exposure bias)
+    tex: '\text{train: }\pi_\theta(y_t\mid x,\,y^{\text{demo}}_{<t})\qquad\text{generate: }\pi_\theta(y_t\mid x,\,\hat y_{<t})'
+    symbols:
+      - { s: 'y^{\text{demo}}_{<t}', m: 'the demonstration''s own previous tokens (always correct)' }
+      - { s: '\hat y_{<t}', m: 'the tokens the model itself generated (may contain mistakes)' }
+  - label: Compounding errors, worst case (no recovery)
+    tex: 'P(\text{no error in } n \text{ tokens})=(1-\varepsilon)^n'
+    symbols:
+      - { s: '\varepsilon', m: 'probability that one generated token goes wrong' }
+recall:
+  answer: |
+    A pretrained model continues text; it doesn't answer. **Instruction tuning (SFT)** trains it on (prompt, answer) demonstrations with the same next-token loss as pretraining, but only on the answer, in a fixed conversation format, as a short separate stage. That's why it isn't just "pretraining on pairs": the pairs would be a drop in trillions of tokens, the model would also learn to write questions, and without a format it never learns where a request ends or when to stop. (Labs do now add high-quality and instruction-like data at the end of pretraining, but SFT still follows.)
+
+    The method evolved by fixing one limit at a time: prompting a base model was unreliable → per-task fine-tuning gave one model per task → **multitask instruction tuning** (T0, FLAN, Super-NaturalInstructions) generalised to unseen tasks, tested on held-out task clusters, but only on short academic tasks → **InstructGPT** trained on real user prompts with human-written answers, but that's expensive → **Self-Instruct and Alpaca** generated the data with a strong model → **Vicuna** trained on real multi-turn chats, which needs a consistent way to mark speakers and turn ends (chat templates).
+
+    What SFT teaches is mostly **format and style**: LIMA matched strong models with 1,000 curated examples (the superficial alignment hypothesis). Facts the model doesn't already know are learned slowly and make it hallucinate more. And because it trains only on perfect prefixes, it never practises recovering from its own mistakes (**exposure bias**), which on-policy methods (preference tuning, RL, on-policy distillation) address.
+  chains:
+    - claim: 'A pretrained model needs SFT even though it already knows the answers.'
+      because: 'it was trained to continue text, not to answer; SFT teaches it to treat the prompt as a request, answer in one format, and stop.'
+    - claim: 'SFT is a separate stage, not more pretraining on question-answer pairs.'
+      because: 'the pairs would be a tiny fraction of trillions of tokens, loss on every token would teach writing questions too, and there''d be no fixed turn format or stop.'
+    - claim: 'You usually can''t go straight from a base model to RL.'
+      because: 'RL only learns from what the model samples; SFT first gives it a usable format and behaviour. DeepSeek-R1-Zero skipped SFT and had poor readability and language mixing; R1 added a few thousand cold-start SFT examples.'
+    - claim: 'A good assistant can come from about 1,000 examples, but broad skills need far more.'
+      because: 'SFT mostly selects format and style (LIMA), which few examples can teach; coverage of many skills (math, code, safety, tools) needs large mixtures (Tülu 3: about 939k).'
+    - claim: 'Quality and diversity of SFT data matter more than quantity.'
+      because: 'LIMA found doubling the data didn''t help while quality filtering and diverse prompts did; FLAN and Super-NI found the number of different tasks mattered more than examples per task.'
+    - claim: 'SFT on facts the model doesn''t know increases hallucination.'
+      because: 'it''s trained to answer confidently without the knowledge behind the answer, and generalises that habit (Gekhman et al., 2024).'
+    - claim: 'Low SFT loss doesn''t guarantee good long generations.'
+      because: 'the loss is measured on correct prefixes (teacher forcing); in generation, one early mistake puts the model in a situation it never trained on (exposure bias).'
+  numbers:
+    - { meaning: 'LIMA: training examples · equal-or-better rate vs GPT-4', value: '1,000 · 43%' }
+    - { meaning: 'InstructGPT: SFT prompts · the surprising human-preference result', value: 'about 13k · 1.3B InstructGPT preferred over 175B GPT-3' }
+    - { meaning: 'A large modern SFT mixture (Tülu 3)', value: 'about 939k prompts: chat, math, code, instruction following, safety' }
+    - { meaning: 'Compounding, ε = 0.002 per token, 1,000 tokens, no recovery', value: '13.5% chance of no error' }
+  traps:
+    - '"SFT teaches the model new knowledge." It mainly teaches format and style; new facts are learned slowly and raise hallucination.'
+    - '"More SFT data is always better." Quality and diversity beat quantity.'
+    - '"Instruction tuning only helps big models." That was FLAN''s 2021 multitask result, not modern chat SFT.'
+    - 'Trusting a single LLM-judge number (Vicuna''s "90% of ChatGPT" was GPT-4 on 80 questions, called non-scientific by its authors).'
+    - 'Calling every long-output failure exposure bias: repetition loops are usually decoding or data.'
+  redraw: 'A chain of six boxes: prompting a base model → one fine-tune per task → multitask instruction tuning → human demonstrations on real prompts → model-generated data → multi-turn chat. Under each box, its limit, with an arrow to the box that fixed it.'
+references:
+  - title: Brown et al. (2020). Language Models are Few-Shot Learners (GPT-3)
+    url: https://arxiv.org/abs/2005.14165
+  - title: Sanh et al. (2021). Multitask Prompted Training Enables Zero-Shot Task Generalization (T0)
+    url: https://arxiv.org/abs/2110.08207
+  - title: Wei et al. (2021). Finetuned Language Models Are Zero-Shot Learners (FLAN)
+    url: https://arxiv.org/abs/2109.01652
+  - title: Wang et al. (2022). Super-NaturalInstructions — Generalization via Declarative Instructions on 1600+ NLP Tasks
+    url: https://arxiv.org/abs/2204.07705
+  - title: Chung et al. (2022). Scaling Instruction-Finetuned Language Models (Flan collection)
+    url: https://arxiv.org/abs/2210.11416
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+  - title: Wang et al. (2022). Self-Instruct — Aligning Language Models with Self-Generated Instructions
+    url: https://arxiv.org/abs/2212.10560
+  - title: Taori et al. (2023). Alpaca — A Strong, Replicable Instruction-Following Model
+    url: https://crfm.stanford.edu/2023/03/13/alpaca.html
+  - title: Chiang et al. (2023). Vicuna — An Open-Source Chatbot Impressing GPT-4 with 90% ChatGPT Quality
+    url: https://lmsys.org/blog/2023-03-30-vicuna/
+  - title: Zhou et al. (2023). LIMA — Less Is More for Alignment
+    url: https://arxiv.org/abs/2305.11206
+  - title: Gekhman et al. (2024). Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?
+    url: https://arxiv.org/abs/2405.05904
+  - title: OLMo team (2024). 2 OLMo 2 Furious (mid-training, Sec. 2.3)
+    url: https://arxiv.org/abs/2501.00656
+  - title: Llama team (2024). The Llama 3 Herd of Models (annealing data, Sec. 3.1.3)
+    url: https://arxiv.org/abs/2407.21783
+  - title: Cheng et al. (2024). Instruction Pre-Training — Language Models are Supervised Multitask Learners
+    url: https://arxiv.org/abs/2406.14491
+  - title: Ross, Gordon & Bagnell (2011). A Reduction of Imitation Learning to No-Regret Online Learning (DAgger; compounding errors)
+    url: https://arxiv.org/abs/1011.0686
+  - title: Bengio et al. (2015). Scheduled Sampling for Sequence Prediction with Recurrent Neural Networks
+    url: https://arxiv.org/abs/1506.03099
+  - title: Huszár (2015). How (not) to Train your Generative Model — Scheduled Sampling, Likelihood, Adversary?
+    url: https://arxiv.org/abs/1511.05101
+  - title: Holtzman et al. (2020). The Curious Case of Neural Text Degeneration
+    url: https://arxiv.org/abs/1904.09751
+  - title: He et al. (2021). Exposure Bias versus Self-Recovery — Are Distortions Really Incremental for Autoregressive Text Generation?
+    url: https://arxiv.org/abs/1905.10617
+practice:
+  recall:
+    - q: Why do we need SFT if the pretrained model already knows the answers?
+      type: why
+      level: 1
+      a: |
+        **Knowing isn't answering.** A base model continues text: asked a question, it may write more questions or a forum thread, because that's a likely continuation.
+
+        **SFT teaches behaviour:** treat the prompt as a request, answer in one consistent format and style, and stop.
+
+        **Evidence it's mostly behaviour:** LIMA got a strong assistant from 1,000 examples.
+    - q: SFT and pretraining use the same next-token loss. What actually differs?
+      type: compare
+      level: 2
+      a: |
+        **Data:** curated (prompt, answer) demonstrations instead of raw web text.
+
+        **Loss mask:** only the answer tokens count, so the model learns to answer, not to write prompts.
+
+        **Format:** one fixed chat template with an end-of-turn token, so it learns turns and when to stop.
+
+        **Scale and stage:** thousands to about a million examples, hours to days, after pretraining. Mixed into pretraining, the pairs would be diluted. (Labs do upweight high-quality data at the end of pretraining, but still run SFT after.)
+    - q: Can you skip SFT and go straight to RL or DPO?
+      type: why
+      level: 3
+      a: |
+        **Usually not.** RL learns only from what the model samples; a base model rarely produces well-formatted answers, so rewards are rare and the outputs are messy.
+
+        **Evidence.** DeepSeek-R1-Zero did RL directly on a base model and suffered poor readability and language mixing; DeepSeek-R1 first fine-tuned on a few thousand curated long-reasoning examples ("cold start"), then ran RL.
+
+        **DPO** needs a reasonable starting policy too, and is normally run on an SFT model.
+    - q: How much SFT data do you need?
+      type: concept
+      level: 2
+      a: |
+        **It depends on the goal.** For format and style on top of a strong base model, about 1,000 high-quality, diverse examples can be enough (LIMA). For broad skills (math, code, tools, safety, many languages), large mixtures: Tülu 3 used about 939k.
+
+        **What matters more than count:** quality (LIMA: filtering gave a clear gain; doubling didn't) and diversity (Super-NI: more different tasks helped, more examples per task saturated around 64).
+    - q: What does SFT teach well, and what does it not teach?
+      type: concept
+      level: 2
+      a: |
+        **Teaches well:** format, style, tone, length, structure, task behaviour, tool-call syntax.
+
+        **Doesn't teach reliably:** new facts (learned slowly; raises hallucination), and anything beyond its demonstrations, since it can only copy.
+
+        **Can't teach:** recovering from its own mistakes (it never sees them: exposure bias) and what *not* to do (it only sees good answers).
+    - q: What is exposure bias?
+      type: concept
+      level: 1
+      a: |
+        **Training:** each token is predicted after the demonstration's correct previous tokens (teacher forcing).
+
+        **Generation:** each token is predicted after the model's own previous tokens.
+
+        **Effect:** after one early mistake the model is somewhere it never trained, and errors can compound, worst on long answers such as reasoning and code.
+  grill:
+    - q: A team fine-tunes on 5,000 Q&A pairs about their product, many stating facts the base model didn't know. Answers sound confident but are often wrong, even on topics outside the data. What happened?
+      type: scenario
+      level: 3
+      a: |
+        **Mechanism.** SFT on facts the model doesn't know teaches it to answer confidently without the knowledge. Gekhman et al. found such examples are learned slowly, and once learned they increase hallucination in general.
+
+        **Fix.** Put product facts in retrieval (see [when to fine-tune](/fine-tuning/foundations/when-to-fine-tune/)); keep SFT examples to facts the model knows or that are in the context; stop training early; add "I don't know" examples.
+    - q: You generated 50k SFT examples with a strong teacher model, Alpaca-style. What can go wrong, and how do you guard against it?
+      type: scenario
+      level: 3
+      a: |
+        **Risks.** The student copies the teacher's errors and hallucinations (Alpaca hallucinated more than its teacher); it can copy the teacher's style and confidence without its accuracy; generated prompts are often repetitive and narrow; the teacher's terms of use may restrict training on its outputs.
+
+        **Guards.** Verify answers where you can (tests, known answers, a judge), filter low-quality and near-duplicate examples, push for diverse prompts, and evaluate on real user prompts, not the generated ones.
+    - q: '"Instruction tuning only helps large models." Agree or disagree?'
+      type: trap
+      level: 2
+      a: |
+        **Disagree, with context.** The claim comes from FLAN (2021): its multitask tuning hurt held-out tasks at 8B and below and helped only at 68B and 137B.
+
+        **But** that was multitask tuning on academic datasets with whole task clusters held out. Modern chat SFT on diverse conversation data works well on 0.5–8B models; most small instruct models are trained exactly this way.
+    - q: Why isn't scheduled sampling used to fix exposure bias in LLMs?
+      type: trap
+      level: 3
+      a: |
+        **What it is.** During training, sometimes feed the model its own predicted token instead of the true one.
+
+        **Why not.** It needs sequential generation during training, breaking the single parallel forward pass, which is far too slow at trillion-token scale. It's also a statistically inconsistent objective (Huszár, 2015), and its gains didn't carry over to large models.
+
+        **What's used instead.** Training on the model's own outputs: rejection-sampling fine-tuning, on-policy distillation, RL.
+    - q: A new open model claims "90% of ChatGPT quality" based on GPT-4 judging 80 questions. How much weight do you give that?
+      type: trap
+      level: 2
+      a: |
+        **Little.** That was Vicuna's claim, and its authors called it a fun, non-scientific evaluation: 80 questions, one LLM judge, which struggled with math and code and favours certain styles.
+
+        **What you'd want instead.** Many prompts from the real use case, several judges or human raters, position-swapped pairwise comparisons, and task metrics where answers can be checked.
+  runit:
+    - prompt: 'Each generated token goes wrong with probability ε = 0.002, and the model never recovers. What is the probability that a 1,000-token answer has no error? (3 decimals)'
+      code: |
+        eps = 0.002
+        for n in (10, 100, 500, 1000, 2000):
+            print(n, round((1 - eps) ** n, 3))
+        print(round((1 - eps) ** 1000, 3))
+      answer: 0.135
+      tolerance: 0.002
+      explain: '(0.998)^1000 ≈ e^−2 = 0.135. A tiny per-token error rate makes long error-free outputs unlikely if mistakes are never repaired: the intuition behind compounding errors. Real LLMs often recover, so this is the worst case.'
+  breakit:
+    - title: The assistant that writes the next question
+      symptoms: 'A team fine-tuned on Q&A pairs formatted as plain "Q: ... A: ..." text with the loss on every token. The model answers, then writes "Q:" and a new question, and answers that too.'
+      postmortem: 'Two causes. The loss was on the questions too, so the model learned to write them. And there was no end-of-turn marker in the training text, so nothing taught it to stop after the answer. Fix: a chat template with an end-of-turn token, and loss on the answer plus that token only (see SFT mechanics).'
+  explain:
+    prompt: Explain what instruction tuning is and what it does and doesn't teach, in under a minute.
+    script: |
+      A pretrained model only continues text, so a question may get more questions back. Instruction tuning, or supervised fine-tuning, trains it on examples of prompts with good answers, using the same next-token loss as pretraining but only on the answer, in a fixed conversation format. It's a separate short stage, not more pretraining, because the pairs would be lost among trillions of tokens and the model needs to learn a turn format and when to stop.
+
+      It started as multitask training on NLP datasets rewritten as instructions, like FLAN, then moved to real user prompts with human answers in InstructGPT, then to generated data and multi-turn chats. What it teaches is mostly format and style: LIMA got a strong assistant from a thousand examples. It doesn't reliably teach new facts, and training on facts the model doesn't know increases hallucination. And because it always trains on perfect text, the model never learns to recover from its own mistakes. That's exposure bias, and it's one reason preference tuning and RL come after SFT.
+changelog:
+  - date: 2026-12-06
+    summary: Rewritten as the concept page for SFT. History told as a chain of limits and fixes, why SFT isn't more pretraining, what SFT teaches, exposure bias in depth (moved from pretraining/objectives/exposure-bias). Mechanics moved to SFT mechanics.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+
+## Before you start
+
+<Refresher title="How a base model is trained">
+Pretraining shows the model trillions of tokens of text and trains it to predict the next token at every position: the loss is $-\log p$ of the correct next token. The model sees the **true** previous tokens at every position, even if it would have predicted something else; this is called **teacher forcing**. See [causal language modelling](/pretraining/objectives/causal-language-modeling/).
+</Refresher>
+
+<Refresher title="Where SFT sits">
+Post-training turns a base model into an assistant in stages: SFT first, then preference tuning and RL. See [the post-training pipeline](/fine-tuning/foundations/post-training-pipeline/).
+</Refresher>
+
+## The problem
+
+Ask a base model a question, and it does what it was trained to do: continue the text in the most likely way.
+
+| Prompt: "What is the capital of France?" | |
+| --- | --- |
+| **Base model** | "What is the capital of Germany? What is the capital of Italy? These questions often appear in geography quizzes for..." |
+| **After SFT** | "The capital of France is Paris." |
+
+The base model isn't wrong. On the web, a line like that is often part of a list of quiz questions, so continuing the list is a likely continuation. It knows that Paris is the capital; it just doesn't know that it's supposed to *answer*.
+
+What we want is a model that treats the text as a request from a user, writes one helpful answer in a consistent style, and then **stops**. Instruction tuning is how we get there.
+
+## The idea
+
+**Instruction tuning, or supervised fine-tuning (SFT), trains the model on demonstrations: prompts paired with the answers we want.** The loss is the same next-token loss as pretraining, applied to the answer given the prompt:
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta)=-\sum_{t=1}^{|y|}\log \pi_\theta\!\left(y_t \mid x,\; y_{<t}\right)
+$$
+
+Here $x$ is the prompt and $y$ is the demonstrated answer. The model reads the prompt but is only trained to produce the answer. Thousands to about a million examples, a few hours to days of training, and the model behaves like an assistant.
+
+How exactly a conversation becomes tokens and labels is on the next page, [SFT mechanics](/fine-tuning/sft/sft-mechanics/). This page is about *why* SFT looks the way it does, and what it can and can't teach.
+
+## Why not just pretrain on (prompt, answer) pairs?
+
+If the loss is the same, why is SFT a separate stage? Why not add the pairs to the pretraining data and get an assistant for free?
+
+**1. The pairs would be a drop in the ocean.** A large SFT set has about a million examples, roughly a billion tokens. Llama 3 was pretrained on about 15 trillion tokens. Mixed in evenly, the pairs would be under 0.01% of what the model sees, and the web text around them would keep teaching "continue the text".
+
+**2. The model would also learn to write the questions.** Pretraining puts the loss on every token. Trained on "question, answer" text, the model gets just as much training on producing questions as answers, which is how you get a model that answers and then writes the next question. SFT puts the loss on the answer only.
+
+**3. There'd be no reliable turn structure.** The web has many Q&A formats ("Q:", "Question:", forum threads). Without one fixed format, the model can't tell where a request ends, where its own turn starts, or when it should stop. SFT trains on one consistent format with a dedicated end-of-turn token: a **chat template** (next page).
+
+**4. A separate stage is cheap to iterate.** Pretraining takes weeks to months; SFT takes hours. You can change the assistant's behaviour, test it, and redo it without touching pretraining.
+
+<Callout variant="insight" title="Current practice: the line is blurring">
+Labs now move part of the way towards "pretraining on good examples":
+
+- **Mid-training (OLMo 2).** The last 5–10% of pretraining compute uses a mix that upsamples the highest-quality web text and curated sources and adds synthetic math data, with the learning rate decayed to zero.
+- **Annealing (Llama 3).** Annealing an 8B model on small amounts of high-quality code and math improved GSM8k by 24.0% and MATH by 6.4%, with negligible gains at 405B.
+- **Instruction Pre-Training (Cheng et al., 2024).** Raw text augmented with 200M generated instruction-response pairs. Continued pretraining this way made Llama 3 8B comparable to or better than Llama 3 70B in their tests.
+
+All of these still run instruction tuning afterwards: they make the base model easier to tune, not unnecessary to tune.
+</Callout>
+
+<Checkpoint q="Give three reasons SFT is a separate stage rather than (prompt, answer) pairs mixed into pretraining.">
+The pairs would be a tiny fraction of trillions of tokens; loss on every token would also train the model to write questions; and without a fixed format and end-of-turn token it never learns where its turn starts and when to stop. (Also: a short separate stage is cheap to change and redo.)
+</Checkpoint>
+
+## How we got here: each step fixed the last one's limit
+
+Instruction tuning didn't arrive in one paper. Each approach below solved the previous one's main problem and ran into a new one.
+
+| Step | Example | What it fixed | Its limit |
+| --- | --- | --- | --- |
+| 1. Prompt a base model | GPT-3 (2020) | no training needed | unreliable; needs examples; ignores plain instructions |
+| 2. Fine-tune per task | BERT/T5 era | reliable on one task | one model per task; nothing for new tasks |
+| 3. Multitask instruction tuning | T0, FLAN, Super-NI (2021–22) | one model; generalises to unseen tasks | academic tasks with short answers; no real requests |
+| 4. Human demonstrations | InstructGPT (2022) | real user requests, written answers | expensive; single turn |
+| 5. Generated demonstrations | Self-Instruct, Alpaca (2022–23) | cheap data at scale | copies the teacher's errors; single turn |
+| 6. Multi-turn chat | Vicuna (2023) → Tülu 3 (2024) | real conversations | needs a consistent way to mark turns |
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Each approach ran into a limit; the next one was built to fix it."
+	chart={`flowchart TB
+    A["1. Prompt a<br/>base model"] -->|"unreliable"| B["2. Fine-tune<br/>per task"]
+    B -->|"one model per task"| C["3. Multitask<br/>instruction tuning"]
+    C -->|"academic, short"| D["4. Human<br/>demonstrations"]
+    D -->|"expensive"| E["5. Generated<br/>demonstrations"]
+    E -->|"single turn"| F["6. Multi-turn<br/>chat SFT"]
+    F -->|"needs turn markers"| G["chat templates<br/>(next page)"]`}
+/>
+</Redraw>
+
+### 1. Prompting a base model
+
+GPT-3 (2020) showed that a large model could do a task if you put a few examples in the prompt (few-shot prompting). But results depended heavily on the exact prompt and examples, and a plain instruction often got continued rather than followed, as in the capital-of-France example.
+
+**Limit:** no reliable instruction following without training.
+
+### 2. Fine-tuning one model per task
+
+The standard approach before 2021: take a pretrained model and fine-tune it on one labelled dataset (sentiment, translation, question answering). Reliable on that task.
+
+**Limit:** you need a dataset and a model for every task, and the model does nothing for a task it wasn't trained on.
+
+### 3. Multitask instruction tuning
+
+The key idea: rewrite many existing datasets as **natural-language instructions**, and train one model on all of them. If it learns to follow instructions in general, it should handle a task it has never seen, given only the instruction.
+
+- **FLAN** (Wei et al., 2021) took 62 datasets and wrote 10 instruction templates for each ("Is the sentiment of this review positive or negative?").
+- **T0** (Sanh et al., 2021) used 2,073 prompts for 177 datasets, written by 36 contributors.
+- **Super-NaturalInstructions** (Wang et al., 2022) collected 1,616 tasks, each with a written definition plus positive and negative examples.
+
+**How do you test "follows instructions", not "memorised the tasks"?** FLAN grouped its datasets into 12 task clusters, such as natural-language inference or closed-book QA. To evaluate one cluster, it trained on all the *other* clusters and tested on the held-out one. A model that does well there is handling a kind of task it was never trained on, from the instruction alone.
+
+The results:
+- **FLAN** (137B) beat zero-shot GPT-3 175B on **20 of 25** held-out datasets.
+- **T0** (11B) matched or beat GPT-3 on **9 of 11** held-out datasets while being about 16× smaller.
+- **Tk-Instruct** (11B, trained on Super-NI) beat InstructGPT 175B by **9.9 ROUGE-L** points on unseen tasks.
+
+Two scaling findings:
+- Super-NI found performance grows with the **number of different tasks**, while more examples per task saturated at about 64.
+- FLAN found that its tuning *hurt* models of 8B and below and only helped at 68B and 137B. That finding is about this 2021 multitask setup; small models are instruction-tuned successfully today.
+
+**Limit:** these were academic NLP tasks with short answers (Super-NI notes its outputs are skewed short), written in fixed templates. Real users ask for emails, explanations, code and advice, and expect long, well-organised answers.
+
+<Checkpoint q="How did FLAN show that its model learned to follow instructions, not just its training tasks?">
+It grouped datasets into task clusters and, to test one cluster, trained only on the others. Doing well on the held-out cluster meant handling a kind of task the model had never been trained on, from the instruction alone. FLAN beat zero-shot GPT-3 on 20 of 25 such datasets.
+</Checkpoint>
+
+### 4. Human demonstrations on real requests
+
+**InstructGPT** (Ouyang et al., 2022) used prompts that real users had sent to the API, plus prompts written by labellers, and had labellers write the ideal answers: about **13k** training prompts. This SFT model was the first stage of RLHF, and the result was striking: the 1.3B InstructGPT was preferred by people over the 175B GPT-3.
+
+**Limit:** writing good answers is slow and expensive, and the model can only be as good as its writers, which is why InstructGPT followed SFT with RLHF.
+
+### 5. Generated demonstrations
+
+**Self-Instruct** (Wang et al., 2022) let the model write its own training data:
+1. Start from **175** human-written seed tasks.
+2. Ask GPT-3 to write new instructions, using examples from the pool.
+3. Have it write inputs and outputs for each new instruction.
+4. Drop instructions too similar to existing ones (ROUGE-L above 0.7).
+
+This produced **52,445** instructions. Fine-tuning GPT-3 on them raised its Super-NI score from 6.8 to **39.9** ROUGE-L, close to InstructGPT-001 (40.8). But only 54% of sampled examples were fully correct.
+
+**Alpaca** (Stanford, 2023) applied the same recipe with a stronger teacher (text-davinci-003): 52K demonstrations, used to fine-tune LLaMA 7B for under \$600 in total. In a small blind comparison by its authors it won 90 vs 89 against text-davinci-003. It also inherited problems: it hallucinated more than its teacher, for example confidently giving the wrong capital of Tanzania.
+
+**Limit:** a student copies its teacher's errors, and all of this data was single-turn: one instruction, one answer.
+
+### 6. Multi-turn chat
+
+**Vicuna** (2023) fine-tuned LLaMA 13B on about **70K** real conversations that users had shared from ChatGPT. Two changes mattered:
+- the loss was computed only on the assistant's replies;
+- the context grew from 512 to 2,048 tokens, to fit long conversations.
+
+Training cost about \$300. Its "90% of ChatGPT quality" claim came from GPT-4 judging 80 questions, which the authors themselves called non-scientific, but it was clearly a better chatbot than Alpaca.
+
+Modern SFT sets are large mixtures: **Tülu 3** used 939,344 prompts covering chat, math, code, instruction following and safety.
+
+**The problem this leaves.** A multi-turn conversation has system instructions, several user turns and several assistant turns. To train on it, the model must be able to see exactly who said what and where each turn ends, and you must be able to put the loss on the assistant's turns only. That needs a fixed, unambiguous format: the **chat template**, which is where [SFT mechanics](/fine-tuning/sft/sft-mechanics/) starts.
+
+<Checkpoint q="What was the main limit of multitask instruction tuning (FLAN, T0), and what did InstructGPT change?">
+Its data was academic NLP tasks with short, templated answers, not the requests real users make. InstructGPT trained on real user prompts with answers written by people, which gave a far more useful assistant, but that data is expensive to write.
+</Checkpoint>
+
+## What SFT actually teaches
+
+### Mostly format and style: LIMA
+
+If SFT taught the model its knowledge, you'd need huge amounts of data. **LIMA** (Zhou et al., 2023) tested the opposite idea. It fine-tuned LLaMA 65B on just **1,000** carefully chosen examples:
+- 400 from Stack Exchange;
+- 200 from wikiHow;
+- 150 from a Reddit writing-prompts forum;
+- 50 from Natural Instructions;
+- 200 written by the authors.
+
+In human evaluation on 300 test prompts, LIMA's answers were equal to or preferred over **GPT-4**'s 43% of the time, Bard's 58% and DaVinci003's 65%.
+
+The authors' **superficial alignment hypothesis**: a model's knowledge and abilities are learned almost entirely in pretraining, and alignment mostly teaches it **which format and style** to use when talking to users.
+
+Their ablations point the same way:
+- **Quantity:** doubling the training data didn't improve answers.
+- **Quality:** filtering for quality gave a clear gain (0.5 points on their 6-point scale).
+- **Diversity:** diverse prompts (Stack Exchange) beat many similar ones (wikiHow).
+- **Multi-turn:** adding just 30 multi-turn dialogues raised excellent responses in conversations from 45.2% to 76.1%.
+
+**Its limits:** carefully writing such examples is hard to scale, and the authors note LIMA is less robust than product models. The hypothesis also says nothing about teaching the model genuinely new skills.
+
+### New facts: slow to learn, and they cause hallucination
+
+If SFT mainly sets format, what happens when the training answers contain facts the model *doesn't* know? **Gekhman et al. (2024)** tested this:
+- Examples with unknown facts were learned much more slowly than examples the model already knew.
+- Once the model did fit them, it **hallucinated more overall**: it learned to answer confidently without knowing.
+- Stopping training early, or filtering out the unknown examples, reduced the harm.
+
+This is why company facts belong in retrieval, as covered in [when to fine-tune](/fine-tuning/foundations/when-to-fine-tune/#why-rag-wins-for-knowledge).
+
+<Callout variant="misconception" title='"SFT teaches the model what it knows"'>
+SFT mostly teaches the model how to **use and present** what it already knows: the format, tone, length and structure of answers. A few hundred to a few thousand good examples can do that. Facts the base model doesn't know are learned slowly and unreliably, and training on them makes the model more confident than it should be.
+</Callout>
+
+<Checkpoint q="LIMA got a strong assistant from 1,000 examples. What does that suggest SFT teaches, and what happens if the SFT answers contain facts the model doesn't know?">
+That SFT mostly teaches format and style; the knowledge comes from pretraining (the superficial alignment hypothesis). Unknown facts are learned slowly and, once learned, make the model hallucinate more, because it learns to answer confidently without knowledge (Gekhman et al., 2024).
+</Checkpoint>
+
+## Exposure bias: training on perfect text, generating from your own
+
+SFT has one more built-in limit, and it comes from how every next-token prediction is trained.
+
+### The mismatch
+
+In training, each position is predicted after the **demonstration's** previous tokens, which are always correct (teacher forcing). In generation there's no demonstration: each token is predicted after the tokens the **model itself** wrote.
+
+$$
+\text{train: }\pi_\theta(y_t\mid x,\,y^{\text{demo}}_{<t})\qquad\text{generate: }\pi_\theta(y_t\mid x,\,\hat y_{<t})
+$$
+
+As long as the model doesn't slip, the two look the same. After one mistake, it's in a situation it never trained on: continuing from a wrong step. This gap is **exposure bias**. Imitation learning calls the same effect **compounding errors**: a policy trained only on the expert's states drifts when it visits states the expert never did (Ross et al., 2011).
+
+<Mermaid
+	client:visible
+	caption="In training, every prediction is made after correct tokens. In generation, an early mistake becomes part of the input for everything after it."
+	chart={`flowchart TB
+    subgraph T["Training (teacher forcing)"]
+      direction LR
+      T1["12 × 4 ="] --> T2["predict '48'<br/>(after correct tokens)"] --> T3["next step reads '48'<br/>from the demo, whatever<br/>the model predicted"]
+    end
+    subgraph G["Generation"]
+      direction LR
+      G1["12 × 4 ="] --> G2["model writes '46'"] --> G3["next step reads '46'<br/>never seen a wrong step,<br/>builds on it"]
+    end
+    T ~~~ G
+    style G2 fill:#c0392b,color:#fff`}
+/>
+
+**Example.** In a math solution, the model writes "12 × 4 = 46" in step two. Every demonstration had correct steps, so it has never practised continuing from a wrong one. It doesn't notice and repair the mistake; it builds the rest of the solution on 46. Teacher-forced loss on the reference solution stays low, because there the model always sees "48".
+
+### Why errors can compound
+
+In the worst case the model never recovers. If each token goes wrong with probability $\varepsilon$, the chance of a long answer having no error at all is
+
+$$
+P(\text{no error in } n \text{ tokens})=(1-\varepsilon)^n
+$$
+
+With $\varepsilon = 0.002$, a 1,000-token answer is error-free only $0.998^{1000} \approx 13.5\%$ of the time. Long answers, such as reasoning chains and code, are where this bites.
+
+### Why SFT makes it worse
+
+SFT demonstrations are curated: correct, clean, with no mistakes and no recoveries. So the model sees even fewer "wrong prefix, then repair" situations than in pretraining, where web text at least contains some errors and corrections.
+
+### Why the obvious fix isn't used
+
+The textbook fix is **scheduled sampling** (Bengio et al., 2015): during training, sometimes feed the model its own predicted token instead of the true one, more often as training goes on. It isn't used for LLMs:
+
+- it needs sequential generation during training, which breaks the single parallel forward pass and is far too slow at trillion-token scale;
+- it's a statistically inconsistent objective (Huszár, 2015);
+- its gains didn't carry over to large models.
+
+What LLM training does instead is bring the model's **own** generations into training, scored by a verifier, a teacher or a reward model. That family of fixes (rejection-sampling fine-tuning, error-recovery data, on-policy distillation, RL) is covered in depth, together with how to diagnose exposure bias and how to tell it apart from repetition loops, in [fixing exposure bias and repetition](/fine-tuning/failure-modes/exposure-bias-and-repetition/).
+
+<Checkpoint q="What is exposure bias, why is SFT especially prone to it, and why isn't scheduled sampling used to fix it?">
+Training predicts each token after the demonstration's correct tokens; generation predicts after the model's own, so an early mistake puts it somewhere it never trained. SFT demonstrations are clean, so it never practises recovering. Scheduled sampling needs sequential generation during training (too slow at LLM scale), is statistically inconsistent, and didn't help large models; LLMs instead train on their own outputs (on-policy methods).
+</Checkpoint>
+
+## The limits, and what comes next
+
+Putting it together, SFT:
+
+- **teaches format, style and behaviour** efficiently, from thousands of good examples;
+- **doesn't reliably teach new facts**, and trying increases hallucination;
+- **only ever sees perfect prefixes**, so it never learns to recover from its own mistakes;
+- **can only copy**: it learns from good answers only, never from what's *wrong*, and it's capped by the quality of its demonstrations.
+
+The last two limits are why preference tuning and RL follow SFT: they give the model feedback on its **own** outputs, including bad ones. The full comparison is in [why SFT isn't enough](/fine-tuning/foundations/post-training-pipeline/#why-sft-isnt-enough) and [SFT vs preference tuning vs RL](/fine-tuning/foundations/sft-vs-preference-and-rl/).
+
+## The whole idea in six lines
+
+1. **A base model continues text;** SFT trains it on (prompt, answer) demonstrations so it answers, in one format, and stops.
+2. **Same loss as pretraining, different stage:** loss on the answer only, a fixed conversation format, and a short cheap stage; mixed into pretraining, the pairs would be diluted and the model would learn to write questions too.
+3. **The method evolved by fixing limits:** prompting → per-task fine-tuning → multitask instruction tuning (FLAN: held-out task clusters) → human demonstrations (InstructGPT) → generated data (Self-Instruct, Alpaca) → multi-turn chat (Vicuna, Tülu 3) → which needs chat templates.
+4. **SFT mostly teaches format and style** (LIMA: 1,000 examples); quality and diversity matter more than quantity.
+5. **New facts are learned slowly and raise hallucination** (Gekhman); put facts in retrieval.
+6. **Exposure bias:** trained on perfect prefixes, the model never practises recovering from its own mistakes; the fixes all train on the model's own outputs (see [fixing exposure bias and repetition](/fine-tuning/failure-modes/exposure-bias-and-repetition/)).
+
+Next: [SFT mechanics](/fine-tuning/sft/sft-mechanics/), one training step from a conversation to a gradient.

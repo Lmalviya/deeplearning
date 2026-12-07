@@ -19,7 +19,7 @@ const sb = await page.evaluate(() => {
 	const links = [...document.querySelectorAll('#starlight__sidebar a')].map((a) => a.textContent.trim());
 	return { boxes: document.querySelectorAll('#starlight__sidebar input.sb-check').length, ia3: links.some((t) => /IA³|IA3/.test(t)), round: document.querySelector('.sb-round')?.textContent ?? '' };
 });
-check('sidebar has 14 tick boxes (11 PEFT + 3 foundations)', sb.boxes === 14, `${sb.boxes}; ${sb.round.trim()}`);
+check('sidebar has 19 tick boxes (11 PEFT + 3 foundations + 4 sft + 1 failure-modes)', sb.boxes === 19, `${sb.boxes}; ${sb.round.trim()}`);
 check('no IA³ in sidebar', !sb.ia3);
 
 // Decision tree: walk every path. Drills: every option shows feedback, one best per stage.
@@ -86,6 +86,16 @@ for (const [slug, results] of [['sft-vs-preference-and-rl', 6], ['when-to-fine-t
 	await checkDrills(slug, `${slug}-drill.png`);
 }
 
+// SFT: diagnosis tree on the exposure-bias and repetition page.
+await page.goto(`${BASE}/fine-tuning/failure-modes/exposure-bias-and-repetition/`, { waitUntil: 'networkidle' });
+await checkTree('exposure-bias-and-repetition', 6, 'exposure-bias-and-repetition-tree.png');
+
+await page.goto(`${BASE}/fine-tuning/sft/continued-pretraining/`, { waitUntil: 'networkidle' });
+await checkTree('continued-pretraining', 7, 'continued-pretraining-tree.png');
+
+await page.goto(`${BASE}/fine-tuning/sft/knowledge-distillation/`, { waitUntil: 'networkidle' });
+await checkTree('knowledge-distillation', 5, 'knowledge-distillation-tree.png');
+
 // Q&A hub
 await page.goto(BASE + '/fine-tuning/peft/lora-family-qna/', { waitUntil: 'networkidle' });
 const hub = page.locator('.qna-hub');
@@ -124,16 +134,24 @@ for (const old of ['adapter-tuning', 'prompt-tuning', 'prefix-tuning']) {
 	check(`/${old}/ redirects to merged page`, page.url().includes('/adapters-prompt-prefix-tuning/'), page.url());
 }
 
-// Old fine-tuning foundations URLs redirect to their replacements.
+// Old fine-tuning URLs redirect to their replacements.
 for (const [old, target] of [
-	['fine-tuning-decision-framework', '/fine-tuning/foundations/when-to-fine-tune/'],
-	['rag-vs-fine-tuning', '/fine-tuning/foundations/when-to-fine-tune/'],
-	['capability-gap-diagnosis', '/fine-tuning/foundations/when-to-fine-tune/'],
-	['full-fine-tuning', '/fine-tuning/peft/peft-overview/'],
+	['foundations/fine-tuning-decision-framework', '/fine-tuning/foundations/when-to-fine-tune/'],
+	['foundations/rag-vs-fine-tuning', '/fine-tuning/foundations/when-to-fine-tune/'],
+	['foundations/capability-gap-diagnosis', '/fine-tuning/foundations/when-to-fine-tune/'],
+	['foundations/full-fine-tuning', '/fine-tuning/peft/peft-overview/'],
+	['objectives/instruction-tuning', '/fine-tuning/sft/instruction-tuning/'],
+	['objectives/domain-adaptation', '/fine-tuning/sft/continued-pretraining/'],
+	['objectives/knowledge-distillation', '/fine-tuning/sft/knowledge-distillation/'],
+	['objectives/chat-templates', '/fine-tuning/sft/sft-mechanics/'],
 ]) {
-	await page.goto(`${BASE}/fine-tuning/foundations/${old}/`, { waitUntil: 'networkidle' });
-	check(`/foundations/${old}/ redirects`, page.url().includes(target), page.url());
+	await page.goto(`${BASE}/fine-tuning/${old}/`, { waitUntil: 'networkidle' });
+	check(`/fine-tuning/${old}/ redirects`, page.url().includes(target), page.url());
 }
+
+// Exposure bias moved from pretraining into the SFT concept page.
+await page.goto(`${BASE}/pretraining/objectives/exposure-bias/`, { waitUntil: 'networkidle' });
+check('/pretraining/objectives/exposure-bias/ redirects', page.url().includes('/fine-tuning/failure-modes/exposure-bias-and-repetition/'), page.url());
 
 console.log(out.join('\n'));
 console.log(errors.length ? errors.join('\n') : 'no console errors');

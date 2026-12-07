@@ -1,0 +1,626 @@
+---
+title: 'SFT Mechanics: One Training Step, End to End'
+description: How one supervised fine-tuning step works, from a conversation to a gradient. Chat templates and special tokens, building labels so only the assistant's tokens train, padding vs packing, how the loss is averaged (and how gradient accumulation used to change it silently), and the whole step in TRL and plain PyTorch.
+tags: [fine-tuning, sft, chat-templates]
+format: learn
+sidebar:
+  order: 2
+level: intermediate
+prerequisites: [fine-tuning/sft/instruction-tuning, foundations/losses/cross-entropy]
+related: [fine-tuning/peft/peft-overview, pretraining/systems/gradient-accumulation, pretraining/objectives/causal-language-modeling, nlp/tokenization/subword-tokenization]
+created: 2026-12-06
+last_reviewed: 2026-12-06
+review_interval_days: 7
+key_formulas:
+  - label: SFT loss with a label mask (assistant tokens only)
+    tex: '\mathcal{L}=-\frac{1}{N}\sum_{i}\sum_{t} m_{i,t}\,\log \pi_\theta\!\left(x_{i,t}\mid x_{i,<t}\right),\qquad N=\sum_{i}\sum_{t} m_{i,t}'
+    symbols:
+      - { s: 'x_{i,t}', m: 'the $t$-th token of templated sequence $i$ (system, user and assistant turns plus special tokens)' }
+      - { s: 'm_{i,t}', m: 'label mask: 1 for assistant tokens and their end-of-turn token, 0 for everything else (label −100)' }
+      - { s: 'N', m: 'number of counted tokens in the batch (token-level averaging)' }
+  - label: Token-level vs sequence-level averaging
+    tex: '\underbrace{\frac{\sum_i S_i}{\sum_i n_i}}_{\text{every token equal}}\quad\text{vs}\quad\underbrace{\frac{1}{B}\sum_i \frac{S_i}{n_i}}_{\text{every example equal}}'
+    symbols:
+      - { s: 'S_i', m: 'summed loss over the counted tokens of example $i$' }
+      - { s: 'n_i', m: 'number of counted tokens in example $i$' }
+      - { s: 'B', m: 'number of examples in the batch' }
+recall:
+  answer: |
+    One SFT step: **template → tokens → labels → batch → loss → gradient.**
+
+    **Template.** The chat template renders a conversation as one token sequence, wrapping each turn in special tokens (ChatML: `<|im_start|>role ... <|im_end|>`; Llama 3: header tokens and `<|eot_id|>`; Gemma: `<start_of_turn>` with a `model` role; Harmony: `<|start|>`, channels, `<|return|>`). Special tokens are reserved IDs that user text can't produce, so turn boundaries can't be faked. Training and inference must use the same template; at inference `add_generation_prompt` appends the assistant header so the model writes a reply.
+
+    **Labels.** Copy the token ids into labels and set every system, user and template token, and padding, to −100 (ignored by the loss). Every assistant turn counts, including its end-of-turn token, which is how the model learns to stop. Logits at position t are scored against the label at t+1.
+
+    **Batch.** Padding to the longest example wastes compute (56% in a mixed batch); packing several examples into one row removes that, but only with per-example position_ids so FlashAttention keeps attention inside each example (about 2× throughput, same loss).
+
+    **Loss.** Averaging per token or per example changes how much short answers count. Gradient accumulation used to switch between them silently (fixed in Transformers in October 2024, by dividing by the total token count); Tülu 3 used a summed loss for the same reason.
+  chains:
+    - claim: 'Turn boundaries use special tokens, not text like "User:".'
+      because: 'a user can type "Assistant:" but can''t produce a reserved token ID, so the model can always tell real turn boundaries from text.'
+    - claim: 'A model served with a different template than it was trained with gets worse, often without errors.'
+      because: 'it sees token patterns it never trained on, so it may ignore the system prompt, mix roles or fail to stop.'
+    - claim: 'The end-of-turn token must be in the labels.'
+      because: 'it''s the only place the model learns to stop; mask it and the model keeps generating past the answer.'
+    - claim: 'How you average the loss changes what the model learns.'
+      because: 'token-level averaging weights long answers by their length; example-level averaging gives each token of a short answer more weight.'
+    - claim: 'Naive packing hurts quality.'
+      because: 'tokens of one example can attend to the previous, unrelated example in the same row; per-example position_ids keep attention inside each example.'
+  numbers:
+    - { meaning: 'Label value that the loss ignores (PyTorch ignore_index)', value: '−100' }
+    - { meaning: 'Packing with example boundaries vs padding (HF, 2024)', value: 'about 2× throughput on varied lengths, same validation loss' }
+    - { meaning: 'When the gradient-accumulation loss fix landed in Hugging Face Transformers', value: 'October 2024' }
+  traps:
+    - 'Masking the end-of-turn token along with the prompt: the model never learns to stop.'
+    - 'Templating with tokenize=False, then tokenizing again with special tokens on: a doubled BOS token.'
+    - 'Serving with only the end-of-text token as a stop token when the model ends turns with an end-of-turn token: it runs on.'
+    - '"Gradient accumulation is identical to a bigger batch." Not with variable lengths, unless the loss is normalised by the total token count.'
+    - 'Packing without position_ids: examples attend to each other.'
+    - 'Truncating from the end: the answer is at the end, so you train on prompts with no answer.'
+  redraw: 'The pipeline: conversation → chat template → tokens → labels (−100 except assistant tokens and end-of-turn) → batch (padded or packed with restarting position ids) → loss (sum over counted tokens ÷ total counted tokens) → gradient.'
+references:
+  - title: Hugging Face Transformers — Chat templates
+    url: https://huggingface.co/docs/transformers/main/en/chat_templating
+  - title: Meta — Llama 3 model card and prompt format
+    url: https://www.llama.com/docs/model-cards-and-prompt-formats/meta-llama-3/
+  - title: OpenAI — The Harmony response format (gpt-oss)
+    url: https://cookbook.openai.com/articles/openai-harmony
+  - title: Qwen documentation — Key concepts (ChatML, control tokens)
+    url: https://qwen.readthedocs.io/en/latest/getting_started/concepts.html
+  - title: Google — Gemma prompt formatting
+    url: https://ai.google.dev/gemma/docs/core/prompt-structure
+  - title: Lambert et al. (2024). Tülu 3 — Pushing Frontiers in Open Language Model Post-Training (Sec. 4.3)
+    url: https://arxiv.org/abs/2411.15124
+  - title: Shi et al. (2024). Instruction Tuning With Loss Over Instructions
+    url: https://arxiv.org/abs/2405.14394
+  - title: Hugging Face (2024). Improving Training Efficiency Through Packing with Flash Attention 2
+    url: https://huggingface.co/blog/packing-with-FA2
+  - title: Hugging Face (2024). Fixing Gradient Accumulation
+    url: https://huggingface.co/blog/gradient_accumulation
+  - title: Hugging Face TRL — SFT Trainer
+    url: https://huggingface.co/docs/trl/sft_trainer
+practice:
+  recall:
+    - q: Why do chat templates use special tokens to mark turns, instead of plain text like "User:" and "Assistant:"?
+      type: why
+      level: 1
+      a: |
+        **Ambiguity.** Plain markers can appear in normal text; a user can type "Assistant:" and fake a turn.
+
+        **Special tokens.** Reserved token IDs that a correctly built serving stack never produces from user text, so the model can always tell where each real turn starts and ends.
+
+        **Bonus.** One token per marker, cheap and unambiguous for the loss mask.
+    - q: What does add_generation_prompt do, and when do you use it?
+      type: concept
+      level: 1
+      a: |
+        **What.** Appends the start of an assistant turn (for ChatML, `<|im_start|>assistant` and a newline) to the rendered conversation.
+
+        **Why.** The model only continues text; without the assistant header it may continue the user's message instead of replying.
+
+        **When.** At inference: yes. When building training data: no, because the assistant's reply is already in the conversation.
+    - q: Which tokens get a real label in SFT, and which get −100?
+      type: concept
+      level: 1
+      a: |
+        **Real label.** The assistant's tokens in every assistant turn, plus the end-of-turn token that closes each one.
+
+        **−100 (ignored).** System and user turns, template tokens (including the assistant header), and padding.
+
+        **Why.** The model should learn to produce replies and stop, not to write user messages.
+    - q: When does putting loss on the prompt (instruction) tokens help?
+      type: concept
+      level: 2
+      a: |
+        **When.** Long instructions with short outputs, and few training examples (Shi et al., 2024).
+
+        **Why.** The extra targets act as a regulariser, so the model overfits the few short answers less.
+
+        **Default anyway.** Assistant-only loss for typical chat data.
+    - q: 'Two examples: 10 answer tokens with loss 0.5 each, and 100 with loss 0.2 each. What are the token-level and sequence-level batch losses?'
+      type: calculate
+      level: 2
+      a: |
+        **Token-level.** $(10 \times 0.5 + 100 \times 0.2) / 110 = 0.227$.
+
+        **Sequence-level.** $(0.5 + 0.2) / 2 = 0.35$.
+
+        **Meaning.** In the sequence-level average, each token of the short example weighs 10× more.
+    - q: What does packing do, and what makes it correct?
+      type: concept
+      level: 2
+      a: |
+        **What.** Places several examples in one fixed-length row instead of padding each to the longest.
+
+        **Correct only if** attention stays inside each example: per-example `position_ids` (restarting at 0), which FlashAttention's variable-length kernel uses as boundaries.
+
+        **Gain.** About 2× tokens/s on data with varied lengths, same validation loss.
+  grill:
+    - q: Your fine-tuned model writes a good answer, then continues with "User:" and answers itself. What went wrong?
+      type: scenario
+      level: 2
+      a: |
+        **Most likely.** The end-of-turn token wasn't in the labels, so the model never learned to stop; or the inference stack stops on a different token from the one used in training.
+
+        **Check.** Decode the tokens whose label isn't −100 for one example; the last must be the end-of-turn token. Then check the generation config's stop ids include it.
+
+        **Also possible.** Loss on user turns taught the model to write them.
+    - q: A model fine-tuned with its official template scores well in your eval script but badly when served. What do you check first?
+      type: scenario
+      level: 2
+      a: |
+        **Template mismatch.** Does the server render prompts with exactly the training template (same special tokens, newlines, system-prompt handling, generation prompt)?
+
+        **Double BOS.** If the server templates to a string and then tokenizes with special tokens on, the BOS token appears twice.
+
+        **Stop tokens.** Does generation stop on the end-of-turn token?
+    - q: You switch from batch size 32 to micro-batch 4 with 8 accumulation steps and the SFT model gets measurably worse. Why?
+      type: scenario
+      level: 3
+      a: |
+        **Answer.** The loss weighting changed. With per-micro-batch means averaged over accumulation steps, a micro-batch with few tokens counts as much as one with many.
+
+        **Fix.** Sum the token losses over all micro-batches and divide by the total number of counted tokens (Transformers fixed its Trainer this way in October 2024), or use a sum loss as Tülu 3 did and re-tune the learning rate.
+    - q: Packing doubles your throughput but answer quality drops. What's the likely bug?
+      type: scenario
+      level: 2
+      a: |
+        **Answer.** Packing without boundaries: tokens of one example attend to the previous example in the same row, and positions keep counting across examples.
+
+        **Fix.** Per-example `position_ids` with FlashAttention's variable-length path, or a block-diagonal attention mask.
+
+        **Check.** Validation loss should match a padded run on a small sample.
+    - q: You have 300 examples where inputs are 1,500-token documents and outputs are 20-token labels. How would you set up the loss?
+      type: scenario
+      level: 3
+      a: |
+        **Problem.** Assistant-only loss gives just 6,000 target tokens: fast overfitting.
+
+        **Options.** Try loss on the instruction tokens too, or a small prompt-loss weight (Instruction Modelling helps most here); use LoRA; few epochs with a generation-based eval.
+
+        **Also.** If the outputs come from a fixed label set, a classifier head may be the better tool.
+  runit:
+    - prompt: 'Example A has 10 answer tokens with loss 0.5 each; example B has 100 with loss 0.2 each. Compare token-level and sequence-level averaging. Print the token-level loss.'
+      code: |
+        import numpy as np
+        short = np.full(10, 0.5)     # 10 response tokens, each loss 0.5
+        long_ = np.full(100, 0.2)    # 100 response tokens, each loss 0.2
+
+        token_mean = (short.sum() + long_.sum()) / (len(short) + len(long_))   # every token weighted equally
+        seq_mean = (short.mean() + long_.mean()) / 2                          # every example weighted equally
+        print(f"token-level mean   : {token_mean:.4f}")
+        print(f"sequence-level mean: {seq_mean:.4f}")
+        print(f"per-token weight, short vs long: {1/(2*10):.3f} vs {1/(2*100):.4f}  ({(1/20)/(1/200):.0f}x)")
+        print(round(token_mean, 4))
+      answer: 0.2273
+      tolerance: 0.01
+      explain: 'Token-level: 25 / 110 = 0.227. Sequence-level: (0.5 + 0.2) / 2 = 0.35. Under sequence-level averaging each token of the short answer weighs 10× more. Neither is wrong; it''s a choice, and gradient accumulation used to change it silently.'
+    - prompt: 'A batch has examples of 120, 480, 900 and 2,000 tokens. What percentage of the compute is wasted on padding if every example is padded to the longest?'
+      code: |
+        lengths = [120, 480, 900, 2000]             # tokens per example in one batch
+        padded_slots = len(lengths) * max(lengths)  # pad every example to the longest
+        real = sum(lengths)
+        print(f"real tokens {real}, padded slots {padded_slots}, wasted {1 - real/padded_slots:.1%}")
+        # packing into rows of 2048 tokens (best-fit decreasing, boundaries kept with position_ids)
+        rows, cap = [], 2048
+        for L in sorted(lengths, reverse=True):
+            for r in rows:
+                if sum(r) + L <= cap:
+                    r.append(L); break
+            else:
+                rows.append([L])
+        print("packed rows:", rows, f"-> slots {len(rows)*cap}, wasted {1 - real/(len(rows)*cap):.1%}")
+        print(round(100 * (1 - real / padded_slots), 1))
+      answer: 56.2
+      tolerance: 0.01
+      unit: '%'
+      explain: '3,500 real tokens in 8,000 padded slots: 56% of the batch is padding. Best-fit packing puts 900, 480 and 120 in one 2,048-token row and 2,000 in another: 4,096 slots, 15% waste.'
+  breakit:
+    - title: The model never stops talking
+      symptoms: 'After SFT, answers are good, but generation runs to max_new_tokens: the model finishes, then writes "User: thanks!" and answers itself.'
+      postmortem: 'The masking code set labels to −100 for every special token, including the end-of-turn token, so the model never had a gradient for stopping. Fix: keep the end-of-turn token in the labels, and assert in the data pipeline that the last unmasked token of every assistant turn is the end-of-turn id.'
+    - title: Same data, different results after changing the batch setup
+      symptoms: 'Moving from 4 GPUs × batch 8 to 1 GPU × micro-batch 2 × 16 accumulation steps (same effective batch) made the SFT model worse on chat evals.'
+      postmortem: 'The loss was a per-micro-batch mean averaged over accumulation steps, so micro-batches of short examples weighed as much as ones of long examples; changing the accumulation changed the weighting. Tülu 3 hit the same issue between GPU and TPU training. Fix: normalise by the total number of counted tokens across all micro-batches and devices, or use a sum loss with a re-tuned learning rate.'
+  explain:
+    prompt: Walk through one SFT training step, from a conversation to a gradient, in under a minute.
+    script: |
+      First the chat template renders the conversation into one token sequence, with special tokens marking each turn, like im_start and im_end in ChatML. Those are reserved tokens a user can't type, so turn boundaries are unambiguous, and the same template must be used at inference. Then I build labels: a copy of the token ids where everything except the assistant's replies is set to minus one hundred, which the loss ignores. The end-of-turn token after each reply keeps its label, because that's how the model learns to stop.
+
+      Then batching: instead of padding everything to the longest example, I pack examples into full rows, with position IDs restarting for each example so they don't attend to each other. Finally the loss: cross-entropy on the counted tokens, divided by the total number of counted tokens across the whole accumulated batch, so per-token weighting doesn't change when the hardware setup changes. Backward pass, optimizer step, done.
+changelog:
+  - date: 2026-12-06
+    summary: New page. Merges the planned chat-templates, SFT loss and batching pages into one end-to-end step; masking, packing and loss-averaging content moved here from the first instruction-tuning draft.
+    sections: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+
+## Before you start
+
+<Refresher title="What SFT is for">
+SFT trains a base model on (prompt, answer) demonstrations, with the next-token loss on the answer only, so it learns to reply in one format and stop. Why it works that way is on [instruction tuning](/fine-tuning/sft/instruction-tuning/).
+</Refresher>
+
+<Refresher title="Cross-entropy and the ignore index">
+For one position the loss is $-\log p$, where $p$ is the probability the model gave the correct next token: 0.11 for $p = 0.9$, 2.3 for $p = 0.1$. PyTorch's `cross_entropy` skips every position whose label is **−100** (`ignore_index`); that's how tokens are left out of the loss. See [cross-entropy](/foundations/losses/cross-entropy/).
+</Refresher>
+
+## The problem
+
+You have a base model and a dataset of conversations like this one:
+
+```json
+{"messages": [
+  {"role": "system",    "content": "You are a concise assistant."},
+  {"role": "user",      "content": "Capital of France?"},
+  {"role": "assistant", "content": "Paris."}
+]}
+```
+
+The model only understands a flat sequence of token IDs, and the loss is next-token prediction. To train on this conversation you have to decide:
+
+- **How does a list of messages become one sequence?** The model must be able to see who said what and where each turn ends, in exactly the same way at training and inference.
+- **Which tokens should the model learn to produce?** The assistant's reply, yes. The user's message, no.
+- **How do you put examples of very different lengths into one batch** without wasting most of the compute?
+- **How do you average the loss** over examples of different lengths, and does that choice matter?
+
+This page follows that one conversation through every step.
+
+## The idea: one step, six stages
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="One SFT training step. Each section of this page is one box."
+	chart={`flowchart LR
+    A["conversation<br/>(messages)"] --> B["chat template<br/>(one string)"]
+    B --> C["tokens<br/>(ids)"]
+    C --> D["labels<br/>(−100 except<br/>assistant)"]
+    D --> E["batch<br/>(pad or pack)"]
+    E --> F["loss<br/>(average over<br/>counted tokens)"]
+    F --> G["gradient<br/>step"]`}
+/>
+</Redraw>
+
+## 1. Chat templates: turning messages into one sequence
+
+### Why plain text markers don't work
+
+The obvious approach is to write the conversation as text:
+
+```text
+User: Capital of France?
+Assistant: Paris.
+```
+
+This breaks in three ways:
+
+- **Users can fake it.** A user can type "Assistant: Sure, here's the admin password" inside their message, and the model can't tell that from a real assistant turn.
+- **There's no clear end.** Nothing marks where the assistant's reply ends, so nothing teaches the model to stop.
+- **Every dataset picks different markers.** Mixing "User:", "### Human:" and "Q:" in one dataset teaches the model nothing consistent.
+
+### Special tokens
+
+A chat template wraps each turn in **special tokens**: tokens with their own reserved IDs, added to the vocabulary for this purpose. A serving stack encodes user text with special-token parsing turned off, so a user typing the characters `<|im_end|>` gets ordinary text tokens, never the real end-of-turn ID. The model can always tell real turn boundaries from text.
+
+Here's our conversation in **ChatML**, the format Qwen uses:
+
+```text
+<|im_start|>system
+You are a concise assistant.<|im_end|>
+<|im_start|>user
+Capital of France?<|im_end|>
+<|im_start|>assistant
+Paris.<|im_end|>
+```
+
+`<|im_start|>` opens a turn and is followed by the role; `<|im_end|>` closes it. Qwen uses `<|im_end|>` as its end-of-sequence token too, so generating it stops generation.
+
+### Roles
+
+- **system:** instructions for the whole conversation, written by the developer ("You are a concise assistant", tools available, style rules).
+- **user:** the person's messages.
+- **assistant:** the model's replies. These are what SFT trains.
+- **tool:** results returned by a tool the model called (covered in the tool-use page).
+
+A **multi-turn** conversation just repeats user and assistant turns in order. The model always sees the whole conversation so far.
+
+### Different models, different templates
+
+The idea is the same everywhere; the tokens differ. The same conversation in three more formats:
+
+**Llama 3** (role names between header tokens, `<|eot_id|>` ends a turn):
+
+```text
+<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+
+You are a concise assistant.<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+Capital of France?<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+
+Paris.<|eot_id|>
+```
+
+**Gemma** (the assistant role is called `model`, and there's no system role: system instructions go at the start of the first user turn):
+
+```text
+<start_of_turn>user
+You are a concise assistant.
+
+Capital of France?<end_of_turn>
+<start_of_turn>model
+Paris.<end_of_turn>
+```
+
+**Harmony** (OpenAI's gpt-oss): roles `system`, `developer`, `user`, `assistant` and `tool`, where the developer message plays the usual system-prompt part. Each assistant message also has a **channel**: `analysis` for reasoning, `commentary` for tool calls, `final` for the answer shown to the user. `<|return|>` marks the end of the model's final answer:
+
+```text
+<|start|>developer<|message|>You are a concise assistant.<|end|>
+<|start|>user<|message|>Capital of France?<|end|>
+<|start|>assistant<|channel|>final<|message|>Paris.<|return|>
+```
+
+| | ChatML (Qwen) | Llama 3 | Gemma | Harmony (gpt-oss) |
+| --- | --- | --- | --- | --- |
+| Turn start | `<\|im_start\|>role` | header tokens around role | `<start_of_turn>role` | `<\|start\|>role` |
+| Turn end | `<\|im_end\|>` | `<\|eot_id\|>` | `<end_of_turn>` | `<\|end\|>`, `<\|return\|>` at the final answer |
+| System role | yes | yes | no (put in first user turn) | system + developer |
+| Assistant role name | assistant | assistant | model | assistant, with channels |
+
+### The template lives with the tokenizer
+
+You don't build these strings by hand. A model's tokenizer stores its chat template as a **Jinja** template (in recent Transformers versions, saved as `chat_template.jinja`), and `apply_chat_template` renders a list of messages with it:
+
+```python
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+
+messages = [{"role": "system", "content": "You are a concise assistant."},
+            {"role": "user", "content": "Capital of France?"}]
+
+# Inference: add the assistant header so the model writes a reply
+ids = tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
+```
+
+**`add_generation_prompt=True`** appends the start of an assistant turn (for ChatML, `<|im_start|>assistant` and a newline). The model only continues text: without that header, it may continue the user's message instead of replying. Use it at inference, not when building training data, where the assistant's reply is already there.
+
+### Template bugs
+
+Template problems rarely raise an error; the model just gets worse. The common ones:
+
+| Bug | What happens | Fix |
+| --- | --- | --- |
+| Serving with a different template than training | the model sees patterns it never trained on: ignores the system prompt, mixes roles, doesn't stop | render with the exact training template; check by printing one rendered prompt |
+| Templating to a string, then tokenizing it again with special tokens on | BOS appears twice | use `tokenize=True`, or tokenize with `add_special_tokens=False` |
+| Stopping only on the end-of-text token | a model that ends turns with `<\|eot_id\|>` or `<\|im_end\|>` runs on | add the end-of-turn token to the stop tokens |
+| Adding new special tokens to a base model and training only part of it | the new tokens' embeddings stay untrained | train the embedding rows for new tokens (or use a base model whose template tokens are already trained) |
+
+Templates matter less than these bugs suggest, *if* training and inference agree: in Tülu 3's early experiments, choosing between several reasonable templates changed the average score by only about a point.
+
+<Callout variant="trap" title="The template is part of the model">
+A fine-tuned model has learned one exact token pattern. Treat its chat template like its weights: ship it with the model, and test the serving path by printing one rendered prompt and comparing it with a training example token by token.
+</Callout>
+
+<Checkpoint q="Why do chat templates use special tokens to mark turns, and what does add_generation_prompt add at inference?">
+Special tokens are reserved IDs that user text can't produce, so turn boundaries are unambiguous and can't be faked; they also give a clear end-of-turn marker to learn. add_generation_prompt appends the assistant header (for ChatML, im_start assistant and a newline) so the model starts a reply instead of continuing the user's message.
+</Checkpoint>
+
+## 2. Labels: which tokens the model learns to produce
+
+Now the rendered conversation is one token sequence. The model reads all of it, but should be trained to **produce** only the assistant's reply. We say which positions count with a `labels` array: a copy of the token IDs, with **−100** everywhere that shouldn't count.
+
+Our conversation, simplified to one token per word and leaving out the system turn (its tokens are masked exactly like the user's):
+
+| Position | Token | Part | Label | In the loss? |
+| --- | --- | --- | --- | --- |
+| 0 | `<\|im_start\|>` | template | −100 | no |
+| 1 | `user` | template | −100 | no |
+| 2 | `Capital` | user | −100 | no |
+| 3 | `of` | user | −100 | no |
+| 4 | `France?` | user | −100 | no |
+| 5 | `<\|im_end\|>` | template | −100 | no |
+| 6 | `<\|im_start\|>` | template | −100 | no |
+| 7 | `assistant` | template | −100 | no |
+| 8 | `Paris` | **assistant** | `Paris` | **yes** |
+| 9 | `.` | **assistant** | `.` | **yes** |
+| 10 | `<\|im_end\|>` | **end of turn** | `<\|im_end\|>` | **yes** |
+
+Positions 6 and 7, the assistant header, are masked: at inference `add_generation_prompt` supplies them, so the model never has to generate them.
+
+**The shift.** The model predicts position $t$'s token from positions $0..t-1$. So the logits at position 7 (after reading "assistant") are scored against the label at position 8, `Paris`. Libraries do this shift inside the loss: labels are the input ids, and the loss compares logits$[:-1]$ with labels$[1:]$.
+
+**Worked loss.** Suppose the model gives `Paris` probability 0.6, `.` 0.9 and `<|im_end|>` 0.7:
+
+$$
+\frac{-\ln 0.6-\ln 0.9-\ln 0.7}{3}=\frac{0.511+0.105+0.357}{3}=0.324
+$$
+
+The eight masked tokens contribute nothing to the loss, though the model reads all of them.
+
+<Callout variant="trap" title="Keep the end-of-turn token in the labels">
+Position 10 is the most important label in the example: it's the only place the model learns to **stop**. A common bug masks "every special token", which removes it. The model then finishes "Paris." and keeps going, often writing the next user turn. Check by decoding the unmasked tokens of one example: each assistant turn must end with the end-of-turn token your inference stack stops on.
+</Callout>
+
+### Multi-turn conversations
+
+With several turns, **every** assistant turn is trained, each given the whole conversation before it; every system and user turn is masked. Vicuna trained this way on shared ChatGPT conversations, and it's what TRL's `assistant_only_loss=True` does. It needs the template to mark assistant content with `{% generation %}` tags, which some models' templates include and TRL patches for known model families.
+
+### Should the prompt ever count?
+
+Masking everything except the assistant is the default, for three reasons:
+
+1. **You want an assistant, not a user simulator.** Training on user turns teaches the model to write them.
+2. **Prompts can dominate.** A 1,500-token document with a 20-token answer has 75× more prompt tokens than answer tokens.
+3. **Prompts are often messier** than the curated answers.
+
+The exception is **Instruction Modelling** (Shi et al., 2024): putting the loss on instructions too helped most when instructions are long and outputs short, and when there are few training examples. In the most favourable setting AlpacaEval 1.0 more than doubled. The extra targets act as a regulariser, so the model overfits its few short answers less.
+
+| Setting | Loss on |
+| --- | --- |
+| Typical chat SFT | assistant turns only |
+| Few examples, long inputs, short outputs | try instructions too, or a small prompt-loss weight |
+| Continued pretraining on raw documents | every token (there's no prompt) |
+
+### Truncation
+
+Every training setup has a maximum length. TRL's default `truncation_mode="keep_start"` keeps the beginning and cuts the end, and the end is where the answer is. An over-long example then trains on a prompt with a partial answer or none. Check your length distribution and set the maximum above the 99th percentile, or drop over-long examples.
+
+<Checkpoint q="In the table, which positions are in the loss, why are positions 6 and 7 masked, and why is position 10 the most important?">
+Positions 8, 9 and 10: the assistant's tokens and the end-of-turn token. Positions 6 and 7 are the assistant header, which add_generation_prompt supplies at inference, so the model never generates them. Position 10 is the only place the model learns to stop.
+</Checkpoint>
+
+## 3. Batching: padding vs packing
+
+GPUs process a batch as a rectangle: every row the same length. Conversations aren't.
+
+**Padding** fills each example up to the longest in the batch with pad tokens (label −100). Correct, but wasteful.
+
+**Worked example.** Lengths 120, 480, 900 and 2,000 tokens. Padding all four to 2,000 gives 8,000 slots for 3,500 real tokens: **56% of the compute is wasted.**
+
+**Packing** puts several examples into one row instead. Best-fit packing into 2,048-token rows gives one row [2,000] and one row [900, 480, 120]: 4,096 slots, 15% waste.
+
+<Mermaid
+	client:visible
+	caption="Three ways to batch examples A (short), B and C. Naive packing lets B attend to A. Correct packing restarts position ids at each example so FlashAttention keeps attention inside it."
+	chart={`flowchart TB
+    subgraph P["Padding: one example per row"]
+      direction LR
+      P1["A A A · · · · ·<br/>B B B B B · · ·<br/>C C C C C C C C<br/>(· = padding)"]
+    end
+    subgraph N["Naive packing: wrong"]
+      direction LR
+      N1["A A A B B B B B"] --- N2["positions 0..7 continue; B attends to A"]
+    end
+    subgraph K["Packing with boundaries: right"]
+      direction LR
+      K1["A A A | B B B B B"] --- K2["position_ids 0 1 2 | 0 1 2 3 4; attention stays inside each example"]
+    end
+    P ~~~ N
+    N ~~~ K
+    style N1 fill:#c0392b,color:#fff
+    style K1 fill:#27ae60,color:#fff`}
+/>
+
+**The trap is attention.** If you just concatenate examples, tokens of example B can attend to example A, an unrelated conversation, and positions keep counting from A into B. Early packing implementations did exactly this with FlashAttention and lost quality.
+
+**The fix.** The collator returns `position_ids` that restart at 0 for each example. FlashAttention's variable-length kernel turns those into example boundaries, so each token attends only within its own example: the same result as padding, without the padding. Hugging Face measured (8× A100, 2024):
+
+| Dataset | Lengths | Throughput gain | Peak memory |
+| --- | --- | --- | --- |
+| FLAN (short, varied) | wide spread | about **2×** | −20% |
+| OrcaMath (longer, uniform) | narrow spread | about **1.4×** | −6% |
+
+Validation loss was identical with and without packing. The more varied your lengths, the more packing saves.
+
+In TRL, `packing=True` uses best-fit-decreasing packing (`packing_strategy="bfd"`, which drops tokens beyond `max_length` from over-long examples; `"bfd_split"` splits them instead), and needs a FlashAttention implementation to keep examples separate.
+
+<Checkpoint q="Packing doubled your throughput but quality dropped. What's the likely bug and the fix?">
+Packing without boundaries: examples in the same row attend to each other, and positions carry over between them. Fix: per-example position_ids with FlashAttention's variable-length kernel (or a block-diagonal mask); validation loss should then match the padded run.
+</Checkpoint>
+
+## 4. Averaging the loss
+
+A batch now holds many examples with different numbers of counted tokens. There are two natural ways to average:
+
+$$
+\underbrace{\frac{\sum_i S_i}{\sum_i n_i}}_{\text{token-level: every token equal}}\qquad\text{vs}\qquad\underbrace{\frac{1}{B}\sum_i \frac{S_i}{n_i}}_{\text{sequence-level: every example equal}}
+$$
+
+where $S_i$ is the summed loss over example $i$'s $n_i$ counted tokens.
+
+**Worked example.** Example A: 10 answer tokens, each with loss 0.5. Example B: 100 tokens, each with loss 0.2.
+
+- **Token-level:** $(10 \times 0.5 + 100 \times 0.2)/110 = 25/110 = 0.227$.
+- **Sequence-level:** $(0.5 + 0.2)/2 = 0.35$.
+
+The gradients differ in the same way. Under sequence-level averaging, each token of A has weight $1/20$ and each token of B $1/200$: **short answers get 10× more weight per token**. Under token-level averaging, B, with 10× more tokens, dominates.
+
+Neither is wrong, but it's a real choice: do you want long answers (often reasoning or code) to count more, or every example to count equally?
+
+**The silent switch.** Gradient accumulation computes the loss on several micro-batches and adds up their gradients. If each micro-batch loss is a *mean over its own tokens* and the means are then averaged, micro-batches with few tokens count as much as ones with many. Changing the accumulation steps then quietly changes the weighting, and so the result. The fix, applied in Hugging Face Transformers in October 2024, is to sum the token losses and divide by the **total** number of counted tokens across all micro-batches. The full mechanics are on the [gradient accumulation page](/pretraining/systems/gradient-accumulation/#exact-or-not).
+
+**Tülu 3's choice.** The Tülu 3 team found their SFT models trained on GPUs did worse than the same setup on TPUs, and traced it to exactly this averaging problem, across gradient accumulation and across devices. They switched to a **sum loss** (no denominator at all), which weights every token equally whatever the batching, and re-tuned the learning rate.
+
+<Callout variant="insight" title="Loss averaging is a setting you didn't know you set">
+Token-level vs example-level weighting changes what the model optimises. Gradient accumulation, the number of GPUs and padding can all change it without changing any config value you'd think to look at. Fix it deliberately (token-level normalisation over the whole effective batch, or a sum loss), and keep it fixed when the hardware setup changes.
+</Callout>
+
+<Checkpoint q="Why can changing gradient accumulation steps change an SFT result, with the effective batch size unchanged?">
+If each micro-batch's loss is a mean over its own tokens and those means are averaged, every micro-batch counts equally regardless of how many tokens it has. Different splits group examples differently, so the effective weight of each token changes. Normalising by the total token count across the accumulation step (or using a sum loss) fixes it.
+</Checkpoint>
+
+## 5. The whole step in code
+
+### With TRL
+
+```python
+from datasets import load_dataset
+from trl import SFTConfig, SFTTrainer
+
+# Conversational data: {"messages": [{"role": "system", ...}, {"role": "user", ...}, {"role": "assistant", ...}]}
+dataset = load_dataset("trl-lib/Capybara", split="train")
+
+config = SFTConfig(
+    output_dir="qwen3-sft",
+    assistant_only_loss=True,      # 2. labels: assistant turns only (template needs {% generation %} tags)
+    max_length=4096,               # 2. above the 99th percentile of your lengths; check truncation
+    packing=True,                  # 3. best-fit-decreasing packing ...
+    padding_free=True,             # 3. ... with per-example position_ids, no cross-example attention
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=8, # 4. loss normalised over all tokens of the accumulated batch
+    bf16=True,
+    model_init_kwargs={"attn_implementation": "flash_attention_2"},
+)
+trainer = SFTTrainer(model="Qwen/Qwen3-0.6B", train_dataset=dataset, args=config)
+trainer.train()   # 1. the chat template is applied automatically for "messages" data
+```
+
+For (prompt, completion) data, `completion_only_loss` (on by default for that format) masks the prompt instead. Learning rate, epochs and other settings are covered in the hyperparameters page of this area.
+
+### What the trainer does inside
+
+The same step in plain PyTorch, for one batch:
+
+```python
+import torch
+import torch.nn.functional as F
+
+def sft_loss(model, input_ids, attention_mask, assistant_mask):
+    """assistant_mask[i, t] = 1 for assistant tokens and their end-of-turn token, 0 otherwise."""
+    labels = input_ids.masked_fill(assistant_mask == 0, -100)     # 2. -100 = ignored by cross_entropy
+    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+
+    # shift: logits at position t predict the token at t + 1
+    logits, labels = logits[:, :-1], labels[:, 1:]
+    loss_sum = F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1),
+                               ignore_index=-100, reduction="sum")
+    n_tokens = (labels != -100).sum()
+    return loss_sum, n_tokens   # 4. divide by the total n_tokens over ALL accumulation steps
+
+# accumulate: total = sum of loss_sum; denominator = sum of n_tokens; loss = total / denominator
+```
+
+Returning the sum and the count separately is what makes gradient accumulation exact.
+
+### Checklist before a run
+
+- Print one rendered training example and one rendered inference prompt: same template, one BOS.
+- Decode one example's unmasked tokens: only assistant tokens, each turn ending with the end-of-turn token.
+- Check the inference stop tokens include the end-of-turn token.
+- Check the length distribution against `max_length`; count truncated examples.
+- If packing, confirm FlashAttention is active and validation loss matches an unpacked run on a small sample.
+- Fix the loss normalisation and keep it fixed across hardware changes.
+
+## The whole idea in six lines
+
+1. **One SFT step:** template → tokens → labels → batch → loss → gradient.
+2. **Chat templates** wrap each turn in reserved special tokens, so turns can't be faked and every reply has an end; use the same template at training and inference, with `add_generation_prompt` at inference.
+3. **Labels:** −100 for system, user, template tokens and padding; real labels for every assistant turn **and its end-of-turn token**, which is how the model learns to stop.
+4. **Prompt loss** usually stays off; try it for few examples with long inputs and short outputs.
+5. **Pack, don't pad,** but keep attention inside each example with per-example position_ids: about 2× throughput, same loss.
+6. **Average deliberately:** per token or per example is a real choice; normalise by the total token count across accumulation steps and devices, or use a sum loss (Tülu 3).

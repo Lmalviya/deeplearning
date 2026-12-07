@@ -268,7 +268,7 @@ Cross-entropy is a weather forecaster's score. If the forecaster said 90% rain a
 For a language model the loss itself is cheap, but its input is not: the logits tensor is batch × sequence × vocabulary. For 8 × 4,096 × 128,000 in FP32 that is about 17 GB, plus the same again for its gradient. Large-vocabulary training therefore computes the loss in chunks or fuses it with the final projection (for example "cut cross-entropy" or Liger kernels) so the full logits never exist at once.
 </TabItem>
 <TabItem label="🏭 Production">
-- Use `ignore_index=-100` to mask padding and prompt tokens in language-model training (see [instruction tuning](/fine-tuning/objectives/instruction-tuning/)).
+- Use `ignore_index=-100` to mask padding and prompt tokens in language-model training (see [SFT mechanics](/fine-tuning/sft/sft-mechanics/#2-labels-which-tokens-the-model-learns-to-produce)).
 - Compute the loss in FP32 under mixed precision.
 - Report cross-entropy in nats; perplexity is $e^{\text{CE}}$ (see [perplexity](/evaluation/training-metrics/perplexity/)).
 - For imbalanced classes, add class weights or use focal loss ([class imbalance](/foundations/losses/class-imbalance/)); for overconfidence, add [label smoothing](/foundations/losses/label-smoothing/).

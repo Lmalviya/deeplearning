@@ -452,12 +452,6 @@ concepts:
     level: beginner
     definition: Train a model to predict each token from all previous tokens, in parallel with teacher forcing and a shifted cross-entropy loss.
     aliases: [causal language modeling, causal language modelling, causal LM, next-token prediction, next token prediction, teacher forcing, language modeling objective, sequence packing, z-loss, perplexity, fill-in-the-middle, FIM, multi-token prediction]
-  - id: exposure-bias
-    title: Exposure Bias
-    path: pretraining/objectives/exposure-bias
-    level: intermediate
-    definition: The mismatch between teacher-forced training on true prefixes and generation conditioned on the model's own outputs.
-    aliases: [exposure bias, scheduled sampling, compounding errors]
   - id: masked-language-modeling
     title: Masked Language Modelling (MLM, NSP and Successors)
     path: pretraining/objectives/masked-language-modeling
@@ -566,6 +560,36 @@ concepts:
     level: intermediate
     definition: Diagnosing a model's gap (knowledge, behaviour, skill, domain language) and choosing the cheapest fix, from prompting to RAG to fine-tuning to continued pretraining.
     aliases: [when to fine-tune, RAG vs fine-tuning, fine-tuning vs RAG, RAFT, retrieval-augmented fine-tuning, capability gap]
+  - id: instruction-tuning
+    title: 'Instruction Tuning: What SFT Is and What It Teaches'
+    path: fine-tuning/sft/instruction-tuning
+    level: beginner
+    definition: Supervised fine-tuning on (prompt, answer) demonstrations that turns a base model into an assistant; how it evolved, what it teaches (format and style, not knowledge), and exposure bias.
+    aliases: [instruction tuning, supervised fine-tuning, FLAN, superficial alignment hypothesis, LIMA, exposure bias, scheduled sampling]
+  - id: sft-mechanics
+    title: 'SFT Mechanics: One Training Step, End to End'
+    path: fine-tuning/sft/sft-mechanics
+    level: intermediate
+    definition: How one SFT step works, from a conversation to a gradient. Chat templates, assistant-only labels, padding vs packing, and loss averaging.
+    aliases: [chat template, chat templates, ChatML, apply_chat_template, special tokens, loss masking, assistant-only loss, completion-only loss]
+  - id: continued-pretraining
+    title: 'Continued Pretraining: Teaching a Model a New Domain or New Knowledge'
+    path: fine-tuning/sft/continued-pretraining
+    level: intermediate
+    definition: Continuing to train a base model with the pretraining objective on domain text, with learning-rate re-warming and replay to limit forgetting; also vocabulary extension for new languages and a recipe for putting facts into the weights.
+    aliases: [continued pretraining, continual pretraining, CPT, domain-adaptive pretraining, DAPT, task-adaptive pretraining, TAPT, replay, learning rate re-warming, vocabulary expansion, vocabulary extension, tokenizer extension, knowledge injection, synthetic continued pretraining, EntiGraph, pre-instruction-tuning, perplexity curse]
+  - id: knowledge-distillation
+    title: 'Knowledge Distillation: Training a Small Model to Imitate a Big One'
+    path: fine-tuning/sft/knowledge-distillation
+    level: intermediate
+    definition: Training a small student model to imitate a large teacher, through its softened probabilities (logit distillation), its generated outputs (sequence-level distillation) or its internal states (feature distillation).
+    aliases: [knowledge distillation, distillation, model distillation, logit distillation, soft labels, soft targets, dark knowledge, distillation temperature, sequence-level distillation, sequence-level knowledge distillation, feature distillation, DistilBERT, TinyBERT, MiniLLM, Minitron, teacher model, student model]
+  - id: exposure-bias-and-repetition
+    title: 'When SFT Models Drift and Loop: Fixing Exposure Bias and Repetition'
+    path: fine-tuning/failure-modes/exposure-bias-and-repetition
+    level: intermediate
+    definition: Diagnosing and fixing the two long-generation failures after SFT, drift after an early mistake (exposure bias) and repetition loops, from decoding and data fixes to rejection-sampling fine-tuning and on-policy distillation.
+    aliases: [repetition loops, text degeneration, neural text degeneration, rejection sampling fine-tuning, rejection-sampling fine-tuning, STaR, on-policy distillation, unlikelihood training, nucleus sampling, presence penalty, repetition penalty, compounding errors]
   - id: peft-overview
     title: 'PEFT: Why It Exists and How to Choose'
     path: fine-tuning/peft/peft-overview

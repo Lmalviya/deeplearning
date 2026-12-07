@@ -129,7 +129,7 @@ $$
 \mathrm{softmax}(z/T)_i=\frac{e^{z_i/T}}{\sum_j e^{z_j/T}}
 $$
 
-A small $T$ stretches the gaps between logits, so the distribution concentrates on the largest one; as $T\to0$ it becomes argmax. A large $T$ shrinks the gaps, so the distribution flattens; as $T\to\infty$ it becomes uniform. Temperature appears in [sampling](/inference/decoding/decoding-strategies/) (creativity vs determinism), in [knowledge distillation](/fine-tuning/objectives/knowledge-distillation/) (softer teacher targets), in contrastive losses, and implicitly in attention, where dividing by $\sqrt{d_k}$ is a fixed temperature.
+A small $T$ stretches the gaps between logits, so the distribution concentrates on the largest one; as $T\to0$ it becomes argmax. A large $T$ shrinks the gaps, so the distribution flattens; as $T\to\infty$ it becomes uniform. Temperature appears in [sampling](/inference/decoding/decoding-strategies/) (creativity vs determinism), in [knowledge distillation](/fine-tuning/sft/knowledge-distillation/) (softer teacher targets), in contrastive losses, and implicitly in attention, where dividing by $\sqrt{d_k}$ is a fixed temperature.
 
 <SoftmaxTemperature
 	client:visible

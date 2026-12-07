@@ -4,7 +4,7 @@ description: The objective behind GPT and LLaMA — factorise text left to right
 tags: [pretraining, objectives, llm]
 level: beginner
 prerequisites: [foundations/losses/cross-entropy, transformers/attention/attention-masking]
-related: [pretraining/objectives/exposure-bias, pretraining/objectives/masked-language-modeling, pretraining/objectives/span-corruption, transformers/architecture/transformer, pretraining/diagnostics/loss-curves]
+related: [fine-tuning/sft/instruction-tuning, pretraining/objectives/masked-language-modeling, pretraining/objectives/span-corruption, transformers/architecture/transformer, pretraining/diagnostics/loss-curves]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 14
@@ -140,7 +140,7 @@ During training every position conditions on the **ground-truth** previous token
 | 2 | `The cat` | next token | `sat` (even if it guessed `dog` at position 1) |
 | 3 | `The cat sat` | next token | `<eos>` |
 
-Two benefits: **parallelism** (all rows are computed in one forward pass, since all targets are known and the mask prevents peeking) and **stability** (early predictions are random; feeding them back would compound errors). The cost is a train–inference mismatch, [exposure bias](/pretraining/objectives/exposure-bias/): at inference the model conditions on its own outputs.
+Two benefits: **parallelism** (all rows are computed in one forward pass, since all targets are known and the mask prevents peeking) and **stability** (early predictions are random; feeding them back would compound errors). The cost is a train–inference mismatch, [exposure bias](/fine-tuning/sft/instruction-tuning/#exposure-bias-training-on-perfect-text-generating-from-your-own): at inference the model conditions on its own outputs.
 
 ### From objective to loss: shift by one
 
