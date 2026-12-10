@@ -585,11 +585,53 @@ concepts:
     definition: Training a small student model to imitate a large teacher, through its softened probabilities (logit distillation), its generated outputs (sequence-level distillation) or its internal states (feature distillation).
     aliases: [knowledge distillation, distillation, model distillation, logit distillation, soft labels, soft targets, dark knowledge, distillation temperature, sequence-level distillation, sequence-level knowledge distillation, feature distillation, DistilBERT, TinyBERT, MiniLLM, Minitron, teacher model, student model]
   - id: exposure-bias-and-repetition
-    title: 'When SFT Models Drift and Loop: Fixing Exposure Bias and Repetition'
-    path: fine-tuning/failure-modes/exposure-bias-and-repetition
+    title: 'Exposure Bias and Repetition: Why Long Outputs Drift and Loop'
+    path: post-training/failure-modes/exposure-bias-and-repetition
     level: intermediate
-    definition: Diagnosing and fixing the two long-generation failures after SFT, drift after an early mistake (exposure bias) and repetition loops, from decoding and data fixes to rejection-sampling fine-tuning and on-policy distillation.
+    definition: Where the two long-generation failures come from across pretraining, SFT, RL and decoding, and how to diagnose and fix them, drift after an early mistake (exposure bias) and repetition loops, from decoding and data fixes to rejection-sampling fine-tuning and on-policy distillation.
     aliases: [repetition loops, text degeneration, neural text degeneration, rejection sampling fine-tuning, rejection-sampling fine-tuning, STaR, on-policy distillation, unlikelihood training, nucleus sampling, presence penalty, repetition penalty, compounding errors]
+  - id: catastrophic-forgetting
+    title: 'Catastrophic Forgetting: When Training Erases What the Model Could Do'
+    path: post-training/failure-modes/catastrophic-forgetting
+    level: intermediate
+    definition: Losing abilities the model already had (general knowledge, instruction following, chat, safety) after training on new data; why it happens, which training stages cause most, how to detect it with a regression suite, and the fixes from an earlier checkpoint and LoRA to replay, weight averaging and on-policy training.
+    aliases: [catastrophic forgetting, catastrophic interference, alignment tax, forgetting, rehearsal, self-synthesized rehearsal, elastic weight consolidation, EWC, WiSE-FT, weight averaging, model averaging, weight interpolation, RL's Razor, PPO-ptx]
+  - id: safety-erosion
+    title: 'Safety Erosion: Why Fine-Tuning Removes Alignment, Even on Benign Data'
+    path: post-training/failure-modes/safety-erosion
+    level: intermediate
+    definition: Why fine-tuning a safety-aligned model, even on benign data, makes it comply with harmful requests (shallow alignment in the first tokens, one refusal direction, a few percent of weights), how to measure it with harmful and over-refusal sets and a real judge, and the fixes from training without the safety prompt and mixing in safety data to Safe LoRA, a constrained objective and provider-side defences.
+    aliases: [safety erosion, fine-tuning jailbreak, harmful fine-tuning, shallow safety alignment, refusal direction, prefilling attack, over-refusal, exaggerated safety, XSTest, StrongREJECT, Llama Guard, Pure Tuning Safe Testing, PTST, Safe LoRA, safety data mixing, tamper-resistant safeguards]
+  - id: rl-for-llms
+    title: 'RL for LLMs: Setting Up Reinforcement Learning on a Language Model'
+    path: alignment/foundations/rl-for-llms
+    level: intermediate
+    definition: How reinforcement learning maps onto a language model (policy, state, action, episode, reward), the KL-regularized objective with its per-token penalty and adaptive beta, its closed-form optimal policy, and the training loop with policy, reference, reward model and value model.
+    aliases: [RL for LLMs, RLHF, reinforcement learning from human feedback, KL-regularized RL, KL-regularized objective, KL coefficient, adaptive KL controller, reference model, reference policy, optimal policy, partition function, distribution collapse, token-level MDP, bandit formulation]
+  - id: policy-gradients
+    title: 'Policy Gradients: From REINFORCE to Advantages'
+    path: alignment/foundations/policy-gradients
+    level: intermediate
+    definition: The log-derivative trick and REINFORCE, why policy gradients are noisy, why a baseline keeps them unbiased and lowers variance, and the advantage estimators used for LLMs - moving average, RLOO, GRPO group normalization and a value model with GAE.
+    aliases: [policy gradient, policy gradients, REINFORCE, log-derivative trick, score function estimator, baseline, advantage, advantage function, RLOO, leave-one-out baseline, GAE, generalized advantage estimation, value model, group-relative advantage]
+  - id: overfitting-and-memorization
+    title: 'Overfitting and Memorization: When the Model Learns the Examples, Not the Skill'
+    path: post-training/failure-modes/overfitting-and-memorization
+    level: intermediate
+    definition: How post-training makes a model learn its examples instead of the skill (copying training answers, regurgitating training text, memorized benchmarks), which stages cause it, how to detect it with generation evals, the extraction test and partial-prompt tests, and the fixes from fewer epochs and data cleaning to LoRA, NEFTune, goldfish loss and differential privacy.
+    aliases: [regurgitation, training data extraction, extractable memorization, verbatim memorization, unintended memorization, canary, canaries, goldfish loss, Min-K% Prob, membership inference, differential privacy, DP-SGD, GSM1k, SFT memorizes RL generalizes, DPO overfitting]
+  - id: sft-data-sources
+    title: 'Building SFT Data: Getting the Prompts and the Answers'
+    path: fine-tuning/data/sft-data-sources
+    level: intermediate
+    definition: How to build a supervised fine-tuning dataset step by step - skills and eval prompts, how much data per skill, a style guide, real and generated prompts from a coverage plan, answers from people and a teacher model kept only if they pass a check (rejection sampling), and a licence gate.
+    aliases: [SFT data, instruction data, building SFT data, how much SFT data, rejection sampling for data, synthetic data, synthetic instruction data, Evol-Instruct, WizardLM, Persona Hub, persona-driven data, Magpie, WildChat, LMSYS-Chat-1M, ShareGPT, Dolly 15k, OpenAssistant, OASST1, data provenance, Tülu 3 SFT mix, SmolTalk]
+  - id: sft-data-quality-and-mixing
+    title: 'Cleaning and Mixing SFT Data: Dedup, Decontamination, Filtering, Mixing'
+    path: fine-tuning/data/sft-data-quality-and-mixing
+    level: intermediate
+    definition: Turning candidate SFT data into a training set by deduplicating, decontaminating against benchmarks, filtering for quality, difficulty and diversity, and choosing the mix of skills by ablation, with general data mixed back in to keep general ability.
+    aliases: [data quality, data filtering, data selection, deduplication, dedup, near-duplicate, MinHash, Jaccard similarity, semantic deduplication, SemDeDup, decontamination, benchmark contamination, data contamination, AlpaGasus, Deita, IFD, instruction-following difficulty, data mixing, data mixture, SFT data mix, replay data]
   - id: peft-overview
     title: 'PEFT: Why It Exists and How to Choose'
     path: fine-tuning/peft/peft-overview

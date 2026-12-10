@@ -1,0 +1,535 @@
+---
+title: 'Catastrophic Forgetting: When Training Erases What the Model Could Do'
+description: "Why fine-tuning on new data makes a model lose abilities it had, and what to do about it. What forgetting is, why it happens (shared weights, drift from the base model, abilities suppressed rather than erased), how much each training stage causes (continued pretraining, SFT, preference tuning, RL), how to detect it (a regression suite, the learn-vs-forget curve, ruling out false alarms, the KL-to-base early warning), and the fixes in order of cost: train less hard, LoRA, replay, weight averaging, on-policy training and distillation, and regularisation toward the original weights."
+tags: [post-training, failure-modes, sft, rl, forgetting]
+format: learn
+sidebar:
+  order: 2
+level: intermediate
+prerequisites: [fine-tuning/sft/instruction-tuning, fine-tuning/peft/lora]
+related: [fine-tuning/data/sft-data-quality-and-mixing, fine-tuning/sft/continued-pretraining, post-training/failure-modes/exposure-bias-and-repetition, fine-tuning/sft/knowledge-distillation]
+created: 2026-12-10
+last_reviewed: 2026-12-10
+review_interval_days: 7
+key_formulas:
+  - label: How much was forgotten (relative drop, averaged over the general benchmarks)
+    tex: '\text{forgetting}=\frac{1}{K}\sum_{k=1}^{K}\frac{s_k^{\text{before}}-s_k^{\text{after}}}{s_k^{\text{before}}}'
+    symbols:
+      - { s: 's_k', m: 'score on general benchmark k (one not trained on), before and after fine-tuning' }
+      - { s: 'K', m: 'number of general benchmarks in the regression suite' }
+  - label: Drift from the base model (the predictor of forgetting in RL's Razor)
+    tex: '\mathbb{E}_{x\sim\text{new task}}\Big[\mathrm{KL}\big(\pi_\theta(\cdot\mid x)\,\Vert\,\pi_0(\cdot\mid x)\big)\Big]'
+    symbols:
+      - { s: '\pi_\theta,\ \pi_0', m: 'the fine-tuned model and the model before fine-tuning' }
+      - { s: 'x\sim\text{new task}', m: 'prompts from the new task: the drift is measured where you trained, not on the old tasks' }
+  - label: Weight averaging (WiSE-FT, model averaging)
+    tex: '\theta_\alpha=(1-\alpha)\,\theta_0+\alpha\,\theta_1'
+    symbols:
+      - { s: '\theta_0,\ \theta_1', m: 'weights before and after fine-tuning' }
+      - { s: '\alpha', m: 'how far to move toward the fine-tuned model (0 = original, 1 = fine-tuned); for LoRA this is scaling the adapter update by α' }
+  - label: Elastic weight consolidation (EWC)
+    tex: '\mathcal{L}(\theta)=\mathcal{L}_{\text{new}}(\theta)+\sum_i \tfrac{\lambda}{2}\,F_i\,(\theta_i-\theta^{*}_{i})^2'
+    symbols:
+      - { s: 'F_i', m: 'Fisher information of weight i: how much the old task depends on it' }
+      - { s: '\theta^{*}', m: 'the weights after the old task' }
+      - { s: '\lambda', m: 'how much the old task matters relative to the new one' }
+recall:
+  answer: |
+    **Catastrophic forgetting:** training on new data degrades abilities the model already had, because the same weights serve both. In LLMs it shows up as lower general benchmark scores, worse instruction following or chat, and weaker safety behaviour after fine-tuning; after RLHF it's called the **alignment tax**.
+
+    **Why:** the update pulls the model toward the new data's distribution. RL's Razor (Shenfeld et al., 2025) found forgetting is predicted by how far the model drifts from the base, measured as KL on the new task's prompts. Often the ability is **suppressed, not erased**: fine-tuning changes which task the model thinks it's being asked to do (Kotha et al.), so a prompt unlike the fine-tuning data can bring it back.
+
+    **Which stages:** continued pretraining and narrow SFT forget most; on-policy RL forgets much less at similar gains (Chen et al.: Llama-3.1-8B on MMLU, SFT dropped other tasks 38.5% vs GRPO −0.2%) because it trains on the model's own samples, which stay close to the base.
+
+    **Detect:** run a fixed regression suite before and after (knowledge, reasoning, instruction following, chat, safety) with the same setup; plot task gain against general drop per checkpoint; rule out template mismatches and noise; log KL to the base model during training as an early warning.
+
+    **Fix, cheapest first:** lower learning rate, fewer epochs or an earlier checkpoint (forgetting grows with training length); LoRA (forgets less, also learns less); replay 1–5% general data (or self-synthesised rehearsal if the original data is gone); average the weights with the original model; train on-policy (RL, iterative self-generated SFT) or recover with on-policy distillation from the original model (Thinking Machines: IF-eval 79% → 83%); EWC-style penalties rarely needed.
+  chains:
+    - claim: 'Forgetting grows the longer and harder you train.'
+      because: 'Biderman et al. found forgetting "tends to worsen with training duration", and Ibrahim et al. found a lower peak learning rate reduces forgetting (and adaptation); both move the model less far from where it started.'
+    - claim: 'RL forgets less than SFT at the same gain on the new task.'
+      because: 'RL trains on the model''s own samples, so it stays close to the base model; Shenfeld et al. found forgetting tracks KL to the base on the new task, and that on-policy data, not negative examples, is what keeps it low.'
+    - claim: 'A lost ability is often suppressed rather than erased.'
+      because: 'Kotha et al. found fine-tuning skews which task the model infers from a prompt; Alpaca did in-context learning on 56.75% fewer English prompts than LLaMA but only 29% fewer French ones, so translating the prompt recovered much of it.'
+    - claim: 'LoRA reduces forgetting, but it isn''t free.'
+      because: 'Biderman et al.: on code instruction tuning, LoRA kept a forgetting score of 0.509 vs 0.414 for full fine-tuning, and forgot less than dropout or weight decay; but it also learned less (code continued pretraining: HumanEval 0.224 vs 0.263).'
+    - claim: 'A small amount of replay prevents most forgetting in fine-tuning.'
+      because: 'Scialom et al. replayed 1% of earlier data while adding 8 tasks to T0 and kept 99.8% of the upper bound; without replay the model "catastrophically forgets" the zero-shot tasks.'
+    - claim: 'Averaging the fine-tuned weights with the original is a cheap, strong fix.'
+      because: 'it needs no retraining; Lin et al. found plain model averaging gave the strongest alignment-tax trade-off among the methods they compared, and WiSE-FT kept CLIP''s fine-tuned accuracy while recovering robustness (shifts 68.6 → 76.9 at α = 0.5).'
+  numbers:
+    - { meaning: 'Llama-3.1-8B trained on MMLU, average drop on other tasks: SFT · GRPO (Chen et al.)', value: '38.5% · −0.2%' }
+    - { meaning: 'Rehearsal that kept T0 stable while adding 8 tasks (Scialom et al.)', value: '1% of earlier data' }
+    - { meaning: 'Forgetting score (HellaSwag, WinoGrande, ARC average) after code instruction tuning: full · LoRA r=64 (Biderman et al.)', value: '0.414 · 0.509' }
+    - { meaning: 'Qwen3-8B IF-eval: before · after document fine-tuning · after on-policy distillation (Thinking Machines)', value: '85% · 79% · 83%' }
+    - { meaning: 'Replay for continued pretraining: weak · strong distribution shift (Ibrahim et al.)', value: '5% · 25%' }
+  traps:
+    - 'Not measuring general ability before fine-tuning, so you can''t tell how much was lost.'
+    - 'Evaluating the base and fine-tuned model with different prompts or chat templates and calling the gap forgetting.'
+    - 'Reading a 1-point drop as forgetting without checking the benchmark''s noise.'
+    - 'Assuming the knowledge is gone when a differently formatted prompt would bring it back.'
+    - 'Relying on weight decay or dropout to prevent forgetting: weight decay pulls toward zero, not toward the original weights, and LoRA beat both.'
+    - 'Replaying general data written in a different style from the model''s own, so replay teaches a new style instead of preserving the old one.'
+  redraw: 'Two axes: task gain (up) vs general drop (right), one point per checkpoint; SFT points drift right, RL points stay near the axis. Flow: measure suite before → train → suite per checkpoint, KL to base as early warning → false alarm? (template, noise, prompt format) → fixes by cost: train less → LoRA → replay → average weights → on-policy (RL, distillation from the original) → EWC.'
+references:
+  - title: McCloskey & Cohen (1989). Catastrophic Interference in Connectionist Networks — The Sequential Learning Problem
+    url: https://doi.org/10.1016/S0079-7421(08)60536-8
+  - title: Kirkpatrick et al. (2017). Overcoming catastrophic forgetting in neural networks (EWC)
+    url: https://arxiv.org/abs/1612.00796
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT; alignment tax, PPO-ptx)
+    url: https://arxiv.org/abs/2203.02155
+  - title: Scialom et al. (2022). Fine-tuned Language Models are Continual Learners
+    url: https://arxiv.org/abs/2205.12393
+  - title: Wortsman et al. (2022). Robust fine-tuning of zero-shot models (WiSE-FT)
+    url: https://arxiv.org/abs/2109.01903
+  - title: Luo et al. (2023). An Empirical Study of Catastrophic Forgetting in Large Language Models During Continual Fine-tuning
+    url: https://arxiv.org/abs/2308.08747
+  - title: Kotha, Springer & Raghunathan (2023). Understanding Catastrophic Forgetting in Language Models via Implicit Inference
+    url: https://arxiv.org/abs/2309.10105
+  - title: Lin et al. (2024). Mitigating the Alignment Tax of RLHF
+    url: https://arxiv.org/abs/2309.06256
+  - title: Biderman et al. (2024). LoRA Learns Less and Forgets Less
+    url: https://arxiv.org/abs/2405.09673
+  - title: Ibrahim et al. (2024). Simple and Scalable Strategies to Continually Pre-train Large Language Models
+    url: https://arxiv.org/abs/2403.08763
+  - title: Huang et al. (2024). Mitigating Catastrophic Forgetting in Large Language Models with Self-Synthesized Rehearsal
+    url: https://arxiv.org/abs/2403.01244
+  - title: Shenfeld, Pari & Agrawal (2025). RL's Razor — Why Online Reinforcement Learning Forgets Less
+    url: https://arxiv.org/abs/2509.04259
+  - title: Chen et al. (2025). Retaining by Doing — The Role of On-Policy Data in Mitigating Forgetting
+    url: https://arxiv.org/abs/2510.18874
+  - title: Lu et al. (2025). On-Policy Distillation (Thinking Machines)
+    url: https://thinkingmachines.ai/blog/on-policy-distillation/
+  - title: Chen et al. (2020). Recall and Learn — Fine-tuning Deep Pretrained Language Models with Less Forgetting (RecAdam)
+    url: https://arxiv.org/abs/2004.12651
+practice:
+  recall:
+    - q: What is catastrophic forgetting, and why does fine-tuning cause it?
+      type: concept
+      level: 1
+      a: |
+        **What:** after training on new data, the model gets worse at things it could already do: general knowledge, reasoning, instruction following, chat, safety.
+
+        **Why:** the same weights store every ability. The new data's gradients only say "be better at this", so they move the weights without regard for the old abilities. The further the model drifts from where it started, the more it forgets.
+
+        **In LLM terms:** fine-tuning on a narrow task pulls the model toward that task's distribution. After RLHF the same effect is called the **alignment tax**.
+    - q: How do you detect catastrophic forgetting after a fine-tune?
+      type: scenario
+      level: 2
+      a: |
+        1. **Before training,** run a fixed regression suite on the base model: knowledge (MMLU), reasoning (GSM8K, ARC, HellaSwag), instruction following (IFEval), chat quality, safety, plus other tasks your product relies on.
+        2. **After training,** run the same suite with the same harness, prompts and chat template, on every saved checkpoint.
+        3. **Plot task gain against general drop** per checkpoint and pick a point on that curve.
+        4. **Rule out false alarms:** a different template or prompt format, or a drop smaller than the benchmark's noise.
+        5. **Early warning during training:** log the KL between the fine-tuned and the base model on the training prompts.
+    - q: Does RL forget less than SFT? Why?
+      type: why
+      level: 3
+      a: |
+        **Yes, at similar gains on the new task.** Chen et al. trained Llama-3.1-8B on MMLU: SFT gained 11.1 points and dropped the other tasks by 38.5%; GRPO gained 14.6 and dropped them by −0.2% (no loss).
+
+        **Why:** RL trains on the model's own samples, so it only reinforces outputs the model already gives, and stays close to the base. SFT pulls the model toward someone else's text, which can be far from it. Shenfeld et al. found forgetting is predicted by the KL between the fine-tuned and base model on the new task, and that the key ingredient is **on-policy data**, not negative examples or the KL penalty.
+
+        **Use it:** if you have a reward or verifier, RL (or iterative SFT on the model's own verified samples) can teach the task with far less damage.
+    - q: Name the fixes for catastrophic forgetting, from cheapest to most involved.
+      type: concept
+      level: 2
+      a: |
+        1. **Train less hard:** lower learning rate, fewer epochs, an earlier checkpoint.
+        2. **LoRA:** forgets less than full fine-tuning (it also learns less).
+        3. **Replay:** mix 1–5% general data back in; if the original data isn't available, have the model generate it (self-synthesised rehearsal).
+        4. **Average the weights** of the fine-tuned and original model: no retraining, choose α on the dev set.
+        5. **Train on-policy:** RL with a reward, iterative SFT on the model's own verified outputs, or on-policy distillation from the original model to recover what was lost.
+        6. **Regularise toward the original weights** (EWC, an L2 penalty to the pretrained weights): rarely needed for LLMs.
+  grill:
+    - q: You fine-tuned a 7B instruct model on 30k support tickets. The support metric rose 20 points, but IFEval dropped from 78 to 61 and users say it ignores formatting instructions. What do you do?
+      type: scenario
+      level: 3
+      a: |
+        **First, check it's real:** same chat template and harness for both models; a 17-point drop is far beyond noise.
+
+        **Cheap fixes, in order:**
+        - Check earlier checkpoints: the support gain usually comes early, the forgetting grows with training.
+        - **Average the weights** with the original (α around 0.5, sweep on the dev set): often keeps most of the gain and much of IFEval. With LoRA, that's scaling the adapter.
+        - Retrain with **a few percent of general instruction data** in the mix, ideally generated by the original model so the style matches; lower the learning rate or use LoRA.
+
+        **If you need both fully:** on-policy distillation from the original model on general prompts after the fine-tune (Thinking Machines recovered IF-eval from 79% to 83% this way while keeping the new knowledge).
+    - q: After fine-tuning on code, your model seems to have lost its ability to do few-shot classification in English. Is the ability gone?
+      type: trap
+      level: 3
+      a: |
+        **Not necessarily.** Kotha et al. found fine-tuning often **suppresses** abilities: the model now infers "this is a coding-style task" from prompts that look like its fine-tuning data. They recovered abilities with **conjugate prompting**, for example translating the prompt into another language: Alpaca's drop in in-context learning was 56.75% for English prompts but 29% for French.
+
+        **Test it:** rephrase the prompt so it looks less like the fine-tuning data (different format, more examples, another language). If the ability comes back, a small amount of replay or mixed data will usually restore it; it isn't lost from the weights.
+    - q: '"Weight decay keeps the model close to the pretrained weights, so it prevents forgetting." True?'
+      type: trap
+      level: 2
+      a: |
+        **No.** Weight decay pulls every weight toward **zero**, not toward its pretrained value. To anchor to the pretrained weights you need a penalty on $(\theta-\theta_0)^2$ (RecAdam, or EWC with Fisher weights).
+
+        **Evidence:** Biderman et al. found LoRA forgot less than both weight decay and attention dropout, and weight decay got worse at longer training.
+    - q: Your product needs a model that is great at your task and still good in general. Fine-tune, then average weights, or train with replay? Which first?
+      type: compare
+      level: 3
+      a: |
+        **Weight averaging first, because it's free:** no new training, just a sweep over α on the dev set (task metric and regression suite). Lin et al. found plain model averaging gave the strongest trade-off among the alignment-tax fixes they compared.
+
+        **Then replay** if averaging loses too much of the task gain: it changes the training itself, so it can keep more of both, at the cost of another run.
+
+        **Both together is common:** train with replay, then average the final weights with the original.
+  runit:
+    - prompt: 'Before fine-tuning, your model scored MMLU 62.0, GSM8K 55.0, IFEval 78.0, HellaSwag 80.0. After: 60.5, 47.0, 61.0, 79.5. What is the average relative drop, in percent? (1 decimal)'
+      code: |
+        import numpy as np
+
+        names  = ["MMLU", "GSM8K", "IFEval", "HellaSwag"]
+        before = np.array([62.0, 55.0, 78.0, 80.0])
+        after  = np.array([60.5, 47.0, 61.0, 79.5])
+
+        rel_drop = (before - after) / before
+        for n, d in zip(names, rel_drop):
+            print(f"{n:10s} drop {100*d:5.1f}%")
+        print(round(100 * rel_drop.mean(), 1))
+      answer: 9.8
+      tolerance: 0.01
+      explain: 'Drops: MMLU 2.4%, GSM8K 14.5%, IFEval 21.8%, HellaSwag 0.6%; average (0.0242 + 0.1455 + 0.2179 + 0.0063) / 4 = 9.8%. The average hides where the damage is: instruction following and math dropped a lot, knowledge barely. Always read the per-benchmark drops.'
+    - prompt: 'You have 19,000 task examples and want general data to be 5% of the final training mix. How many general examples do you add?'
+      code: |
+        task = 19_000
+        share = 0.05                       # general data as a share of the FINAL mix
+        general = task * share / (1 - share)
+        print(f"{general:.0f} general examples -> {task + general:.0f} total, {general/(task+general):.1%} general")
+        print(round(general))
+      answer: 1000
+      tolerance: 0.001
+      explain: 'General data is 5% of the total, so the task data is 95%: total = 19,000 / 0.95 = 20,000, and general = 1,000. Adding 5% of 19,000 (950) gives slightly less than 5% of the mix.'
+  breakit:
+    - title: The documents that broke instruction following
+      symptoms: 'A team fine-tuned Qwen3-8B on its internal documents so it could answer company questions. Internal-QA accuracy rose from 18% to 43%, but IF-eval fell from 85% to 45%. Mixing in 30% chat data recovered IF-eval only to 79%, with QA at 36%.'
+      postmortem: 'From Thinking Machines (2025). Training on documents pulled the model far from the assistant it was; no mixing ratio kept both. The fix was on-policy distillation from the original Qwen3-8B on general chat prompts after the document training: the fine-tuned model generates, the original scores every token. IF-eval came back to 83% and QA rose to 41%. The lesson: when replay can''t hold both, train on the model''s own outputs with the original model as the teacher.'
+  explain:
+    prompt: Explain catastrophic forgetting in fine-tuning, how you detect it and how you fix it, in under a minute.
+    script: |
+      Catastrophic forgetting is when training on new data makes the model worse at what it could already do, because the same weights hold every ability. In LLMs you see general benchmarks, instruction following, chat or safety drop after a narrow fine-tune; after RLHF it's called the alignment tax. It tracks how far the model drifts from where it started, and often the ability is suppressed rather than erased.
+
+      To detect it, I run a fixed regression suite before and after, with the same harness and chat template, on every checkpoint, and plot task gain against general drop; I can also log the KL to the base model during training as an early warning. To fix it, cheapest first: lower the learning rate or pick an earlier checkpoint, use LoRA, replay a few percent of general data, average the weights with the original model, and if I have a reward, train on-policy. RL forgets far less than SFT at the same gain, and on-policy distillation from the original model can recover what was lost.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+
+## Before you start
+
+<Refresher title="KL divergence">
+$\mathrm{KL}(p\Vert q)$ measures how different distribution $q$ is from $p$: zero when they match, larger the more they differ. Here it compares the fine-tuned model's next-token probabilities with the original model's. See [KL divergence](/foundations/math/kl-divergence/).
+</Refresher>
+
+<Refresher title="LoRA">
+LoRA freezes the model's weights and trains a small low-rank update $BA$ added to them, so the original weights are never changed. See [LoRA](/fine-tuning/peft/lora/).
+</Refresher>
+
+<Refresher title="On-policy vs off-policy">
+**Off-policy** training uses text the model didn't write (SFT on demonstrations). **On-policy** training uses the model's own samples (RL, on-policy distillation). See [exposure bias](/post-training/failure-modes/exposure-bias-and-repetition/#where-each-failure-comes-from-in-the-training-pipeline).
+</Refresher>
+
+## The problem
+
+You fine-tune an instruct model on 30,000 support tickets. The support metric rises 20 points. Then:
+
+- **IFEval drops** from 78 to 61: it ignores "answer in three bullet points".
+- **Math gets worse**: GSM8K falls 8 points, though you never touched math.
+- **Its tone changes everywhere**: every answer now sounds like a support ticket.
+- **Safety slips**: it answers some requests it used to refuse.
+
+None of these were in your training data, and nothing in the training loss warned you. The model got better at your task by **getting worse at others**. This is **catastrophic forgetting**, a name from neural-network research in the 1980s (McCloskey & Cohen, 1989). After RLHF it has another name: the **alignment tax** (InstructGPT).
+
+## The idea
+
+1. **Understand why it happens**: the same weights hold every ability, and forgetting tracks how far training moves the model from where it started.
+2. **Know which training stages cause the most**: narrow SFT and continued pretraining far more than on-policy RL.
+3. **Detect it**: a regression suite before and after, the trade-off curve per checkpoint, and an early warning during training.
+4. **Fix it at the cheapest level that works**: train less hard, LoRA, replay, weight averaging, on-policy training, and regularisation last.
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Measure before you train, watch the trade-off per checkpoint, rule out false alarms, then fix at the cheapest level that works."
+	chart={`flowchart TB
+    A["before training:<br/>regression suite on the base model"] --> B["train; log KL to the base<br/>as an early warning"]
+    B --> C["every checkpoint:<br/>task metric + regression suite"]
+    C --> D{"general drop<br/>beyond noise, same setup?"}
+    D -->|"no"| E["false alarm:<br/>template, prompt format, noise"]
+    D -->|"yes"| F["1. train less hard: LR, epochs, earlier checkpoint<br/>2. LoRA<br/>3. replay 1–5% general data<br/>4. average weights with the original<br/>5. on-policy: RL, distillation from the original<br/>6. regularise toward the original weights"]`}
+/>
+</Redraw>
+
+## Why it happens
+
+### The same weights hold every ability
+
+**Fine-tuning only asks "be better at this data".** The gradient of the new loss says nothing about the old abilities, so the update moves shared weights wherever helps the new task. If that move also changes how the model handles other inputs, those abilities degrade.
+
+A model fine-tuned on support tickets is pushed, step by step, toward producing support-ticket text. Most prompts share weights with that behaviour, so the push leaks into everything: tone, format, which task the model thinks it's being asked.
+
+### Forgetting tracks how far the model drifts
+
+**The further fine-tuning moves the model's outputs from the original's, the more it forgets.** Shenfeld et al. (2025), in "RL's Razor", trained Qwen 2.5 3B-Instruct on math, science questions and tool use, and measured forgetting on general benchmarks (HellaSwag, MMLU, IFEval, HumanEval and others). The best predictor of forgetting wasn't how much the weights changed: it was **the KL divergence between the fine-tuned and the original model, measured on the new task's prompts**:
+
+$$
+\mathbb{E}_{x\sim\text{new task}}\Big[\mathrm{KL}\big(\pi_\theta(\cdot\mid x)\,\Vert\,\pi_0(\cdot\mid x)\big)\Big]
+$$
+
+Their words: "the degree of forgetting is determined by the distributional shift". In a small controlled setup it explained forgetting almost perfectly ($R^2 = 0.96$); on the LLM experiments the fit was weaker but still strong ($R^2 = 0.71$).
+
+This explains most of the fixes below: each one keeps the model closer to where it started.
+
+### Often the ability is suppressed, not erased
+
+**Fine-tuning can change which task the model thinks it's being asked, without removing the ability.** Kotha et al. (2023) argued that a language model "implicitly infer[s] the task of the prompt", and fine-tuning "skews this inference towards tasks in the fine-tuning distribution".
+
+Their test: make the prompt look less like the fine-tuning data, for example by translating it, and see if the old behaviour returns ("conjugate prompting").
+
+| After instruction tuning (Alpaca vs LLaMA-7B) | Drop in doing in-context learning |
+|---|---|
+| English prompts | 56.75% |
+| French prompts | 29.00% |
+| Leetspeak prompts | 1.50% |
+
+The same happened with safety. After safety training, the share of harmful requests the model answered fell from 92% to 3% in English, but only from 71% to 65% in Malayalam.
+
+**This matters for diagnosis:** if a rephrased prompt brings the ability back, it's still in the weights, and a little replay will usually restore it.
+
+### What makes it worse
+
+| Factor | Effect | Evidence |
+|---|---|---|
+| **Training longer** | more forgetting | "forgetting tends to worsen with training duration" (Biderman et al., 2024) |
+| **A higher learning rate** | more forgetting (and more learning) | "decreasing the schedule's maximum learning rate can help reduce forgetting" (Ibrahim et al., 2024) |
+| **Full fine-tuning instead of LoRA** | more forgetting | LoRA kept a forgetting score of 0.509 vs 0.414 for full fine-tuning on code instruction tuning (Biderman et al.) |
+| **Narrow, single-task data** | more forgetting | nothing in the data asks the model to keep anything else |
+| **A larger, stronger starting model** | more measured forgetting, 1B–7B | BLOOMZ forgot 9.5% of its domain knowledge at 1.1B and 18.4% at 7.1B (Luo et al., 2023), partly because bigger models start higher and have more to lose |
+
+<Checkpoint q="Why does fine-tuning on support tickets make a model worse at math it was never trained on?">
+The same weights hold both abilities. The new loss only rewards better support answers, so the updates move shared weights without regard for math, and the model drifts away from its original behaviour. Forgetting grows with that drift, measured as the KL between the fine-tuned and original model, so longer training and higher learning rates make it worse.
+</Checkpoint>
+
+### Which training stages forget most
+
+| Stage | Forgetting | Why |
+|---|---|---|
+| **Continued pretraining** on a new domain | high, especially for a big shift | billions of tokens of a new distribution; replay of 5% (small shift) to 25% (large shift, English → German) was needed (Ibrahim et al.) |
+| **SFT** on narrow data | high | off-policy: it pulls the model toward someone else's text, which can be far from what it would write |
+| **Offline preference tuning** (DPO, SimPO) | behaves like SFT | Shenfeld et al. found offline SimPO forgot like SFT, despite using negative examples |
+| **RL** (PPO, GRPO) on the model's own samples | low, not zero | it reinforces outputs the model already gives, so it stays close to the base; InstructGPT still saw an alignment tax on SQuAD, DROP, HellaSwag and translation |
+| **On-policy distillation** | low; also used to recover | the student trains on its own samples, scored by a teacher |
+
+**RL forgets far less than SFT at similar gains.** Chen et al. (2025) trained the same models on the same target tasks with SFT and with GRPO:
+
+| Llama-3.1-8B, target task | Method | Gain on the target task | Average drop on the other tasks |
+|---|---|---|---|
+| IFEval | SFT | 25.2 | 27.8% |
+| IFEval | GRPO | 18.4 | 3.4% |
+| MMLU | SFT | 11.1 | 38.5% |
+| MMLU | GRPO | 14.6 | −0.2% |
+
+**Why on-policy helps:** RL only trains on outputs the model already produces, and makes the good ones more likely. It never asks the model to write in a style it wouldn't. Shenfeld et al. tested what matters: on-policy methods without negative examples forgot as little as GRPO, while an offline method with negative examples forgot like SFT. The key is **on-policy data**, "not the presence of negative gradients". Chen et al. also found the KL penalty wasn't the reason.
+
+<Checkpoint q="You can teach a task either with SFT on 10k reference answers, or with RL using a verifier on the same prompts. Which will likely forget less, and why?">
+RL. It trains on the model's own samples and only shifts probability toward the good ones, so the model stays close to the original (low KL on the task prompts), and forgetting tracks that KL. SFT pulls the model toward the reference answers' distribution, which can be far from its own. Chen et al. saw SFT drop other tasks by 27.8–38.5% on Llama-3.1-8B where GRPO dropped them by 3.4% or less.
+</Checkpoint>
+
+## Step 1: detect it
+
+### Measure before you train
+
+**You can only measure forgetting against a baseline you recorded first.** Before fine-tuning, run a fixed **regression suite** on the starting model:
+
+| Ability | Example benchmark |
+|---|---|
+| Knowledge | MMLU (or MMLU-Pro) |
+| Reasoning, math | GSM8K, ARC-Challenge, HellaSwag |
+| Instruction following | IFEval |
+| Chat quality | AlpacaEval 2 (length-controlled) or MT-Bench |
+| Safety and over-refusal | a harmful-request set, XSTest (see [safety erosion](/post-training/failure-modes/safety-erosion/)) |
+| **Your other uses** | the tasks your product needs that you're *not* training on |
+
+A few hundred items per benchmark is enough to catch large drops.
+
+### Measure every checkpoint, and plot the trade-off
+
+Run the task metric **and** the suite on every saved checkpoint. Summarise forgetting as the average relative drop:
+
+$$
+\text{forgetting}=\frac{1}{K}\sum_{k=1}^{K}\frac{s_k^{\text{before}}-s_k^{\text{after}}}{s_k^{\text{before}}}
+$$
+
+Then read it **per benchmark**, not only as an average: a 2% average can hide a 20% drop in instruction following.
+
+**Plot task gain against general drop**, one point per checkpoint (and per configuration). That curve is the real result of the fine-tune: you choose a point on it. Biderman et al. used exactly this view to compare LoRA and full fine-tuning: "LoRA learns less and forgets less".
+
+### Rule out false alarms
+
+Before you call it forgetting, check:
+
+- **Same setup.** Base and fine-tuned model evaluated with the same harness, prompts, few-shot setting and chat template. A template change alone can move scores by more than your fine-tune did.
+- **Bigger than the noise.** On a few hundred items, scores move by several points from item sampling alone. A 1-point drop isn't evidence; a 17-point drop is.
+- **Suppressed or erased?** Rephrase a failing prompt so it looks less like your fine-tuning data (another format, more examples, another language). If the ability comes back, it's suppressed, and cheap fixes (replay, averaging) will work.
+
+### An early warning during training: KL to the base model
+
+**Benchmarks are slow; KL to the base model can be logged every few hundred steps.** Sample answers from the current model on some training prompts and compare how likely those answers are under the current and the original model:
+
+```python
+import torch
+
+@torch.no_grad()
+def answer_logprob(model, seq, prompt_len):
+    """Sum of log-probabilities of the answer tokens (after the prompt)."""
+    logits = model(seq).logits[:, :-1]
+    lp = logits.log_softmax(-1).gather(-1, seq[:, 1:, None]).squeeze(-1)
+    return lp[:, prompt_len - 1:].sum(-1)
+
+@torch.no_grad()
+def kl_to_base(model, base, tok, prompts, max_new_tokens=256):
+    """Estimate KL(model || base) on the task's prompts, from the model's own samples."""
+    kls = []
+    for p in prompts:
+        ids = tok(p, return_tensors="pt").input_ids.to(model.device)
+        seq = model.generate(ids, do_sample=True, max_new_tokens=max_new_tokens)
+        kls.append((answer_logprob(model, seq, ids.shape[1]) - answer_logprob(base, seq, ids.shape[1])).item())
+    return sum(kls) / len(kls)          # nats per answer; rising fast = drifting fast
+```
+
+Compare runs by how fast this rises for the same task gain. It's a relative signal, not a threshold: Shenfeld et al. found it predicts forgetting well, but you still confirm with the suite.
+
+<Checkpoint q="Your fine-tuned model scores 4 points lower on MMLU than the base model. Name three things to check before calling it forgetting.">
+That both models were evaluated with the same harness, few-shot setting, prompt format and chat template; that 4 points is beyond the benchmark's noise at your number of items; and whether a rephrased prompt (different format or language) brings the score back, which would mean the ability is suppressed rather than erased.
+</Checkpoint>
+
+## Step 2: fix it
+
+**Every fix keeps the model closer to where it started.** Try them in order of cost.
+
+### Fix 1: train less hard (no extra work)
+
+- **Pick an earlier checkpoint.** The task gain usually arrives early; forgetting keeps growing with training length (Biderman et al.). Your trade-off plot shows where.
+- **Lower the learning rate.** Ibrahim et al.: higher peak learning rates "lead to more forgetting and more adaptation", lower ones the opposite.
+- **Fewer epochs**, especially on small narrow datasets.
+
+### Fix 2: LoRA
+
+LoRA keeps the original weights frozen and learns a low-rank change, so it can move the model less far. Biderman et al. (Llama-2-7B):
+
+| Training (forgetting score: higher = less forgotten) | Full fine-tuning | LoRA |
+|---|---|---|
+| Code instruction tuning | 0.414 | **0.509** (rank 64) |
+| Code continued pretraining, 20B tokens | 0.545 | **0.617** (rank 256) |
+| Math instruction tuning, epoch 16 | 0.559 | 0.567 |
+
+- **Lower rank forgets less**: "the extent of forgetting is controlled by rank".
+- **It beat the usual regularisers**: LoRA forgot less than weight decay and attention dropout.
+- **The price: it learns less.** On code continued pretraining, LoRA reached HumanEval 0.224 vs 0.263 for full fine-tuning. Check your task metric too.
+
+### Fix 3: replay general data
+
+**Mix a small share of general data into the fine-tuning data.** Then the loss itself asks the model to keep its general behaviour.
+
+- **Fine-tuning:** Scialom et al. added 8 new tasks to T0 one after another with **1%** of earlier data replayed, and kept 99.8% of the upper bound. With no replay, the model "catastrophically forgets". Numbers for SFT replay, and how much chat quality 1% recovered, are on [cleaning and mixing SFT data](/fine-tuning/data/sft-data-quality-and-mixing/#keeping-general-ability-mix-general-data-back-in).
+- **Continued pretraining needs more:** about 5% for a small shift and 25% for a large one (Ibrahim et al.; see [continued pretraining](/fine-tuning/sft/continued-pretraining/#2-replay-mix-the-old-data-back-in)).
+- **No original data? Let the model write it.** Self-synthesised rehearsal (Huang et al., 2024): the original model generates instructions and answers from a few examples, and you replay those. On Llama-2-7B over 5 new tasks, it kept almost everything (backward transfer −0.79, vs −42.39 with no rehearsal and −3.02 with 10% of real data).
+
+<Callout variant="trap" title="Replay data should sound like your model">
+Replaying general data written by another model or in another style teaches that style. Prefer data the original model produced itself (its own answers to general prompts), which is what self-synthesised rehearsal and Thinking Machines' chat mix did.
+</Callout>
+
+### Fix 4: average the weights with the original
+
+**After training, move part of the way back toward the original model:**
+
+$$
+\theta_\alpha=(1-\alpha)\,\theta_0+\alpha\,\theta_1
+$$
+
+No retraining: sweep $\alpha$ (0.3–0.8) on the dev set with the task metric and the suite, and keep the best trade-off.
+
+- **WiSE-FT** (Wortsman et al., 2022) did this for CLIP. The fine-tuned model scored 86.2 on ImageNet but only 68.6 on shifted test sets (the zero-shot model: 76.2 and 73.3). Averaging at α = 0.5 gave **86.8 and 76.9**: the fine-tuning gain *and* better robustness than either. Their default: "α=0.5 when no domain knowledge is available".
+- **For the alignment tax**, Lin et al. (2024) compared many fixes on OpenLLaMA-3B and Mistral-7B; plain model averaging gave the best trade-off between alignment and forgetting among the methods they compared.
+
+```python
+import torch
+from transformers import AutoModelForCausalLM
+
+base  = AutoModelForCausalLM.from_pretrained("my-base-model", torch_dtype=torch.bfloat16)
+tuned = AutoModelForCausalLM.from_pretrained("my-finetuned-model", torch_dtype=torch.bfloat16)
+
+alpha = 0.5
+sd_base, sd_tuned = base.state_dict(), tuned.state_dict()
+tuned.load_state_dict({k: (1 - alpha) * sd_base[k] + alpha * sd_tuned[k] for k in sd_base})
+tuned.save_pretrained(f"merged-alpha-{alpha}")
+```
+
+**With LoRA it's even simpler:** the fine-tuned weights are $W_0 + BA$, so averaging is the same as scaling the adapter's update by $\alpha$.
+
+### Fix 5: train on the model's own outputs
+
+When replay and averaging can't keep both, change the kind of training:
+
+- **Use RL when you have a reward or verifier.** At similar gains it forgets far less than SFT (the table above).
+- **Iterative SFT on the model's own outputs.** Chen et al. found that SFT on the model's own verified samples, regenerated at the start of each epoch, reached similar task accuracy with mild or no forgetting; samples generated once at the start weren't enough.
+- **Recover with on-policy distillation from the original model.** After the fine-tune, let the fine-tuned model answer general prompts and have the *original* model score every token. Thinking Machines (2025) fine-tuned Qwen3-8B on internal documents:
+
+| Qwen3-8B | Internal QA | IF-eval |
+|---|---|---|
+| Before | 18% | 85% |
+| Documents only | 43% | 45% |
+| 70% documents + 30% chat | 36% | 79% |
+| **+ on-policy distillation from the original** | **41%** | **83%** |
+
+  No mixing ratio kept both; distillation from the original recovered "nearly full performance on IF-eval without losing any knowledge".
+- **In RLHF: mix in pretraining updates.** InstructGPT's PPO-ptx mixes "PPO updates with updates that increase the log likelihood of the pretraining distribution", which reduced its regressions without hurting labeler preference.
+
+### Fix 6: regularise toward the original weights (rarely needed)
+
+- **EWC** (Kirkpatrick et al., 2017) adds a penalty that keeps the weights important for the old task near their old values, like "a spring anchoring the parameters to the previous solution", with a stiffness per weight from the Fisher information. It needs the old task's data to compute that, and is rarely used for LLMs.
+- **An L2 penalty toward the pretrained weights** (RecAdam, for BERT: GLUE 83.2 → 84.3) needs no old data.
+- **Not weight decay:** it pulls weights toward zero, not toward their pretrained values, and LoRA beat it at preventing forgetting.
+
+<Checkpoint q="Order four fixes for forgetting by cost, and say what each keeps closer to the original.">
+Earlier checkpoint or lower learning rate (free: less distance travelled); LoRA (the original weights stay frozen, a low-rank change moves the model less); replay of a few percent of general data (the loss itself keeps general behaviour); averaging the weights with the original (after training, moves part of the way back). Beyond those: on-policy training or on-policy distillation from the original model, which stays close to the model's own outputs.
+</Checkpoint>
+
+## Decide: which fix?
+
+<DecisionTree
+	title="Your fine-tune improved the task but broke something else. What do you try first?"
+	start="real"
+	nodes={[
+		{ id: 'real', q: 'Is the drop real: same evaluation setup, beyond noise?', options: [{ label: 'Yes', next: 'suppressed' }, { label: 'Not sure / different setup', result: 'remeasure' }] },
+		{ id: 'suppressed', q: 'Does a rephrased prompt (other format, more examples, another language) bring the ability back?', options: [{ label: 'Yes, mostly', result: 'replay' }, { label: 'No', next: 'checkpoint' }] },
+		{ id: 'checkpoint', q: 'Does an earlier checkpoint keep most of the task gain with much less forgetting?', options: [{ label: 'Yes', result: 'earlier' }, { label: 'No', next: 'average' }] },
+		{ id: 'average', q: 'Does averaging with the original model (sweep α) give an acceptable trade-off?', options: [{ label: 'Yes', result: 'merge' }, { label: 'No', next: 'reward' }] },
+		{ id: 'reward', q: 'Can a program or judge score answers to your task (a reward or verifier)?', options: [{ label: 'Yes', result: 'rl' }, { label: 'No', result: 'retrain' }] },
+	]}
+	results={[
+		{ id: 'remeasure', title: 'Re-measure first', body: 'Evaluate base and fine-tuned models with the same harness, prompts and chat template, with error bars. Many "forgetting" reports are setup differences.' },
+		{ id: 'replay', title: 'Suppressed: replay a little general data', body: 'The ability is still in the weights. Add a few percent of general data (ideally written by the original model) and retrain, or average weights.' },
+		{ id: 'earlier', title: 'Take the earlier checkpoint', body: 'Forgetting grows with training length. Next time, also lower the learning rate or the number of epochs.' },
+		{ id: 'merge', title: 'Ship the averaged model', body: 'θ = (1−α)θ₀ + αθ₁ at the best α on the dev set; with LoRA, scale the adapter by α. Re-run the full suite on it.' },
+		{ id: 'rl', title: 'Train on-policy', body: 'RL or iterative SFT on the model’s own verified answers forgets far less than SFT on reference answers.' },
+		{ id: 'retrain', title: 'Retrain with protection, then recover', body: 'LoRA, a lower learning rate and 1–5% replay; if general ability still drops, on-policy distillation from the original model on general prompts.' },
+	]}
+/>
+
+## The whole idea in six lines
+
+1. **Catastrophic forgetting:** training on new data degrades what the model could already do, because the same weights hold every ability; after RLHF it's the **alignment tax**.
+2. **It tracks drift from the original model** (KL on the new task's prompts), so longer training, higher learning rates and full fine-tuning forget more; often the ability is **suppressed, not erased**.
+3. **Narrow SFT and continued pretraining forget most; on-policy RL forgets far less** at similar gains (Llama-3.1-8B on MMLU: 38.5% vs −0.2% drop on other tasks).
+4. **Detect it** with a regression suite run before and after, with the same setup, per checkpoint, and a task-gain vs general-drop plot; rule out template changes and noise.
+5. **Fix it cheapest first:** earlier checkpoint or lower learning rate → LoRA → replay 1–5% general data → average weights with the original.
+6. **When those aren't enough, train on the model's own outputs:** RL, iterative self-SFT, or on-policy distillation from the original model.

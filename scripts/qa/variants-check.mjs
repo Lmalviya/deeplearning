@@ -19,7 +19,7 @@ const sb = await page.evaluate(() => {
 	const links = [...document.querySelectorAll('#starlight__sidebar a')].map((a) => a.textContent.trim());
 	return { boxes: document.querySelectorAll('#starlight__sidebar input.sb-check').length, ia3: links.some((t) => /IA³|IA3/.test(t)), round: document.querySelector('.sb-round')?.textContent ?? '' };
 });
-check('sidebar has 19 tick boxes (11 PEFT + 3 foundations + 4 sft + 1 failure-modes)', sb.boxes === 19, `${sb.boxes}; ${sb.round.trim()}`);
+check('sidebar has 26 tick boxes (11 PEFT + 3 foundations + 4 sft + 2 data + 4 failure-modes + 2 alignment)', sb.boxes === 26,`${sb.boxes}; ${sb.round.trim()}`);
 check('no IA³ in sidebar', !sb.ia3);
 
 // Decision tree: walk every path. Drills: every option shows feedback, one best per stage.
@@ -87,7 +87,7 @@ for (const [slug, results] of [['sft-vs-preference-and-rl', 6], ['when-to-fine-t
 }
 
 // SFT: diagnosis tree on the exposure-bias and repetition page.
-await page.goto(`${BASE}/fine-tuning/failure-modes/exposure-bias-and-repetition/`, { waitUntil: 'networkidle' });
+await page.goto(`${BASE}/post-training/failure-modes/exposure-bias-and-repetition/`, { waitUntil: 'networkidle' });
 await checkTree('exposure-bias-and-repetition', 6, 'exposure-bias-and-repetition-tree.png');
 
 await page.goto(`${BASE}/fine-tuning/sft/continued-pretraining/`, { waitUntil: 'networkidle' });
@@ -151,7 +151,7 @@ for (const [old, target] of [
 
 // Exposure bias moved from pretraining into the SFT concept page.
 await page.goto(`${BASE}/pretraining/objectives/exposure-bias/`, { waitUntil: 'networkidle' });
-check('/pretraining/objectives/exposure-bias/ redirects', page.url().includes('/fine-tuning/failure-modes/exposure-bias-and-repetition/'), page.url());
+check('/pretraining/objectives/exposure-bias/ redirects', page.url().includes('/post-training/failure-modes/exposure-bias-and-repetition/'), page.url());
 
 console.log(out.join('\n'));
 console.log(errors.length ? errors.join('\n') : 'no console errors');

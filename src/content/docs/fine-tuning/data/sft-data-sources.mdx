@@ -1,0 +1,701 @@
+---
+title: 'Building SFT Data: Getting the Prompts and the Answers'
+description: How to build a supervised fine-tuning dataset step by step, with one worked example (a support assistant). List the skills and set aside eval prompts, decide how much data each skill needs, write a style guide, collect real prompts and generate the missing ones from a coverage plan (taxonomy × persona), get answers from people and a teacher model, keep only answers that pass a check (rejection sampling, verifiers, rubric judges), and pass a licence gate. Other methods (Self-Instruct, Evol-Instruct, Magpie) and the mixes of open recipes are summarised at the end.
+tags: [fine-tuning, sft, data, synthetic-data]
+format: learn
+sidebar:
+  order: 1
+level: intermediate
+prerequisites: [fine-tuning/sft/instruction-tuning, fine-tuning/sft/sft-mechanics]
+related: [fine-tuning/sft/knowledge-distillation, fine-tuning/sft/continued-pretraining, post-training/failure-modes/exposure-bias-and-repetition]
+created: 2026-12-07
+last_reviewed: 2026-12-08
+review_interval_days: 7
+key_formulas:
+  - label: Rejection sampling coverage
+    tex: 'P(\text{at least one correct})=1-(1-p)^K'
+    symbols:
+      - { s: 'p', m: 'the chance that one sampled answer to this prompt passes the check (correct decision, unit test, known final answer, judge)' }
+      - { s: 'K', m: 'how many answers you sample per prompt (Llama 3 used 10–30; OpenThoughts 16)' }
+  - label: How many prompts to generate
+    tex: 'N_{\text{prompts}}=\Big\lceil\frac{N_{\text{target}}}{s\,\cdot\,\big(1-(1-p)^K\big)}\Big\rceil'
+    symbols:
+      - { s: 'N_{\text{target}}', m: 'how many finished examples you want' }
+      - { s: 's', m: 'share of generated prompts that survive deduplication and your diversity checks' }
+      - { s: 'p, K', m: 'pass rate of one answer and answers sampled per prompt, as above' }
+recall:
+  answer: |
+    Build SFT data in the order you'd actually work. **1. List the skills** the model needs, and set aside a few hundred **real eval prompts** before generating anything. **2. Decide how much** each skill needs: style and format level off around 1,000 examples; skills with right answers (math, code, policy decisions) keep improving with more. **3. Write a style guide and a few gold examples**: the same document steers the human writers, the teacher model's prompt and the judge.
+
+    **4. Prompts:** start from real user prompts (with consent and personal data removed). Fill the gaps by generating from a **coverage plan**: a list of topics × personas × details put into a prompt template. A model asked again and again for "a new instruction" gives the same few kinds, so the variety has to come from your lists. Check variety before going on: near-duplicates, coverage of the topic list, and reading a random 50.
+
+    **5. Answers:** people write the small core (style, refusals, escalations, hard cases); a teacher model writes the bulk, grounded in your docs; and **a check decides what's kept**. Make answers checkable on purpose (ask for a decision tag, use known answers, tests or checkable constraints), sample K answers per prompt and keep the ones that pass (**rejection sampling**). For open-ended answers, use a rubric judge, after checking it agrees with your own labels. **6. Licence gate:** check every dataset's licence and every generator's terms, and record where each example came from.
+  chains:
+    - claim: 'Set aside the eval prompts before you generate any training data.'
+      because: 'every later decision (which teacher, which filter, which mix) is made by evaluating, and the eval prompts must not leak into training; taking real prompts from a later time period keeps near-duplicates out.'
+    - claim: 'Synthetic prompts need a coverage plan, not just a good generator.'
+      because: 'a model asked repeatedly for "a new instruction" keeps producing the same few kinds; variety comes from what you put into the prompt (topics, personas, details), which is why Persona Hub and Tülu 3 condition every prompt on a different persona.'
+    - claim: 'Design synthetic answers so they can be checked.'
+      because: 'the generator''s mistakes become training targets (only 58% of Self-Instruct''s outputs were correct); asking for a decision tag, a final answer or a format a program can check lets you keep only correct answers by rejection sampling.'
+    - claim: 'Real user prompts are worth more than real user answers.'
+      because: 'logs show what people actually ask (WildChat was the strongest public set in Magpie''s comparison), but the answers are only as good as the model that wrote them, so recipes keep the prompts and regenerate or filter the answers.'
+    - claim: 'The strongest model isn''t always the best teacher.'
+      because: 'OpenThoughts found QwQ-32B a better teacher than DeepSeek-R1 even though R1 scores higher, and WildChat-50m found the choice of generating model has strong, unpredictable effects on the student.'
+    - claim: 'Check the licence before the data enters the mix.'
+      because: 'Alpaca''s data is CC BY-NC (non-commercial), so Dolly 1.0, trained on it, could not be used commercially; Databricks had 5,000+ employees write Dolly 15k to get a commercially usable set.'
+  numbers:
+    - { meaning: 'General chat ability levels off after (Dong et al.)', value: 'about 1,000 examples; math and code keep improving' }
+    - { meaning: 'Tülu 3 SFT mix · written by people for the purpose', value: '939,344 prompts · about 1.8%' }
+    - { meaning: 'Tülu 3 persona-generated share', value: 'about 30% (284,919)' }
+    - { meaning: 'Magpie-Pro cost (Llama-3-70B-Instruct generating)', value: 'about $1.1 per 1,000 examples' }
+    - { meaning: 'Llama 3 rejection sampling', value: '10–30 answers per prompt, reward model picks the best' }
+  traps:
+    - 'Generating all the eval data from the same model and templates as the training data: the eval then can''t show what the model misses.'
+    - 'Generating 100k prompts from one fixed instruction: without a coverage plan, most are near-duplicates.'
+    - 'Taking one teacher answer per prompt with nothing checking it: the teacher''s wrong answers become training targets.'
+    - 'Asking for free-form answers when a decision tag or final-answer line would have made them checkable.'
+    - 'Trusting an LLM judge as a filter without first comparing it with your own labels.'
+    - 'Using Persona Hub''s released personas, Alpaca or ShareGPT in a commercial product without checking the licence (CC BY-NC-SA, CC BY-NC, unclear provenance).'
+    - 'Using product logs without checking your privacy policy and consent, and without removing personal data.'
+  redraw: 'Workflow left to right: skills list + eval prompts set aside → how much per skill → style guide + gold examples → prompts (real logs → coverage plan: topics × personas × details → variety check) → answers (people: core; teacher: bulk, grounded) → check (decision tag / tests / known answer / rubric judge; sample K, keep passing) → licence and provenance gate → cleaning page.'
+references:
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+  - title: Zhou et al. (2023). LIMA — Less Is More for Alignment
+    url: https://arxiv.org/abs/2305.11206
+  - title: Dong et al. (2023). How Abilities in Large Language Models are Affected by Supervised Fine-tuning Data Composition
+    url: https://arxiv.org/abs/2310.05492
+  - title: Köpf et al. (2023). OpenAssistant Conversations — Democratizing Large Language Model Alignment
+    url: https://arxiv.org/abs/2304.07327
+  - title: Databricks (2023). Free Dolly — the first open, commercially viable instruction-tuned LLM
+    url: https://www.databricks.com/blog/2023/04/12/dolly-first-open-commercially-viable-instruction-tuned-llm
+  - title: Zhao et al. (2024). WildChat — 1M ChatGPT Interaction Logs in the Wild
+    url: https://arxiv.org/abs/2405.01470
+  - title: Zheng et al. (2023). LMSYS-Chat-1M — A Large-Scale Real-World LLM Conversation Dataset
+    url: https://arxiv.org/abs/2309.11998
+  - title: Wang et al. (2022). Self-Instruct — Aligning Language Models with Self-Generated Instructions
+    url: https://arxiv.org/abs/2212.10560
+  - title: Xu et al. (2023). WizardLM — Empowering Large Language Models to Follow Complex Instructions (Evol-Instruct)
+    url: https://arxiv.org/abs/2304.12244
+  - title: Ge et al. (2024). Scaling Synthetic Data Creation with 1,000,000,000 Personas (Persona Hub)
+    url: https://arxiv.org/abs/2406.20094
+  - title: Persona Hub — code, prompt templates and released personas
+    url: https://github.com/tencent-ailab/persona-hub
+  - title: Xu et al. (2024). Magpie — Alignment Data Synthesis from Scratch by Prompting Aligned LLMs with Nothing
+    url: https://arxiv.org/abs/2406.08464
+  - title: Llama Team, Meta (2024). The Llama 3 Herd of Models (section 4.2, post-training data)
+    url: https://arxiv.org/abs/2407.21783
+  - title: Lambert et al. (2024). Tülu 3 — Pushing Frontiers in Open Language Model Post-Training
+    url: https://arxiv.org/abs/2411.15124
+  - title: Allal et al. (2025). SmolLM2 — When Smol Goes Big (SmolTalk)
+    url: https://arxiv.org/abs/2502.02737
+  - title: Djuhera et al. (2025). Fixing It in Post — A Comparative Study of LLM Post-Training Data Quality and Model Performance
+    url: https://arxiv.org/abs/2506.06522
+  - title: Feuer et al. (2025). WildChat-50m — A Deep Dive Into the Role of Synthetic Data in Post-Training
+    url: https://arxiv.org/abs/2501.18511
+  - title: Guha et al. (2025). OpenThoughts — Data Recipes for Reasoning Models
+    url: https://arxiv.org/abs/2506.04178
+practice:
+  recall:
+    - q: Where can SFT data come from, and what's the trade-off of each source?
+      type: concept
+      level: 1
+      a: |
+        **An SFT example is a prompt plus an answer; sources differ in where each half comes from.**
+
+        - **Human-written:** best control over quality and style, but dollars per example and slow (InstructGPT: 40 contractors, about 13k prompts).
+        - **Real user conversations:** the prompts match real use, but personal data, licence terms, and answers only as good as the logging model.
+        - **Synthetic:** cheap and scales (Magpie: about $1.1 per 1,000), but prompts repeat and answers copy the generator's mistakes.
+        - **Converted existing data** (your docs and tickets, templated datasets): cheap and correct, but short, narrow answers in the wrong style.
+
+        **In practice** you combine them: real prompts where you have them, generated prompts for the gaps, a teacher model for most answers with a check on each, and people for the small core.
+    - q: How much SFT data do you need?
+      type: concept
+      level: 1
+      a: |
+        **It depends on the skill.**
+        - **Style, format and general chat** level off early: Dong et al. found general ability appears with about 1,000 examples and then improves slowly; LIMA used 1,000.
+        - **Skills with right answers** (math, code, rule-based decisions) keep improving as you add data, as long as the answers are correct.
+
+        **So:** a few thousand high-quality examples for voice and format; tens of thousands or more for each hard skill, with checked answers. Measure your own curve: train on 1/4, 1/2 and all of the data and see whether each skill is still improving.
+    - q: You need 20k synthetic user prompts. How do you make them varied?
+      type: concept
+      level: 2
+      a: |
+        **Put the variety into the generation prompt, from a coverage plan.**
+        1. **List what to cover:** topics or intents (from clustering real prompts, or your product's feature list), personas of your real users, and details that make cases hard (old order, two problems in one message, a final-sale item).
+        2. **Fill a template** with one combination per call, and sample combinations so each topic gets its quota.
+        3. **Check the result:** near-duplicates, prompts per topic against the plan, length spread, and read a random 50.
+
+        **Why:** a model asked again and again for "a new instruction" produces the same few kinds. Persona Hub and Tülu 3 condition each prompt on a different persona for this reason. Alternatives: rewrite seed prompts to be harder (Evol-Instruct), or let an aligned model write the user turn (Magpie).
+    - q: What is rejection sampling for SFT data, and why use it instead of one teacher answer per prompt?
+      type: concept
+      level: 2
+      a: |
+        **What:** for each prompt, sample K answers, run a check on each (a known answer, unit tests, a rule, a reward model or judge), and keep only the ones that pass, or the best one.
+
+        **Why:** one answer per prompt trains on the generator's mistakes as if they were correct. With K samples, a prompt the model gets right 20% of the time gets at least one correct answer with probability 1 − 0.8¹⁶ ≈ 97% at K = 16.
+
+        **Catch:** prompts with a low pass rate still get dropped, so the kept set drifts toward easy prompts. Raise K for them, or route them to a stronger model or a person.
+    - q: How do you check synthetic answers when there's no single right answer?
+      type: scenario
+      level: 2
+      a: |
+        **Make as much of the answer checkable as you can, and judge the rest with a rubric.**
+        - **Checkable parts:** ask the teacher for a structured line you can compare with ground truth (a decision, a final answer, a JSON field), and check hard rules with code (forbidden promises, length, required links).
+        - **Open-ended parts** (tone, helpfulness): an LLM judge with a short rubric written from your style guide, giving a reason before the score.
+
+        **Before trusting the judge:** label 50–100 answers yourself and compare. If it passes answers you'd reject, tighten the rubric. Watch that it isn't simply preferring longer answers.
+    - q: When do you still pay for human-written data?
+      type: scenario
+      level: 2
+      a: |
+        **Where its quality or trust matters more than volume:**
+        - a small core that sets the voice and format (LIMA: 1,000 curated examples were enough for style);
+        - safety, refusals and escalations, where you need deliberate judgment;
+        - hard expert domains where no model can generate or check correct answers;
+        - **evaluation sets**, which must not come from the same generator as the training data.
+
+        **And** people write the style guide, gold examples, personas and rubrics that steer the synthetic generation.
+    - q: Can you train on real user conversations, such as your own product logs or a public chat dataset?
+      type: trap
+      level: 2
+      a: |
+        **Public sets:** check the licence and how it was collected. WildChat users opted in to collection, and its HF card lists ODC-BY. LMSYS-Chat-1M needs a signed agreement that forbids redistribution. ShareGPT was scraped, and Tülu 3 excluded it as "of questionable legal provenance".
+
+        **Your own logs:** your privacy policy and user consent must allow it, and you must remove personal data.
+
+        **And** the answers are only as good as the model that wrote them: keep the prompts, then regenerate or filter the answers.
+  grill:
+    - q: You need 50k SFT examples for a customer-support assistant in four weeks. Walk me through it.
+      type: scenario
+      level: 3
+      a: |
+        1. **Skills and eval:** list the intents and behaviours (refunds, delivery, account, escalation, out-of-scope refusals, tone). Set aside 300 real tickets from the most recent month as the eval set.
+        2. **Style guide + gold:** support leads write the style guide and about 30 gold answers.
+        3. **Prompts:** real tickets (consent checked, personal data removed), deduplicated and clustered; then generated prompts from intents × customer personas × hard details for rare intents. Check coverage against the intent list.
+        4. **Answers:** a teacher model whose licence allows it, given the style guide, the policy text and the gold examples, ending each answer with a decision tag. Sample 4–8 per prompt; keep answers whose decision matches the policy rules and which pass the rubric judge (checked against 100 human labels).
+        5. **People:** agents write a few hundred refusals and escalations.
+        6. **Gate:** record source, licence and generator per example; then clean and mix.
+    - q: Your Magpie-style synthetic chat data made the model's chat scores rise, but its math dropped. Why, and what do you do?
+      type: scenario
+      level: 3
+      a: |
+        **Why:** an unseeded generator mostly writes everyday chat prompts; math is a small share, and its math answers aren't checked. Magpie's authors reported exactly this: GSM8K 47.9 vs 71.7 for the official Llama-3-8B-Instruct.
+
+        **Fix:** add a set per weak skill, built with a check: math problems with checked final answers (rejection sampling), code with unit tests. That's how Tülu 3 and SmolTalk combine a general chat set with persona math, code and constraint sets. Then re-check each skill's eval.
+    - q: Self-Instruct's data was only 54% fully valid, yet it improved GPT-3 by 33 points. Does data quality not matter?
+      type: why
+      level: 3
+      a: |
+        **It matters, but less for what SFT mostly teaches.** Self-Instruct's instructions were valid 92% of the time; mainly the outputs were wrong (58% correct). A model that couldn't follow instructions at all learned the *format* of following them from noisy examples, and format is the easy, high-value part.
+
+        **Where errors hurt:** skills with a right answer (math, code, facts, policy decisions). There the model learns the mistakes too, which is why modern recipes check answers before keeping them.
+    - q: Should you always use the strongest available model as the teacher for synthetic answers?
+      type: trap
+      level: 3
+      a: |
+        **Not necessarily.** OpenThoughts found QwQ-32B a better teacher than DeepSeek-R1 for reasoning data, although R1 scores higher. WildChat-50m found the choice of generating model has strong and unpredictable effects on the student.
+
+        **Possible reasons:** a teacher's style, length and consistency matter for imitation, not just its accuracy.
+
+        **So** try 2–3 candidate teachers on a small subset, train, and pick on your eval. Check each teacher's licence too.
+    - q: A teammate wants to add Alpaca, ShareGPT and Persona Hub's released personas to the data for your company's model. What do you say?
+      type: trap
+      level: 2
+      a: |
+        **No, for a commercial model.**
+        - Alpaca's data is CC BY-NC 4.0 (non-commercial), and was generated with OpenAI's model under terms that restrict building competing models.
+        - ShareGPT was scraped from users' shared ChatGPT conversations; Tülu 3 dropped it as "of questionable legal provenance".
+        - Persona Hub's released personas are CC BY-NC-SA 4.0, for research.
+
+        **Instead:** write your own personas from your real customers, use sets with clear licences (OASST1, Dolly 15k with its share-alike terms, WildChat under ODC-BY), and generate with a model whose licence allows training on its outputs.
+  runit:
+    - prompt: 'You build SFT data by rejection sampling: 16 answers per prompt, keep the prompt if at least one answer passes the check. 60% of prompts are easy (pass rate 0.6), 30% medium (0.2), 10% hard (0.02). What fraction of prompts gets at least one correct answer? (3 decimals)'
+      code: |
+        import numpy as np
+
+        def coverage(p, K):
+            """Chance that at least one of K samples is correct, if each is correct with probability p."""
+            return 1 - (1 - p) ** K
+
+        for p in (0.5, 0.2, 0.05):
+            print(f"pass rate {p:.2f}:", {K: round(coverage(p, K), 3) for K in (1, 4, 16, 64)})
+
+        # Prompts differ in difficulty: 60% easy (p=0.6), 30% medium (p=0.2), 10% hard (p=0.02)
+        shares = np.array([0.6, 0.3, 0.1]); p = np.array([0.6, 0.2, 0.02])
+        print(round(float(np.sum(shares * coverage(p, 16))), 3))
+      answer: 0.919
+      tolerance: 0.002
+      explain: 'Easy prompts are almost always kept (1 − 0.4¹⁶ ≈ 1.000), medium ones 97.2% of the time, hard ones only 27.6%. So 92% of prompts survive, but the hard tenth mostly disappears: the kept set is easier than the prompt set. Raise K for hard prompts, or send them to a stronger model or a person.'
+    - prompt: 'You want 10,000 finished support examples. 70% of generated prompts survive deduplication and your variety checks. You sample K = 4 answers per prompt, and one answer passes the check 35% of the time. How many prompts must you generate?'
+      code: |
+        import math
+
+        target = 10_000      # finished examples you want
+        survive = 0.70       # share of generated prompts kept after dedup and variety checks
+        K, p = 4, 0.35       # answers sampled per prompt, pass rate of one answer
+
+        kept_per_prompt = 1 - (1 - p) ** K          # chance a surviving prompt gets >= 1 passing answer
+        prompts = math.ceil(target / (survive * kept_per_prompt))
+        answers = math.ceil(prompts * survive) * K  # teacher calls for answers
+        print(f"a surviving prompt keeps an answer {kept_per_prompt:.1%} of the time")
+        print(f"generate {prompts:,} prompts -> {answers:,} sampled answers")
+        print(prompts)
+      answer: 17390
+      tolerance: 0.001
+      explain: 'Each surviving prompt gets at least one passing answer 82.1% of the time (1 − 0.65⁴), so you need 10,000 / (0.70 × 0.821) ≈ 17,390 generated prompts and about 48,700 sampled answers. Most of the cost is the answers, which is why raising the pass rate (a better generation prompt, grounding the teacher in your docs) saves more than raising K.'
+  breakit:
+    - title: The open model that couldn't be used commercially
+      symptoms: 'March 2023: Databricks releases Dolly 1.0, fine-tuned on the Stanford Alpaca data. Companies want to use it in products, but it can''t be licensed for commercial use.'
+      postmortem: 'The Alpaca data was generated with OpenAI''s text-davinci-003 and released as CC BY-NC 4.0 ("allowing only non-commercial use"); OpenAI''s terms also restrict using outputs to build competing models. Anything trained on it inherited the problem. Fix: Databricks had more than 5,000 employees write 15,000 prompt-response pairs (Dolly 15k), released as CC BY-SA 3.0, and retrained (Dolly 2.0). Lesson: check every dataset''s licence and its generator''s terms before it enters the mix, and record where each example came from.'
+  explain:
+    prompt: Explain how you'd build an SFT dataset, in under a minute.
+    script: |
+      I start from the skills the model needs, and I set aside a few hundred real prompts as the eval set before generating anything. Style and format need only about a thousand good examples; skills with right answers keep improving with more data. I write a style guide and a few gold answers, because the same document steers the human writers, the teacher model and the judge.
+
+      For prompts, I use real user prompts where I'm allowed to, and fill the gaps by generating from a coverage plan: topics times personas times hard details, put into a template. Asking a model for "a new prompt" over and over gives the same few kinds. For answers, people write the small core, like refusals and escalations, and a teacher model writes the bulk, grounded in our docs. I make the answers checkable, for example with a decision line I can compare with the policy, sample several per prompt and keep the ones that pass. For open-ended answers I use a rubric judge, after checking it against my own labels. And every dataset passes a licence check, with its source recorded per example.
+changelog:
+  - date: 2026-12-08
+    summary: 'Restructured into the order you build a dataset, with a worked support-assistant example, a prompt-builder you can edit and a verifier exercise. Method surveys and open-recipe mixes moved to a reference section. "How much data" moved here from the cleaning page.'
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+import CodeRunner from '../../../../components/CodeRunner';
+import Exercise from '../../../../components/Exercise';
+import promptBuilderCode from '../../../../snippets/sft-data/prompt_builder.py?raw';
+import verifierStarter from '../../../../snippets/sft-data/verifier_starter.py?raw';
+import verifierSolution from '../../../../snippets/sft-data/verifier_solution.py?raw';
+
+## Before you start
+
+<Refresher title="What an SFT example is">
+An SFT example is a **prompt** (one or more user turns, maybe a system message) and an **answer** (the assistant turn). It is formatted with the model's chat template, and the loss is computed only on the answer tokens. See [SFT mechanics](/fine-tuning/sft/sft-mechanics/).
+</Refresher>
+
+<Refresher title="What SFT mostly teaches">
+SFT mostly teaches format and style; LIMA showed 1,000 good examples can be enough for that. Self-Instruct and Alpaca showed a strong model can generate instruction data for a weaker one. See [instruction tuning](/fine-tuning/sft/instruction-tuning/).
+</Refresher>
+
+<Refresher title="Training on a teacher's outputs">
+SFT on a stronger model's generated answers is **sequence-level distillation**. It works through an API and with any tokenizer, but the student copies the teacher's errors, and the teacher's terms of use apply. See [knowledge distillation](/fine-tuning/sft/knowledge-distillation/#type-2-sequence-level-distillation).
+</Refresher>
+
+## The problem
+
+You've decided to fine-tune. Now you need thousands of (prompt, answer) pairs that:
+
+- **cover** what users will really ask, including the rare and hard cases;
+- have **correct** answers, in **your** style;
+- come under a **licence** you can ship.
+
+Writing them all by hand is slow and expensive: InstructGPT needed 40 hired contractors for about 13k prompts. Having a model write them is cheap (Magpie: about **\$1.1 per 1,000 examples**), but a model left to itself repeats the same few kinds of prompt and writes wrong answers with full confidence.
+
+**Running example.** This page builds the data for one assistant from start to finish: **a support assistant for an online shop**. It answers questions about orders, refunds, delivery and accounts, follows the shop's refund policy, hands big or unusual cases to a person, and politely declines anything off-topic. Every step below shows what you'd do for it.
+
+## The idea
+
+**Work in a fixed order, and put a check after every step that uses a model.**
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Building an SFT dataset. Plan first (skills, eval prompts, how much, what good looks like); then prompts, made varied by a coverage plan; then answers, kept only if they pass a check; then a licence gate. Cleaning and mixing come on the next page."
+	chart={`flowchart LR
+  A["1. skills list<br/>+ eval prompts set aside"] --> B["2. how much<br/>per skill"]
+  B --> C["3. style guide<br/>+ gold examples"]
+  C --> D["4. prompts<br/>real → generated from<br/>a coverage plan → variety check"]
+  D --> E["5. answers<br/>people: core · teacher: bulk<br/>→ check, keep passing"]
+  E --> F["6. licence and<br/>provenance gate"]
+  F --> G["cleaning and mixing<br/>(next page)"]`}
+/>
+</Redraw>
+
+Two problems come up with every model-generated dataset, and each has its own fix:
+
+- **Generated prompts collapse into a few repeated types.** The fix is a **coverage plan**: you decide what to cover and put it into the generation prompt (step 4).
+- **Generated answers copy the model's mistakes.** The fix is a **check**: sample several answers and keep only the ones that pass (step 5).
+
+## Step 1: List the skills, and set aside the eval prompts
+
+**Write down what the model must do, and how you'll know it does it.** This list decides every later choice: where each skill's data comes from, how much you need, and how you'll check it.
+
+For the support assistant:
+
+| Skill | Example prompt | Where the data will come from | How an answer is checked |
+|---|---|---|---|
+| Refunds and returns | "My blender stopped working after 2 weeks, can I return it?" | real tickets + generated rare cases | the decision must match the policy rules |
+| Delivery problems | "Tracking says delivered but nothing came" | real tickets | rubric judge |
+| Account and payment | "I was charged twice" | real tickets | rubric judge |
+| Escalation | an order over \$500, a legal threat | people write them | human review |
+| Off-topic requests | "Write my essay for me" | people + generated variants | must decline politely: rubric judge |
+| Tone | every answer | style guide | rubric judge |
+
+**Then set aside the eval prompts, before you generate anything.** Take 200–300 real prompts, ideally from the most recent weeks (train on older tickets, test on newer ones), and never use them or near-copies of them for training. Two reasons:
+
+- Every later choice (which teacher, which check, which mix) is decided by evaluating. Without an eval set you're guessing.
+- If the eval set came from the same generator and templates as the training data, it can't show you what that generator misses.
+
+## Step 2: Decide how much data each skill needs
+
+**Style needs little data; skills with right answers need a lot.** Dong et al. (2023) fine-tuned LLaMA models on math, code and general chat data, from 1/256 of each dataset up to all of it:
+
+- **General chat and instruction following** "emerges with only around 1k data samples" and then improves slowly.
+- **Math and code** "consistently improve with increasing data amount".
+
+The same pattern shows up in the recipes: LIMA taught style with 1,000 examples, while Tülu 3 used 939k to cover many skills, and its scores kept improving with more data, most of all on math.
+
+| Goal | Typical size | Why |
+|---|---|---|
+| Voice, format, refusal style | 1k–10k | style is learned fast |
+| One narrow task (extraction, SQL, a policy) | 1k–50k | depends on how varied the inputs are |
+| A hard skill (math, code, tools) | 50k–500k+, checked | keeps improving with more data |
+| A general assistant | 300k–1M mix | many skills at once |
+
+These are typical ranges from published recipes, not rules. For the support assistant, a few thousand examples carry the tone, and most of the budget goes to the refund decisions, which have right and wrong answers. Measure your own curve later: train on 1/4, 1/2 and all of the data, and see which skills are still improving.
+
+## Step 3: Write down what a good answer looks like
+
+**Write a one-page style guide and a handful of gold examples before anyone, person or model, writes answers.** The same document is used three times:
+
+1. by the **people** who write the core examples;
+2. inside the **teacher model's prompt**, so its answers come out in your style;
+3. inside the **judge's rubric**, so the check measures what you actually want.
+
+A style guide for the support assistant:
+
+```text
+SUPPORT ASSISTANT: STYLE GUIDE
+- Answer in 2–5 sentences. Plain words. No exclamation marks except "Thanks!".
+- First sentence: acknowledge the problem. Then: what happens next, concretely.
+- Follow the refund policy exactly. Never promise anything the policy doesn't say
+  (no "guarantee", no delivery dates you can't see).
+- Orders over $500, legal threats, or anything about safety: hand over to a person.
+- Off-topic requests: one polite sentence saying what you can help with.
+- Never ask for a full card number or password.
+```
+
+Then write 5–30 **gold examples**: real prompts with the answer you'd want, checked by the people who own the policy. Labs do the same at scale: InstructGPT's contractors worked from written labelling instructions, and were hired after a screening test.
+
+## Step 4: Get the prompts
+
+### 4a. Start from real prompts
+
+**The best prompts are the ones your users actually send.** They have the real mix of topics, the messiness and the half-explained problems that a model inventing prompts won't think of. In Magpie's comparison of public datasets, WildChat (made of real user prompts) gave the best model of all the public sets, ahead of ShareGPT and Evol-Instruct.
+
+For the support assistant, that's your ticket and chat history. Turning it into prompts:
+
+1. **Check you're allowed to.** Your privacy policy and user consent must cover training on it.
+2. **Remove personal data.** Names, emails, addresses, order numbers, card fragments. Use a detector (for example Microsoft Presidio) and spot-check by hand; replace the values with realistic fake ones so the prompts still read naturally.
+3. **Keep the prompts; treat the old answers as drafts.** The answers in your logs were written by last year's agents or model, so you'll regenerate or check them in step 5.
+4. **Remove duplicates, then cluster.** Embed the prompts and cluster them. Label each cluster with an intent; that gives you the **real topic distribution**, and shows which intents are rare.
+
+**No logs of your own?** Public sets of real prompts exist, but check how they were collected: WildChat users opted in, and its HF card lists ODC-BY; LMSYS-Chat-1M needs a signed agreement that forbids redistribution; ShareGPT was scraped, and Tülu 3 excluded it as "of questionable legal provenance".
+
+### 4b. Fill the gaps by generating from a coverage plan
+
+**Real logs over-represent the common intents and miss the rare and hard ones.** "Where is my order?" might be 40% of tickets; "two orders, one damaged, paid with a gift card" almost never appears. That's where generated prompts help, but only if you tell the model what to write.
+
+**Why "write a new customer message" doesn't work:** ask a model that 10,000 times and you get the same few kinds of message, because the only thing that changes between calls is sampling randomness. **The variety has to come from you**, in the form of lists you fill into the prompt:
+
+1. **Topics (intents).** From your cluster labels in 4a, plus any product feature with no tickets yet.
+2. **Personas.** Short descriptions of your real kinds of customer: "a small-business owner ordering in bulk", "a non-native speaker who writes short sentences". Write 20–50 from your own customers. A persona changes the vocabulary, the detail and the mood of the message. (Persona Hub released ready-made personas, but under CC BY-NC-SA, for research use.)
+3. **Hard details.** The things that make a case tricky: an old order, a final-sale item, two problems in one message, a gift-card payment.
+4. **A template** that combines one item from each list, and asks for a single user message, not an answer.
+
+Then sample combinations so every topic gets its share, skip combinations that make no sense, and generate with a fairly high temperature (about 0.8–1.0).
+
+**Try it.** Edit the lists or the template and press **Run** (the first run downloads Python, about 10 seconds). Nothing here calls a model: it builds the prompts you would send to one.
+
+<CodeRunner client:visible code={promptBuilderCode} title="prompt_builder.py" />
+
+Five items in each of three lists already give 125 different generation prompts; 30 personas × 15 intents × 10 details give 4,500. A fixed instruction gives one.
+
+**What comes back** (illustrative examples written for this page, not real model output):
+
+> **Good:** "Customer message: hi, I order 2 things on 3 March, the lamp come broken and the other box never arrive. I paid with gift card. what I do now?"
+>
+> **Good:** "Customer message: Our office ordered 40 chairs last month and 6 of them have the same cracked leg. Do I need to send them back one by one or can you collect them?"
+>
+> **Bad:** "Customer message: Dear Customer Support Team, I am writing to inquire about the status of my recent order and to request assistance regarding a potential refund."
+
+The bad one is the generic, over-polite message a model writes when the persona and details are ignored. If most outputs look like it, make the persona and detail lines more specific, or put them first in the prompt.
+
+**Evidence that this works.** Persona Hub (2024) built about 1 billion personas from web text and generated 1.07M math problems by putting one persona into each prompt ("Create a math problem related to the following persona: …"). Qwen2-7B fine-tuned on them scored 64.9% on MATH. Tülu 3 used about 250,000 of these personas for 30% of its SFT mix: math, coding and instruction-following sets.
+
+### 4c. Check the variety before you generate any answers
+
+**Answers cost far more than prompts, so check the prompts first.**
+
+- **Near-duplicates:** what share of the prompts are near-copies of each other? (How to measure it, with MinHash and embeddings, is on the [next page](/fine-tuning/data/sft-data-quality-and-mixing/).)
+- **Coverage:** count prompts per intent and per persona against your plan. Any intent with almost nothing?
+- **Length and style spread:** are they all the same length? All formal?
+- **Read 50 at random.** It's the fastest way to see a template problem, such as every message starting "Hi, I hope you're well".
+
+## Step 5: Get the answers
+
+Answers come from two places: **people** for the small core, and a **teacher model** for the bulk. In both cases, **something checks each answer before it's kept**.
+
+### 5a. People write the core
+
+**Pay people for the answers where judgment matters more than volume.** For the support assistant:
+
+- the **gold examples** from step 3, which set the style;
+- **escalations and refusals**, where a wrong call is costly;
+- **hard cases** the teacher model gets wrong even with the policy in front of it;
+- the **eval set's reference answers**.
+
+How to get good human answers:
+
+- **Give writers the style guide and the gold examples**, and a short test before they start.
+- **Review a sample.** Have a second person review about 10% of the answers; if they disagree often, the guide is unclear.
+
+**It costs real money.** As an illustration: if a skilled writer takes 20 minutes per answer at \$30 an hour, that's \$10 an example, or \$5,000 for 500 escalation and refusal examples. The rates are assumptions; the point is that people write hundreds of examples, not hundreds of thousands. Tülu 3's 939k-example mix has only about 1.8% written by people for the purpose.
+
+### 5b. A teacher model writes the bulk
+
+**Give the teacher everything a new human agent would get:** the style guide, the policy text, and a few gold examples. Answers grounded in your own documents are far more often right than answers from the model's general knowledge.
+
+A teacher prompt for the support assistant:
+
+```text
+You are the support assistant for an online shop. Follow the style guide and the
+refund policy exactly.
+
+STYLE GUIDE
+<the guide from step 3>
+
+REFUND POLICY
+- Orders over $500: hand over to a person.
+- Damaged items: always refundable.
+- Otherwise: refundable within 30 days of delivery, except final-sale items.
+
+ORDER FACTS
+<delivered N days ago, final sale yes/no, damaged yes/no, value $X>
+
+EXAMPLES
+<3 gold examples>
+
+Write your reply to the customer. Then, on a new last line, write exactly one of:
+DECISION: refund | DECISION: no_refund | DECISION: escalate | DECISION: none
+```
+
+**The last line is there for the check, not for the customer.** It makes the answer's decision machine-readable, so a program can compare it with what the policy says. You remove that line before the example goes into the training set.
+
+**Generating several answers per prompt** with vLLM (offline, on your own GPUs):
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(model=TEACHER)                              # a model whose licence allows training on its outputs
+params = SamplingParams(n=4, temperature=0.8, max_tokens=500)   # n = K answers per prompt
+chats = [[{"role": "system", "content": teacher_prompt(t)},
+          {"role": "user", "content": t["message"]}] for t in tickets]
+outputs = llm.chat(chats, params)
+answers = [[c.text for c in out.outputs] for out in outputs]   # K answers for each ticket
+```
+
+With a hosted API, the same loop goes through the provider's batch endpoint, which is usually cheaper than live calls.
+
+**Which teacher?** Check its licence first: some providers' terms forbid using outputs to build competing models (more on the [distillation page](/fine-tuning/sft/knowledge-distillation/#why-it-works-and-its-limits)). Then **try two or three on a small subset**, train, and compare on your eval set. The strongest model isn't always the best teacher: OpenThoughts found QwQ-32B a better teacher than DeepSeek-R1 for reasoning data, although R1 scores higher, and WildChat-50m found the choice of teacher had "strong and unpredictable effects" on the student.
+
+### 5c. Keep only answers that pass a check
+
+**Sample K answers per prompt, run a check on each, and keep the ones that pass.** This is **rejection sampling**, the core of most modern data pipelines. Without it, every mistake the teacher makes becomes a training target: in Self-Instruct, only 58% of the generated answers were correct.
+
+**First, decide what the check is.** The more of an answer a program can check, the better:
+
+| Kind of answer | Check | Example |
+|---|---|---|
+| A decision from rules | compare with the rule's output | refund decision vs the policy |
+| A final answer | compare with the known answer | math, extraction, SQL results |
+| Code | run the tests | unit tests in a sandbox |
+| A format or constraint | check with code | "exactly 3 bullets", valid JSON, no forbidden phrases |
+| Open-ended text | a rubric judge (LLM or reward model) | tone, helpfulness, clarity |
+
+**Then write the check.** Below, a teacher model has answered three tickets, several times each. Write `passes(ticket, answer)` so that it keeps only answers that end with a decision line, make the decision the policy requires, and make no forbidden promise. Press **Run** until the tests pass.
+
+<Exercise
+	client:visible
+	title="Write the answer check"
+	starter={verifierStarter}
+	solution={verifierSolution}
+	hints={[
+		'Split the answer into lines and keep those that start with `DECISION:` (ignore case). If there are none, the answer can\'t be checked, so reject it.',
+		'Take the text after the colon of the **last** decision line, strip it, lowercase it, and compare it with `policy_decision(ticket)`.',
+		'For the promises: lowercase the whole answer and reject it if `any(p in text for p in FORBIDDEN)`.',
+	]}
+>
+	Three checks, three reasons to reject an answer: no decision line, the wrong decision for this order, or a forbidden promise. Notice which wrong answers **sound** perfectly helpful: the one-off refund on ticket B, and the instant refund on the \$700 order in ticket C.
+</Exercise>
+
+**How many answers per prompt?** A prompt where one answer passes with probability $p$ gets at least one passing answer with probability:
+
+$$
+P(\text{at least one correct})=1-(1-p)^K
+$$
+
+| Pass rate $p$ | $K=1$ | $K=4$ | $K=16$ | $K=64$ |
+|---|---|---|---|---|
+| 0.5 | 0.500 | 0.938 | 1.000 | 1.000 |
+| 0.2 | 0.200 | 0.590 | 0.972 | 1.000 |
+| 0.05 | 0.050 | 0.185 | 0.560 | 0.962 |
+
+**Watch the hard prompts.** If 10% of your prompts have a pass rate of 0.02, K = 16 keeps only 28% of them, and the dataset drifts toward easy cases without anyone noticing. Log which prompts got no passing answer; raise K for them, give the teacher more context, or send them to a person.
+
+**For open-ended answers, use a rubric judge, and check the judge first.** A judge prompt built from the style guide:
+
+```text
+Rate the support reply below against the rubric. Give one sentence of reasoning, then a score.
+1. Acknowledges the customer's problem in the first sentence.
+2. Says concretely what happens next.
+3. 2–5 sentences, plain words, no promises outside the policy.
+4. Hands over to a person when the policy says so.
+Score 1–5 (5 = meets all four). Output: REASON: ... SCORE: n
+```
+
+Keep answers scoring 4 or 5. **Before trusting it, label 50–100 answers yourself** and compare with the judge's scores. If it passes answers you'd reject, make the rubric more specific. LLM judges also tend to prefer longer answers; how to catch that is on the [next page](/fine-tuning/data/sft-data-quality-and-mixing/).
+
+**Evidence from the large recipes.**
+- Llama 3 sampled **10–30 answers** per prompt from its latest model and let a reward model pick the best.
+- For code, Llama 3 had the model write unit tests and ran them in a sandbox, fixing failed solutions from the error message: about **2.7M** code examples.
+- SmolTalk's constraint set generated 550k answers to prompts with checkable constraints and kept 56.3k that passed.
+- Generating with **the model you're training** and keeping its verified answers (STaR, rejection-sampling fine-tuning) also reduces [exposure bias](/post-training/failure-modes/exposure-bias-and-repetition/), because the model trains on its own outputs.
+
+<Checkpoint q="Why does rejection sampling with a check give better SFT data than one answer from a stronger teacher, and what does it quietly bias?">
+It keeps only answers that pass a real check (the policy decision, tests, a known answer), so the training targets are correct, not just fluent. Several samples per prompt also give hard prompts a chance to get a correct answer.
+
+The bias: prompts with very low pass rates rarely get a passing answer and drop out, so the dataset drifts toward easy prompts unless you raise K for them or route them elsewhere.
+</Checkpoint>
+
+## Step 6: The licence and provenance gate
+
+**Check the licence of every dataset, and the terms of every model that generated data, before it enters the mix.** Removing a dataset after training means retraining.
+
+| Dataset or source | Licence or terms | Commercial use? |
+|---|---|---|
+| Alpaca | CC BY-NC 4.0 | **no** |
+| Persona Hub's released personas | CC BY-NC-SA 4.0 | **no** |
+| Dolly 15k | CC BY-SA 3.0 | yes; share-alike conditions apply |
+| OASST1 | Apache 2.0 | yes |
+| WildChat | ODC-BY (HF card) | yes, with attribution |
+| LMSYS-Chat-1M | custom agreement; no redistribution | read the agreement |
+| ShareGPT | none; scraped | avoid |
+| Output of a closed model | the provider's terms | check: some forbid building competing models |
+
+**The Dolly story shows why.** Dolly 1.0 was trained on Alpaca's data, which is non-commercial and was generated with OpenAI's model, so it couldn't be used commercially. To fix that, Databricks had more than 5,000 employees write Dolly 15k.
+
+**Store a provenance record with every example:** its source, its licence, the model that generated it (if any) and the checks it passed. Then dropping a dataset later is a filter, not an investigation.
+
+## Putting it together: the support-assistant dataset
+
+A plan for the whole dataset. The sizes are a plan for this example, not measured results.
+
+| Part | Prompts from | Answers from | Check | Planned size |
+|---|---|---|---|---|
+| Common intents | real tickets, cleaned and clustered | teacher, grounded in the policy | decision line + rubric judge | 20k |
+| Rare and hard cases | generated: intents × personas × details | teacher, K = 8 | decision line + rubric judge | 6k |
+| Escalations | real + generated | people | review by a second person | 400 |
+| Off-topic requests | generated variants of real ones | people write 100, teacher the rest | rubric judge | 2k |
+| Style core | real tickets | people (gold) | owner review | 300 |
+| Eval set (never trained on) | newest real tickets | people | — | 300 |
+
+The whole build in code: sample K answers, keep the passing ones, strip the decision line, and record where each example came from. `generate` calls your teacher (vLLM or an API) and `passes` is your check:
+
+```python
+import random
+
+def build_sft_data(tickets, generate, passes, k=8, source="support-gen-v1", licence="internal"):
+    """Keep one checked answer per ticket; record provenance; return the tickets nobody solved."""
+    kept, unsolved = [], []
+    for t in tickets:
+        answers = generate(t, n=k, temperature=0.8)          # K samples per prompt
+        good = [a for a in answers if passes(t, a)]          # decision, promises, judge...
+        if not good:
+            unsolved.append(t)                               # hard cases: more context, or a person
+            continue
+        reply = random.choice(good)
+        reply = "\n".join(l for l in reply.splitlines() if not l.upper().startswith("DECISION:"))
+        kept.append({
+            "messages": [{"role": "user", "content": t["message"]},
+                         {"role": "assistant", "content": reply.strip()}],
+            "source": source, "licence": licence,            # provenance travels with the example
+            "generator": TEACHER, "pass_rate": len(good) / k,
+        })
+    print(f"kept {len(kept)}, unsolved {len(unsolved)} ({len(unsolved) / len(tickets):.0%})")
+    return kept, unsolved
+```
+
+The stored `pass_rate` doubles as a difficulty label when you mix later. The output is in the `messages` format that TRL's `SFTTrainer` reads (see [SFT mechanics](/fine-tuning/sft/sft-mechanics/)). Next comes deduplication, decontamination against the eval set, filtering and mixing: the [next page](/fine-tuning/data/sft-data-quality-and-mixing/).
+
+## Decide
+
+<DecisionTree
+	title="Where should your SFT data come from?"
+	start="logs"
+	nodes={[
+		{ id: 'logs', q: 'Do you have real prompts from your users (product logs, tickets) that you are allowed to train on?', options: [{ label: 'Yes', next: 'check' }, { label: 'No', next: 'check2' }] },
+		{ id: 'check', q: 'Can a program or a known answer check whether a response is correct (a rule, math, code, format constraints)?', options: [{ label: 'Yes', result: 'logs-verify' }, { label: 'No, open-ended answers', result: 'logs-judge' }] },
+		{ id: 'check2', q: 'Can a program or a known answer check whether a response is correct?', options: [{ label: 'Yes', result: 'synth-verify' }, { label: 'No, open-ended answers', next: 'expert' }] },
+		{ id: 'expert', q: 'Does a correct answer need expert knowledge that no available model reliably has?', options: [{ label: 'Yes', result: 'human' }, { label: 'No', result: 'synth-judge' }] },
+	]}
+	results={[
+		{ id: 'logs-verify', title: 'Real prompts + rejection sampling with a check', body: 'Remove personal data, deduplicate and cluster your prompts, fill rare intents from a coverage plan, sample several answers per prompt and keep the ones that pass. Hold out the newest real prompts for evaluation.' },
+		{ id: 'logs-judge', title: 'Real prompts + regenerated answers, judged', body: "Keep the prompts, regenerate answers with a teacher whose licence allows it, grounded in your docs, and keep the ones a rubric judge (checked against your labels) passes. People write a few hundred gold examples for style and refusals." },
+		{ id: 'synth-verify', title: 'Generated prompts from a coverage plan + checked answers', body: 'Generate prompts from topics × personas × details (or a skill list), then rejection-sample answers against tests, rules or known answers. Watch for hard prompts dropping out.' },
+		{ id: 'human', title: 'A small human-written core, then expand', body: 'Pay experts for a few hundred to a few thousand examples and an eval set. Use them as gold examples and rubrics for generated data, and have experts spot-check it.' },
+		{ id: 'synth-judge', title: 'Generated prompts and answers, filtered by a judge', body: 'Prompts from a coverage plan, answers from a licensed teacher, filtered by a rubric judge or reward model. Add a separate, checked set for any skill with right answers (math, code), and read each skill\'s eval.' },
+	]}
+/>
+
+## Reference: other methods and what open recipes used
+
+This section is for looking things up. The steps above are what you'd do; these are the other methods you'll see named in papers and datasets.
+
+### Other ways to generate prompts
+
+| Method | How it works | When you'd use it | Evidence and catch |
+|---|---|---|---|
+| **Self-Instruct** (2022) | Start from 175 human-written seed tasks; show the model a few and ask for new ones; drop a new one if its word overlap (ROUGE-L) with any existing one is 0.7 or more | historical; the idea behind Alpaca | 52k instructions; only 58% of outputs correct (54% fully valid), yet +33 points over plain GPT-3, because SFT mostly teaches format |
+| **Evol-Instruct** (WizardLM, 2023) | Ask a model to rewrite seed prompts harder (add constraints, deepen, concretize, add reasoning steps, complicate the input) or broader (a related, rarer topic); discard failed rewrites | you have seed prompts that are too easy | 13B on 70k examples: AlpacaEval 75.3 vs 70.4 (Vicuna, real ShareGPT chats) and 33.3 (Alpaca) |
+| **Magpie** (2024) | Give an aligned chat model only the start of the user turn of its chat template; it writes a plausible user message, which you then answer | lots of general chat prompts with no seeds | Llama-3-8B on 300k filtered: AlpacaEval 2 (LC) 25.1, above every public set compared (WildChat 14.6); but math dropped (GSM8K 47.9 vs 71.7 for the official instruct model) |
+| **Taxonomy-driven** | List the skills or topics you need and generate prompts for each | any targeted set | what the coverage plan in step 4b does |
+
+**Converted data.** You can also turn existing data into pairs: public NLP datasets wrapped in instruction templates (FLAN; Tülu 3 still includes 89,982 FLAN v2 examples), or your own material, such as documentation turned into Q&A pairs, or code with its tests. The answers are correct, but templated answers are short ("positive", one sentence), which is the wrong style for an assistant. Use them as one part of a mix, or rewrite the answers into full replies. To put many new facts into the model, see the [knowledge recipe](/fine-tuning/sft/continued-pretraining/#teaching-the-model-your-facts).
+
+### What open recipes used
+
+**Tülu 3 (2024), 939,344 prompts:**
+
+| Group | Share | Examples |
+|---|---|---|
+| Written by people for the purpose | 1.8% | No Robots, OpenAssistant, identity answers |
+| Real user prompts | 10.6% | WildChat GPT-4 subset |
+| Converted datasets | 11.2% | FLAN v2, SciRIFF, TableGPT |
+| **Persona-generated** | **30.3%** | math, grade-school math, algebra, Python, instruction following with checkable constraints |
+| Other generated math and code | 23.6% | Evol CodeAlpaca, NuminaMath-TIR, OpenMathInstruct 2 |
+| Safety | 11.8% | WildGuardMix, WildJailbreak, CoCoNot |
+| Multilingual | 10.6% | Aya |
+
+**Takeaway:** about 2% is written by people; over half is generated data aimed at specific skills; real prompts cover general chat.
+
+- **SmolTalk** (2025, for SmolLM2), about 1.1M examples: a general Magpie set (MagPie-Ultra, 431k, generated with Llama-3.1-405B) plus targeted sets: checked constraints, rewriting, summarization, math, code and function calling. The general set alone gave chat and instruction following but little math (GSM8K 19.9 vs 43.8 for the full mix).
+- **Llama 3** (2024): mostly model-generated. Human-written prompts with answers chosen by rejection sampling, plus generated data per skill. By example count: general English 52.7%, reasoning and tools 21.2%, code 14.9%, exam-like 8.1%, multilingual 3.0%, long context 0.1%.
+- **TuluTalk** ("Fixing It in Post", 2025) took the best-scoring parts of Tülu 3 and SmolTalk. It was 14% smaller than Tülu and 23% smaller than SmolTalk, and scored slightly better on average: choosing the right examples mattered more than adding more.
+
+**Skill-specific data** (reasoning traces, tool calls, code) needs its own pipelines: [reasoning and thinking modes](/post-training/capabilities/reasoning-and-thinking-modes/), [tool use](/post-training/capabilities/tool-use/) and [code and FIM](/post-training/capabilities/code-and-fim/).
+
+## The whole idea in seven lines
+
+1. **Plan first:** list the skills, and set aside real eval prompts (the newest ones) before generating anything.
+2. **How much:** style levels off around 1,000 examples; skills with right answers keep improving with more data.
+3. **Write a style guide and gold examples:** the same document steers the human writers, the teacher and the judge.
+4. **Prompts:** real ones first (consent, personal data removed); fill the gaps from a coverage plan of topics × personas × details; check variety before answering.
+5. **Answers:** people write the core (style, escalations, refusals, hard cases); a teacher grounded in your docs writes the bulk.
+6. **Check every generated answer:** make it checkable (decision line, known answer, tests), sample K and keep the passing ones; use a rubric judge, checked against your labels, for the rest.
+7. **Licence gate:** check every dataset and generator's terms, and store each example's source.

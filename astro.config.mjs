@@ -46,8 +46,11 @@ export default defineConfig({
 		'/fine-tuning/objectives/chat-templates/': '/fine-tuning/sft/sft-mechanics/',
 		'/fine-tuning/objectives/knowledge-distillation/': '/fine-tuning/sft/knowledge-distillation/',
 		'/fine-tuning/objectives/domain-adaptation/': '/fine-tuning/sft/continued-pretraining/',
-		'/pretraining/objectives/exposure-bias/': '/fine-tuning/failure-modes/exposure-bias-and-repetition/',
-		'/fine-tuning/sft/exposure-bias-and-repetition/': '/fine-tuning/failure-modes/exposure-bias-and-repetition/',
+		'/pretraining/objectives/exposure-bias/': '/post-training/failure-modes/exposure-bias-and-repetition/',
+		'/alignment/foundations/why-alignment/': '/alignment/foundations/rl-for-llms/',
+		'/alignment/foundations/why-learn-from-feedback/': '/alignment/foundations/rl-for-llms/',
+		'/fine-tuning/sft/exposure-bias-and-repetition/': '/post-training/failure-modes/exposure-bias-and-repetition/',
+		'/fine-tuning/failure-modes/exposure-bias-and-repetition/': '/post-training/failure-modes/exposure-bias-and-repetition/',
 		'/fine-tuning/foundations/full-fine-tuning/': '/fine-tuning/peft/peft-overview/',
 	},
 	markdown: {

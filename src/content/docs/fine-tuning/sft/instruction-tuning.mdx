@@ -7,7 +7,7 @@ sidebar:
   order: 1
 level: beginner
 prerequisites: [fine-tuning/foundations/post-training-pipeline, pretraining/objectives/causal-language-modeling]
-related: [fine-tuning/sft/sft-mechanics, fine-tuning/foundations/sft-vs-preference-and-rl, alignment/foundations/why-alignment]
+related: [fine-tuning/sft/sft-mechanics, fine-tuning/foundations/sft-vs-preference-and-rl, alignment/foundations/rl-for-llms]
 created: 2026-12-06
 last_reviewed: 2026-12-06
 review_interval_days: 7
@@ -18,15 +18,6 @@ key_formulas:
       - { s: 'x', m: 'the prompt (instruction, conversation so far)' }
       - { s: 'y', m: 'the demonstrated answer, written by a person or a stronger model' }
       - { s: '\pi_\theta', m: 'the model being trained' }
-  - label: Training vs generation (exposure bias)
-    tex: '\text{train: }\pi_\theta(y_t\mid x,\,y^{\text{demo}}_{<t})\qquad\text{generate: }\pi_\theta(y_t\mid x,\,\hat y_{<t})'
-    symbols:
-      - { s: 'y^{\text{demo}}_{<t}', m: 'the demonstration''s own previous tokens (always correct)' }
-      - { s: '\hat y_{<t}', m: 'the tokens the model itself generated (may contain mistakes)' }
-  - label: Compounding errors, worst case (no recovery)
-    tex: 'P(\text{no error in } n \text{ tokens})=(1-\varepsilon)^n'
-    symbols:
-      - { s: '\varepsilon', m: 'probability that one generated token goes wrong' }
 recall:
   answer: |
     A pretrained model continues text; it doesn't answer. **Instruction tuning (SFT)** trains it on (prompt, answer) demonstrations with the same next-token loss as pretraining, but only on the answer, in a fixed conversation format, as a short separate stage. That's why it isn't just "pretraining on pairs": the pairs would be a drop in trillions of tokens, the model would also learn to write questions, and without a format it never learns where a request ends or when to stop. (Labs do now add high-quality and instruction-like data at the end of pretraining, but SFT still follows.)
@@ -59,7 +50,6 @@ recall:
     - '"More SFT data is always better." Quality and diversity beat quantity.'
     - '"Instruction tuning only helps big models." That was FLAN''s 2021 multitask result, not modern chat SFT.'
     - 'Trusting a single LLM-judge number (Vicuna''s "90% of ChatGPT" was GPT-4 on 80 questions, called non-scientific by its authors).'
-    - 'Calling every long-output failure exposure bias: repetition loops are usually decoding or data.'
   redraw: 'A chain of six boxes: prompting a base model → one fine-tune per task → multitask instruction tuning → human demonstrations on real prompts → model-generated data → multi-turn chat. Under each box, its limit, with an arrow to the box that fixed it.'
 references:
   - title: Brown et al. (2020). Language Models are Few-Shot Learners (GPT-3)
@@ -178,15 +168,6 @@ practice:
         **Disagree, with context.** The claim comes from FLAN (2021): its multitask tuning hurt held-out tasks at 8B and below and helped only at 68B and 137B.
 
         **But** that was multitask tuning on academic datasets with whole task clusters held out. Modern chat SFT on diverse conversation data works well on 0.5–8B models; most small instruct models are trained exactly this way.
-    - q: Why isn't scheduled sampling used to fix exposure bias in LLMs?
-      type: trap
-      level: 3
-      a: |
-        **What it is.** During training, sometimes feed the model its own predicted token instead of the true one.
-
-        **Why not.** It needs sequential generation during training, breaking the single parallel forward pass, which is far too slow at trillion-token scale. It's also a statistically inconsistent objective (Huszár, 2015), and its gains didn't carry over to large models.
-
-        **What's used instead.** Training on the model's own outputs: rejection-sampling fine-tuning, on-policy distillation, RL.
     - q: A new open model claims "90% of ChatGPT quality" based on GPT-4 judging 80 questions. How much weight do you give that?
       type: trap
       level: 2
@@ -194,16 +175,6 @@ practice:
         **Little.** That was Vicuna's claim, and its authors called it a fun, non-scientific evaluation: 80 questions, one LLM judge, which struggled with math and code and favours certain styles.
 
         **What you'd want instead.** Many prompts from the real use case, several judges or human raters, position-swapped pairwise comparisons, and task metrics where answers can be checked.
-  runit:
-    - prompt: 'Each generated token goes wrong with probability ε = 0.002, and the model never recovers. What is the probability that a 1,000-token answer has no error? (3 decimals)'
-      code: |
-        eps = 0.002
-        for n in (10, 100, 500, 1000, 2000):
-            print(n, round((1 - eps) ** n, 3))
-        print(round((1 - eps) ** 1000, 3))
-      answer: 0.135
-      tolerance: 0.002
-      explain: '(0.998)^1000 ≈ e^−2 = 0.135. A tiny per-token error rate makes long error-free outputs unlikely if mistakes are never repaired: the intuition behind compounding errors. Real LLMs often recover, so this is the worst case.'
   breakit:
     - title: The assistant that writes the next question
       symptoms: 'A team fine-tuned on Q&A pairs formatted as plain "Q: ... A: ..." text with the loss on every token. The model answers, then writes "Q:" and a new question, and answers that too.'
@@ -215,6 +186,8 @@ practice:
 
       It started as multitask training on NLP datasets rewritten as instructions, like FLAN, then moved to real user prompts with human answers in InstructGPT, then to generated data and multi-turn chats. What it teaches is mostly format and style: LIMA got a strong assistant from a thousand examples. It doesn't reliably teach new facts, and training on facts the model doesn't know increases hallucination. And because it always trains on perfect text, the model never learns to recover from its own mistakes. That's exposure bias, and it's one reason preference tuning and RL come after SFT.
 changelog:
+  - date: 2026-12-10
+    summary: 'Exposure bias shortened to a summary: the full explanation (the mismatch, compounding errors, scheduled sampling) moved to post-training/failure-modes/exposure-bias-and-repetition, together with its formulas, practice question and Run-it.'
   - date: 2026-12-06
     summary: Rewritten as the concept page for SFT. History told as a chain of limits and fixes, why SFT isn't more pretraining, what SFT teaches, exposure bias in depth (moved from pretraining/objectives/exposure-bias). Mechanics moved to SFT mechanics.
     sections: []
@@ -429,63 +402,11 @@ That SFT mostly teaches format and style; the knowledge comes from pretraining (
 
 ## Exposure bias: training on perfect text, generating from your own
 
-SFT has one more built-in limit, and it comes from how every next-token prediction is trained.
+SFT has one more built-in limit. In training, each token is predicted after the **demonstration's** correct previous tokens (teacher forcing). In generation, it's predicted after the tokens the **model itself** wrote. After one early mistake, the model is in a situation it never trained on, and it can build the rest of the answer on that mistake. This gap is **exposure bias**.
 
-### The mismatch
+SFT makes it worse than pretraining: its demonstrations are curated, so the model never sees a mistake followed by a repair.
 
-In training, each position is predicted after the **demonstration's** previous tokens, which are always correct (teacher forcing). In generation there's no demonstration: each token is predicted after the tokens the **model itself** wrote.
-
-$$
-\text{train: }\pi_\theta(y_t\mid x,\,y^{\text{demo}}_{<t})\qquad\text{generate: }\pi_\theta(y_t\mid x,\,\hat y_{<t})
-$$
-
-As long as the model doesn't slip, the two look the same. After one mistake, it's in a situation it never trained on: continuing from a wrong step. This gap is **exposure bias**. Imitation learning calls the same effect **compounding errors**: a policy trained only on the expert's states drifts when it visits states the expert never did (Ross et al., 2011).
-
-<Mermaid
-	client:visible
-	caption="In training, every prediction is made after correct tokens. In generation, an early mistake becomes part of the input for everything after it."
-	chart={`flowchart TB
-    subgraph T["Training (teacher forcing)"]
-      direction LR
-      T1["12 × 4 ="] --> T2["predict '48'<br/>(after correct tokens)"] --> T3["next step reads '48'<br/>from the demo, whatever<br/>the model predicted"]
-    end
-    subgraph G["Generation"]
-      direction LR
-      G1["12 × 4 ="] --> G2["model writes '46'"] --> G3["next step reads '46'<br/>never seen a wrong step,<br/>builds on it"]
-    end
-    T ~~~ G
-    style G2 fill:#c0392b,color:#fff`}
-/>
-
-**Example.** In a math solution, the model writes "12 × 4 = 46" in step two. Every demonstration had correct steps, so it has never practised continuing from a wrong one. It doesn't notice and repair the mistake; it builds the rest of the solution on 46. Teacher-forced loss on the reference solution stays low, because there the model always sees "48".
-
-### Why errors can compound
-
-In the worst case the model never recovers. If each token goes wrong with probability $\varepsilon$, the chance of a long answer having no error at all is
-
-$$
-P(\text{no error in } n \text{ tokens})=(1-\varepsilon)^n
-$$
-
-With $\varepsilon = 0.002$, a 1,000-token answer is error-free only $0.998^{1000} \approx 13.5\%$ of the time. Long answers, such as reasoning chains and code, are where this bites.
-
-### Why SFT makes it worse
-
-SFT demonstrations are curated: correct, clean, with no mistakes and no recoveries. So the model sees even fewer "wrong prefix, then repair" situations than in pretraining, where web text at least contains some errors and corrections.
-
-### Why the obvious fix isn't used
-
-The textbook fix is **scheduled sampling** (Bengio et al., 2015): during training, sometimes feed the model its own predicted token instead of the true one, more often as training goes on. It isn't used for LLMs:
-
-- it needs sequential generation during training, which breaks the single parallel forward pass and is far too slow at trillion-token scale;
-- it's a statistically inconsistent objective (Huszár, 2015);
-- its gains didn't carry over to large models.
-
-What LLM training does instead is bring the model's **own** generations into training, scored by a verifier, a teacher or a reward model. That family of fixes (rejection-sampling fine-tuning, error-recovery data, on-policy distillation, RL) is covered in depth, together with how to diagnose exposure bias and how to tell it apart from repetition loops, in [fixing exposure bias and repetition](/fine-tuning/failure-modes/exposure-bias-and-repetition/).
-
-<Checkpoint q="What is exposure bias, why is SFT especially prone to it, and why isn't scheduled sampling used to fix it?">
-Training predicts each token after the demonstration's correct tokens; generation predicts after the model's own, so an early mistake puts it somewhere it never trained. SFT demonstrations are clean, so it never practises recovering. Scheduled sampling needs sequential generation during training (too slow at LLM scale), is statistically inconsistent, and didn't help large models; LLMs instead train on their own outputs (on-policy methods).
-</Checkpoint>
+Why it happens, why the textbook fix (scheduled sampling) isn't used for LLMs, how to tell it apart from repetition loops, and the fixes, which all train on the model's own outputs: [exposure bias and repetition](/post-training/failure-modes/exposure-bias-and-repetition/).
 
 ## The limits, and what comes next
 
@@ -505,6 +426,6 @@ The last two limits are why preference tuning and RL follow SFT: they give the m
 3. **The method evolved by fixing limits:** prompting → per-task fine-tuning → multitask instruction tuning (FLAN: held-out task clusters) → human demonstrations (InstructGPT) → generated data (Self-Instruct, Alpaca) → multi-turn chat (Vicuna, Tülu 3) → which needs chat templates.
 4. **SFT mostly teaches format and style** (LIMA: 1,000 examples); quality and diversity matter more than quantity.
 5. **New facts are learned slowly and raise hallucination** (Gekhman); put facts in retrieval.
-6. **Exposure bias:** trained on perfect prefixes, the model never practises recovering from its own mistakes; the fixes all train on the model's own outputs (see [fixing exposure bias and repetition](/fine-tuning/failure-modes/exposure-bias-and-repetition/)).
+6. **Exposure bias:** trained on perfect prefixes, the model never practises recovering from its own mistakes; the fixes all train on the model's own outputs (see [fixing exposure bias and repetition](/post-training/failure-modes/exposure-bias-and-repetition/)).
 
 Next: [SFT mechanics](/fine-tuning/sft/sft-mechanics/), one training step from a conversation to a gradient.

@@ -1,17 +1,26 @@
 ---
-title: 'When SFT Models Drift and Loop: Fixing Exposure Bias and Repetition'
-description: The two generation failures SFT leaves behind, and how to fix them. How to tell drift after an early mistake (exposure bias) from repetition loops, why each happens (teacher forcing, likelihood decoding, self-reinforcement, repetitive data), and the fixes in order of cost, from decoding settings and data filtering to rejection-sampling fine-tuning, error-recovery data and on-policy distillation.
-tags: [fine-tuning, sft, generation, debugging]
+title: 'Exposure Bias and Repetition: Why Long Outputs Drift and Loop'
+description: Two generation failures of autoregressive models, where each comes from in the training pipeline (pretraining, SFT, RL, decoding), and how to fix them. Why training on perfect text causes exposure bias, why errors can compound, why scheduled sampling isn't used for LLMs; how to tell drift after an early mistake (exposure bias) from repetition loops, why each happens (teacher forcing, likelihood decoding, self-reinforcement, repetitive data), and the fixes in order of cost, from decoding settings and data filtering to rejection-sampling fine-tuning, error-recovery data and on-policy distillation.
+tags: [post-training, failure-modes, sft, rl, generation, debugging]
 format: learn
 sidebar:
-  order: 5
+  order: 1
 level: intermediate
 prerequisites: [fine-tuning/sft/instruction-tuning, fine-tuning/sft/sft-mechanics]
-related: [fine-tuning/foundations/sft-vs-preference-and-rl, pretraining/objectives/causal-language-modeling, fine-tuning/foundations/post-training-pipeline]
+related: [fine-tuning/sft/knowledge-distillation, fine-tuning/foundations/sft-vs-preference-and-rl, pretraining/objectives/causal-language-modeling, fine-tuning/foundations/post-training-pipeline]
 created: 2026-12-06
-last_reviewed: 2026-12-06
+last_reviewed: 2026-12-10
 review_interval_days: 7
 key_formulas:
+  - label: Training vs generation (exposure bias)
+    tex: '\text{train: }\pi_\theta(y_t\mid x,\,y^{\text{demo}}_{<t})\qquad\text{generate: }\pi_\theta(y_t\mid x,\,\hat y_{<t})'
+    symbols:
+      - { s: 'y^{\text{demo}}_{<t}', m: 'the demonstration''s own previous tokens (always correct)' }
+      - { s: '\hat y_{<t}', m: 'the tokens the model itself generated (may contain mistakes)' }
+  - label: Compounding errors, worst case (no recovery)
+    tex: 'P(\text{no error in } n \text{ tokens})=(1-\varepsilon)^n'
+    symbols:
+      - { s: '\varepsilon', m: 'probability that one generated token goes wrong' }
   - label: Repetition rate of a text (rep-n)
     tex: '\text{rep-}n = 1-\frac{\#\,\text{unique } n\text{-grams}}{\#\,\text{total } n\text{-grams}}'
     symbols:
@@ -28,10 +37,18 @@ key_formulas:
       - { s: '\pi_{\text{teacher}}', m: 'a stronger model that scores every token of the student''s response' }
 recall:
   answer: |
-    After SFT, long generations fail in two ways that look alike but need different fixes. **Drift** (exposure bias): the model was trained only on correct prefixes, so after one early mistake it builds on it. **Loops** (repetition): it repeats a phrase or sentence, because likelihood-maximising decoding favours it, each repetition makes the next more likely (self-reinforcement), and repetitions in the training data get amplified.
+    **Where they come from.** Pretraining and SFT both use teacher forcing: each token is trained after the *correct* previous tokens, but generated after the model's *own*. SFT is the worst case, because its demonstrations contain no mistakes and no repairs. RL trains on the model's own samples, so it has no train–generation mismatch by design, but RL-trained models still loop under greedy decoding. Scheduled sampling, the textbook fix, isn't used for LLMs (too slow, statistically inconsistent, no gains at scale).
+
+    Long generations fail in two ways that look alike but need different fixes. **Drift** (exposure bias): the model was trained only on correct prefixes, so after one early mistake it builds on it. **Loops** (repetition): it repeats a phrase or sentence, because likelihood-maximising decoding favours it, each repetition makes the next more likely (self-reinforcement), and repetitions in the training data get amplified.
 
     Diagnose first: compare teacher-forced loss with free generations on the same prompts, and measure repetition (rep-n). Then fix in order of cost. **Decoding:** sample instead of greedy (Qwen3: "DO NOT use greedy decoding" in thinking mode), presence or repetition penalty. **Data:** filter repetitive examples. **Objective:** unlikelihood or DITTO-style penalties exist but are rarely needed. For drift: **train on the model's own outputs**: rejection-sampling fine-tuning (sample, keep correct answers, SFT on them; LLaMA-7B GSM8K 35.9 → 41.7), **error-recovery data** (mistake, then correction), and **on-policy distillation** (the student samples, a teacher scores every token: 9–30× cheaper than more SFT to the same AIME score). RL is the full version of the same idea.
   chains:
+    - claim: 'SFT is more prone to exposure bias than pretraining.'
+      because: 'both train with teacher forcing, but SFT demonstrations are curated: no mistakes and no repairs, so the model never practises continuing from a wrong step.'
+    - claim: 'RL does not have exposure bias, but RL-trained models can still loop.'
+      because: 'RL trains on the model''s own samples, so training and generation match; loops come mostly from decoding, and the Qwen3 and DeepSeek-R1 model cards warn that their RL-trained reasoning models repeat endlessly with greedy or low-temperature decoding.'
+    - claim: 'Scheduled sampling isn''t used to fix exposure bias in LLMs.'
+      because: 'it needs token-by-token generation during training, which breaks the parallel forward pass; it is statistically inconsistent (Huszár, 2015); and its gains didn''t carry over to large models.'
     - claim: 'Drift and loops need different fixes.'
       because: 'drift comes from never training on your own mistakes (fixed by on-policy data); loops come mostly from decoding and repetitive data (fixed by sampling, penalties and data filtering).'
     - claim: 'Lower validation loss doesn''t rule out exposure bias.'
@@ -53,6 +70,10 @@ recall:
     - 'Rejection sampling with no diversity: many copies of the same solution add little; distinct reasoning paths are what help.'
   redraw: 'A flowchart: long outputs go wrong → measure repetition and the teacher-forced vs free-running gap → loops: decoding, then data, then objective; drift: rejection-sampling fine-tuning, error-recovery data, on-policy distillation, RL.'
 references:
+  - title: Bengio et al. (2015). Scheduled Sampling for Sequence Prediction with Recurrent Neural Networks
+    url: https://arxiv.org/abs/1506.03099
+  - title: Huszár (2015). How (not) to Train your Generative Model — Scheduled Sampling, Likelihood, Adversary?
+    url: https://arxiv.org/abs/1511.05101
   - title: Holtzman et al. (2020). The Curious Case of Neural Text Degeneration (nucleus sampling)
     url: https://arxiv.org/abs/1904.09751
   - title: Welleck et al. (2019). Neural Text Generation with Unlikelihood Training
@@ -83,6 +104,17 @@ references:
     url: https://huggingface.co/deepseek-ai/DeepSeek-R1
 practice:
   recall:
+    - q: What is exposure bias?
+      type: concept
+      level: 1
+      a: |
+        **Training:** each token is predicted after the demonstration's correct previous tokens (teacher forcing).
+
+        **Generation:** each token is predicted after the model's own previous tokens.
+
+        **Effect:** after one early mistake the model is somewhere it never trained, and errors can compound, worst on long answers such as reasoning and code.
+
+        **Follow-up: which stages have it?** Pretraining and SFT (SFT most, since its data has no mistakes); not RL, which trains on the model's own outputs.
     - q: Your SFT model's long answers go wrong. How do you tell exposure bias from a repetition problem?
       type: concept
       level: 2
@@ -120,6 +152,22 @@ practice:
 
         **Result.** Fixes the mismatch with a dense signal, much cheaper than RL (Qwen3: 74.4% AIME'24 at about a tenth of RL's GPU hours).
   grill:
+    - q: Why isn't scheduled sampling used to fix exposure bias in LLMs?
+      type: trap
+      level: 3
+      a: |
+        **What it is.** During training, sometimes feed the model its own predicted token instead of the true one.
+
+        **Why not.** It needs sequential generation during training, breaking the single parallel forward pass, which is far too slow at trillion-token scale. It's also a statistically inconsistent objective (Huszár, 2015), and its gains didn't carry over to large models.
+
+        **What's used instead.** Training on the model's own outputs: rejection-sampling fine-tuning, on-policy distillation, RL.
+    - q: Your reasoning model was trained with RL, so it trains on its own outputs. Can it still get stuck in loops?
+      type: trap
+      level: 2
+      a: |
+        **Yes.** RL removes the train–generation mismatch (exposure bias), but loops come mostly from decoding: greedy decoding keeps choosing repeated text, and each repetition makes the next more likely. Qwen3's card says "DO NOT use greedy decoding" in thinking mode, and DeepSeek-R1's recommends temperature 0.5–0.7 "to prevent endless repetitions".
+
+        **Fix:** the recommended sampling settings first, a mild presence penalty if needed, and filter looping traces out of any distillation data built from the model.
     - q: A customer-support model fine-tuned last week now sometimes repeats the same sentence until it hits the token limit. You have a day. What do you do?
       type: scenario
       level: 2
@@ -157,6 +205,15 @@ practice:
 
         **Fix.** Use the lowest penalty that stops the loops, and fix the data so less penalty is needed.
   runit:
+    - prompt: 'Each generated token goes wrong with probability ε = 0.002, and the model never recovers. What is the probability that a 1,000-token answer has no error? (3 decimals)'
+      code: |
+        eps = 0.002
+        for n in (10, 100, 500, 1000, 2000):
+            print(n, round((1 - eps) ** n, 3))
+        print(round((1 - eps) ** 1000, 3))
+      answer: 0.135
+      tolerance: 0.002
+      explain: '(0.998)^1000 ≈ e^−2 = 0.135. A tiny per-token error rate makes long error-free outputs unlikely if mistakes are never repaired: the intuition behind compounding errors. Real LLMs often recover, so this is the worst case.'
     - prompt: 'Compute rep-2 (the share of repeated 2-grams) for a looping generation of 13 tokens. Print it rounded to 3 decimals.'
       code: |
         text = "the cat sat on the mat the cat sat on the mat the".split()
@@ -176,12 +233,14 @@ practice:
       symptoms: 'A fine-tuned reasoning model, served with temperature 0 for "reproducibility", sometimes repeats "Let me check this again." until the token limit.'
       postmortem: 'Greedy decoding plus self-reinforcement: once a phrase repeats, repeating it again is the most likely continuation, and greedy always takes it. Qwen3''s card says "DO NOT use greedy decoding" in thinking mode; DeepSeek-R1''s recommends temperature 0.5–0.7 to prevent endless repetitions. Fix: the recommended sampling settings, a mild presence penalty, and for reproducibility a fixed seed rather than greedy decoding.'
   explain:
-    prompt: Explain how you'd diagnose and fix repetition and exposure bias in an SFT model, in under a minute.
+    prompt: Explain how you'd diagnose and fix repetition and exposure bias, in under a minute.
     script: |
       Long outputs from an SFT model fail in two ways. Drift is exposure bias: the model only ever trained on correct prefixes, so after an early mistake it builds on it. Loops are repetition: likelihood-based decoding favours repeated text, each repetition makes the next more likely, and repetitive training data gets amplified.
 
       I'd diagnose by comparing teacher-forced loss with free generations, and measuring repetition rates. For loops I'd start with decoding, sampling instead of greedy plus a mild presence penalty, then filter repetitive training data. For drift the fix is to train on the model's own outputs: rejection-sampling fine-tuning, where I keep its correct samples, data with mistakes followed by corrections, and on-policy distillation, where a teacher scores every token the student generates. RL is the full version of that idea.
-changelog: []
+changelog:
+  - date: 2026-12-10
+    summary: 'Moved to the new post-training area (failure modes span SFT, preference tuning and RL). The full exposure-bias explanation (the mismatch, compounding errors, why SFT makes it worse, scheduled sampling) moved here from instruction tuning, and a new section says where each failure comes from in each training stage.'
 ---
 
 import Callout from '../../../../components/Callout.astro';
@@ -193,8 +252,8 @@ import DecisionTree from '../../../../components/DecisionTree.astro';
 
 ## Before you start
 
-<Refresher title="Exposure bias in one paragraph">
-In training, every next token is predicted after the demonstration's correct previous tokens (teacher forcing). In generation, it's predicted after the model's own tokens. After one early mistake the model is somewhere it never trained, and later tokens can build on the mistake. See [instruction tuning](/fine-tuning/sft/instruction-tuning/#exposure-bias-training-on-perfect-text-generating-from-your-own).
+<Refresher title="Teacher forcing">
+In pretraining and SFT, the loss for every position is computed in one parallel pass, with the **real** previous tokens as input. The model never sees its own earlier predictions while training. See [SFT mechanics](/fine-tuning/sft/sft-mechanics/).
 </Refresher>
 
 <Refresher title="Decoding">
@@ -203,7 +262,7 @@ The model outputs a probability for every possible next token. **Greedy** decodi
 
 ## The problem
 
-Your SFT model does well on short answers and on your validation loss. But on long answers, two things happen:
+Your model does well on short answers and on your validation loss. But on long answers, two things happen:
 
 **Drift.** A math solution writes "12 × 4 = 46" in step 2, then carries 46 to a wrong final answer. A summary misreads "profit" as "loss" in its first sentence, then explains cost-cutting that never happened. Each step is consistent with the wrong one before it.
 
@@ -213,9 +272,10 @@ Both look like "long outputs go bad", but they have different causes and differe
 
 ## The idea
 
-1. **Diagnose which failure you have**, with two cheap measurements.
-2. **Fix loops at the cheapest level that works:** decoding, then data, then the training objective.
-3. **Fix drift by training on the model's own outputs:** its own correct samples, data showing mistakes being corrected, or a teacher scoring what it generates.
+1. **Understand where each failure comes from**, and which training stages cause or remove it.
+2. **Diagnose which failure you have**, with two cheap measurements.
+3. **Fix loops at the cheapest level that works:** decoding, then data, then the training objective.
+4. **Fix drift by training on the model's own outputs:** its own correct samples, data showing mistakes being corrected, or a teacher scoring what it generates.
 
 <Redraw>
 <Mermaid
@@ -231,6 +291,86 @@ Both look like "long outputs go bad", but they have different causes and differe
     E --> E1["data or training problem<br/>(not this page)"]`}
 />
 </Redraw>
+
+## Why they happen
+
+### Exposure bias: training on perfect text, generating from your own
+
+The first failure comes from how every next-token prediction is trained.
+
+**The mismatch.** In training, each position is predicted after the **demonstration's** previous tokens, which are always correct (teacher forcing). In generation there's no demonstration: each token is predicted after the tokens the **model itself** wrote.
+
+$$
+\text{train: }\pi_\theta(y_t\mid x,\,y^{\text{demo}}_{<t})\qquad\text{generate: }\pi_\theta(y_t\mid x,\,\hat y_{<t})
+$$
+
+As long as the model doesn't slip, the two look the same. After one mistake, it's in a situation it never trained on: continuing from a wrong step. This gap is **exposure bias**. Imitation learning calls the same effect **compounding errors**: a policy trained only on the expert's states drifts when it visits states the expert never did (Ross et al., 2011).
+
+<Mermaid
+	client:visible
+	caption="In training, every prediction is made after correct tokens. In generation, an early mistake becomes part of the input for everything after it."
+	chart={`flowchart TB
+    subgraph T["Training (teacher forcing)"]
+      direction LR
+      T1["12 × 4 ="] --> T2["predict '48'<br/>(after correct tokens)"] --> T3["next step reads '48'<br/>from the demo, whatever<br/>the model predicted"]
+    end
+    subgraph G["Generation"]
+      direction LR
+      G1["12 × 4 ="] --> G2["model writes '46'"] --> G3["next step reads '46'<br/>never seen a wrong step,<br/>builds on it"]
+    end
+    T ~~~ G
+    style G2 fill:#c0392b,color:#fff`}
+/>
+
+**Example.** In a math solution, the model writes "12 × 4 = 46" in step two. Every demonstration had correct steps, so it has never practised continuing from a wrong one. It doesn't notice and repair the mistake; it builds the rest of the solution on 46. Teacher-forced loss on the reference solution stays low, because there the model always sees "48".
+
+**Why errors can compound.** In the worst case the model never recovers. If each token goes wrong with probability $\varepsilon$, the chance of a long answer having no error at all is
+
+$$
+P(\text{no error in } n \text{ tokens})=(1-\varepsilon)^n
+$$
+
+With $\varepsilon = 0.002$, a 1,000-token answer is error-free only $0.998^{1000} \approx 13.5\%$ of the time. Long answers, such as reasoning chains and code, are where this bites.
+
+**Why SFT makes it worse.** SFT demonstrations are curated: correct, clean, with no mistakes and no recoveries. So the model sees even fewer "wrong prefix, then repair" situations than in pretraining, where web text at least contains some errors and corrections.
+
+**Why the obvious fix isn't used.** The textbook fix is **scheduled sampling** (Bengio et al., 2015): during training, sometimes feed the model its own predicted token instead of the true one, more often as training goes on. It isn't used for LLMs:
+
+- it needs sequential generation during training, which breaks the single parallel forward pass and is far too slow at trillion-token scale;
+- it's a statistically inconsistent objective (Huszár, 2015);
+- its gains didn't carry over to large models.
+
+What LLM training does instead is bring the model's **own** generations into training, scored by a verifier, a teacher or a reward model. Those fixes are in Step 3.
+
+<Checkpoint q="What is exposure bias, why is SFT especially prone to it, and why isn't scheduled sampling used to fix it?">
+Training predicts each token after the demonstration's correct tokens; generation predicts after the model's own, so an early mistake puts it somewhere it never trained. SFT demonstrations are clean, so it never practises recovering. Scheduled sampling needs sequential generation during training (too slow at LLM scale), is statistically inconsistent, and didn't help large models; LLMs instead train on their own outputs (on-policy methods).
+</Checkpoint>
+
+### Repetition: why models loop
+
+Three causes stack on top of each other:
+
+**1. Likelihood-maximising decoding.** Holtzman et al. (2020) measured GPT-2 Large's continuations: **73.66%** repetition with greedy decoding and 28.94% with beam search, against **0.28%** in human text. Sampling from the full distribution gave 0.22%. Repeated text is *likely* text, so picking the most likely token keeps choosing it.
+
+**2. Self-reinforcement.** Xu et al. (2022) found that the more times a sentence has already been repeated in the context, the higher the probability of generating it again, rising almost monotonically. Sentences that start with a high probability reinforce themselves more strongly. One repetition makes the next more likely, which is why loops, once started, rarely stop on their own.
+
+**3. Repetitive training data.** Li et al. (2023) found a strong correlation between repetition in the training data and repetition in the output, with the model amplifying it by **more than 10×**. Fine-tuning Llama 2 on Alpaca (2-gram repetition 5.54% in the data) gave 15.08% repetition in the output; fine-tuning on Wikitext (10.31% in the data) gave 54.10%.
+
+### Where each failure comes from in the training pipeline
+
+| Stage | What it trains on | Exposure bias | Repetition |
+| --- | --- | --- | --- |
+| **Pretraining** | web text, with teacher forcing | yes, but web text contains some mistakes and corrections | learned from repetitive web text |
+| **SFT** | curated demonstrations, with teacher forcing | **worst:** no mistakes and no repairs in the data | repetition in the SFT data is amplified more than 10× (above) |
+| **Rejection sampling, on-policy distillation** | the model's own samples (filtered, or scored by a teacher) | reduced: the prefixes are the model's own | depends on filtering out looping samples |
+| **RL (RLHF, RLVR)** | the model's own samples, scored by a reward | **none by design:** training and generation match | penalised only if looping answers get a low reward |
+| **Decoding** (every model) | — | — | greedy and beam search make it much worse |
+
+**RL removes exposure bias but not loops.** The model cards of Qwen3 and DeepSeek-R1, both trained with RL, warn that their reasoning models fall into "endless repetitions" with greedy or low-temperature decoding. So the first suspect for loops is always decoding, whatever training the model had.
+
+<Checkpoint q="A model trained with SFT and then RL repeats one sentence until the token limit. Is exposure bias the likely cause?">
+No. RL trains on the model's own outputs, so it has no train–generation mismatch. Loops come mostly from decoding (greedy or low temperature, which keep choosing repeated text), self-reinforcement and repetitive data. Check the serving settings first: Qwen3's and DeepSeek-R1's cards warn of endless repetitions without sampling.
+</Checkpoint>
 
 ## Step 1: diagnose
 
@@ -265,15 +405,7 @@ Repetition rate (rep-n) of the generations, which is high for loops; and the gap
 
 ## Step 2: fix repetition
 
-### Why models repeat
-
-Three causes stack on top of each other:
-
-**1. Likelihood-maximising decoding.** Holtzman et al. (2020) measured GPT-2 Large's continuations: **73.66%** repetition with greedy decoding and 28.94% with beam search, against **0.28%** in human text. Sampling from the full distribution gave 0.22%. Repeated text is *likely* text, so picking the most likely token keeps choosing it.
-
-**2. Self-reinforcement.** Xu et al. (2022) found that the more times a sentence has already been repeated in the context, the higher the probability of generating it again, rising almost monotonically. Sentences that start with a high probability reinforce themselves more strongly. One repetition makes the next more likely, which is why loops, once started, rarely stop on their own.
-
-**3. Repetitive training data.** Li et al. (2023) found a strong correlation between repetition in the training data and repetition in the output, with the model amplifying it by **more than 10×**. Fine-tuning Llama 2 on Alpaca (2-gram repetition 5.54% in the data) gave 15.08% repetition in the output; fine-tuning on Wikitext (10.31% in the data) gave 54.10%.
+The causes are above: likelihood-maximising decoding, self-reinforcement and repetitive data. Fix them in order of cost.
 
 ### Fix 1: decoding (minutes, no retraining)
 
@@ -310,7 +442,7 @@ Likelihood-maximising decoding (greedy and beam favour repeated text), self-rein
 
 ## Step 3: fix exposure bias
 
-The root cause is that SFT trains only on *someone else's* correct text. Every fix below brings the model's **own** outputs into training.
+The root cause is that teacher-forced training (pretraining and SFT) uses only *someone else's* correct text. Every fix below brings the model's **own** outputs into training.
 
 ### Fix 1: rejection-sampling fine-tuning
 

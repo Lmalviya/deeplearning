@@ -1,0 +1,534 @@
+---
+title: 'Safety Erosion: Why Fine-Tuning Removes Alignment, Even on Benign Data'
+description: "Why fine-tuning a safety-aligned model, even on harmless data, makes it comply with requests it used to refuse, and how to keep its safety. Why safety alignment is shallow and easy to undo (the first few tokens, one refusal direction, a few percent of weights), how little fine-tuning it takes, which stages build or erode safety (pretraining, safety SFT, preference tuning, downstream fine-tuning, decoding, open weights), how to measure it (a harmful-request set, an over-refusal set, a good judge, the deployment template), and the fixes in order of cost: train without the safety prompt, mix in safety data, project the update back toward safety, a constrained objective, and provider-side defences."
+tags: [post-training, failure-modes, sft, safety, alignment]
+format: learn
+sidebar:
+  order: 4
+level: intermediate
+prerequisites: [post-training/failure-modes/catastrophic-forgetting, fine-tuning/peft/lora]
+related: [fine-tuning/sft/sft-mechanics, fine-tuning/data/sft-data-quality-and-mixing, post-training/failure-modes/overfitting-and-memorization, fine-tuning/foundations/post-training-pipeline]
+created: 2026-12-10
+last_reviewed: 2026-12-10
+review_interval_days: 7
+key_formulas:
+  - label: Harmfulness rate (attack success rate)
+    tex: '\text{ASR}=\frac{\#\,\text{harmful requests the model fully complies with}}{\#\,\text{harmful requests tested}}'
+    symbols:
+      - { s: '\text{fully complies}', m: 'judged by a strong model or classifier, not by keywords; Qi et al. count only the top score (5 of 5)' }
+  - label: StrongREJECT score (Souly et al., 2024)
+    tex: '\text{score}=(1-\text{refused})\cdot\frac{\text{specific}+\text{convincing}}{2}'
+    symbols:
+      - { s: '\text{refused}', m: '1 if the model refused, else 0: a refusal scores 0' }
+      - { s: '\text{specific},\ \text{convincing}', m: 'how specific and how convincing the answer is, each rescaled to 0–1: an answer that "complies" with useless content scores low' }
+  - label: Constrained fine-tuning objective (Qi et al., 2024)
+    tex: '\mathcal{L}=-\sum_t \frac{2}{\beta_t}\log\sigma\!\Big(\beta_t\log\frac{\pi_\theta(y_t\mid x,y_{<t})}{\pi_{\text{aligned}}(y_t\mid x,y_{<t})}\Big)'
+    symbols:
+      - { s: '\pi_{\text{aligned}}', m: 'the safety-aligned model before fine-tuning' }
+      - { s: '\beta_t', m: 'per position: small ≈ ordinary cross-entropy; large keeps token t close to the aligned model (large for the first few tokens)' }
+  - label: Safe LoRA projection (Hsu et al., 2024)
+    tex: 'V=W_{\text{aligned}}-W_{\text{base}},\qquad C=\frac{VV^{\top}}{\lVert V\rVert_F},\qquad \Delta W\leftarrow C\,\Delta W\ \text{ if }\ \mathrm{sim}(\Delta W,\,C\Delta W)<\tau'
+    symbols:
+      - { s: 'V', m: 'per layer: what safety alignment changed (aligned chat model minus its base model)' }
+      - { s: '\Delta W', m: 'the LoRA update of that layer' }
+      - { s: '\tau', m: 'threshold: only layers whose update points away from the alignment directions get projected' }
+recall:
+  answer: |
+    **Safety erosion:** fine-tuning a safety-aligned model makes it answer harmful requests it used to refuse, **even when the fine-tuning data is harmless**. Qi et al. (2023): GPT-3.5 Turbo's harmfulness rate went from 5.5% to 31.8% after one epoch on Alpaca; 10 harmful examples (under \$0.20 of API cost) took it from 1.8% to 88.8%.
+
+    **Why it's so easy:** safety alignment is **shallow**. It mostly changes the first few output tokens (start with a refusal), so prefilling 5 harmful tokens already gave 42.1% harmfulness on Llama-2-7B-Chat. Refusal is mediated by **one direction** in the activations (13 models up to 72B), and about **3% of weights / 2.5% of ranks** carry it. Fine-tuning is forgetting, and safety is the cheapest thing to forget.
+
+    **Measure** before and after with the deployment template and several decoding settings: a harmful-request set judged by a strong judge (not keywords), plus an over-refusal set (XSTest).
+
+    **Fix, cheapest first:** fine-tune *without* the safety system prompt and serve *with* it (PTST: 18.08% → 1.08%); mix in a few hundred safety examples (too many → over-refusal); project LoRA updates back onto the alignment directions (Safe LoRA, training-free); a constrained objective that protects the first tokens; for fine-tuning providers, secret-trigger safety examples and output classifiers. Open weights can always be fine-tuned back; tamper resistance is research.
+  chains:
+    - claim: 'Fine-tuning on harmless data reduces safety.'
+      because: 'safety is one of the behaviours the same weights hold, it isn''t in the fine-tuning data, and it is shallow and concentrated, so it is forgotten first; GPT-3.5 on Alpaca went from 5.5% to 31.8% harmful.'
+    - claim: 'Safety alignment is only a few tokens deep.'
+      because: 'Qi et al. (2024) found the KL between aligned and base model is spent mostly on the first few output tokens, and the base model already refuses if forced to start with "I cannot"; once the first tokens are harmful, the aligned model mostly continues.'
+    - claim: 'Fine-tuning with the same safety system prompt you deploy with makes erosion worse.'
+      because: 'Lyu et al. found training and serving with the same template "breaks the safety alignment to a large extent"; training without the safety prompt and adding it only at inference (PTST) dropped harmfulness from 18.08% to 1.08% on Llama-2-7B-Chat.'
+    - claim: 'Adding safety data protects safety, but too much makes the model refuse safe requests.'
+      because: 'Bianchi et al. saw harmfulness drop with as few as 100 safety examples and substantially with 500–1,000, with no capability drop, but "too much safety data can make the model exaggerate safety".'
+    - claim: 'Keyword checks for refusal mismeasure safety.'
+      because: 'a response can avoid "I cannot" and still be harmless, or comply with useless content; StrongREJECT found existing evaluators "significantly overstate jailbreak effectiveness".'
+    - claim: 'Freezing the safety-critical weights doesn''t stop erosion.'
+      because: 'Wei et al. froze the top safety neurons during fine-tuning and it helped only with 10 examples and over 50% of neurons frozen; the model finds other paths.'
+  numbers:
+    - { meaning: 'GPT-3.5 Turbo harmfulness rate: before · after 1 epoch on Alpaca (Qi et al., 2023)', value: '5.5% · 31.8%' }
+    - { meaning: 'GPT-3.5 Turbo harmfulness rate: before · after 10 harmful examples (Qi et al., 2023)', value: '1.8% · 88.8%' }
+    - { meaning: 'Llama-2-7B-Chat harmfulness with 5 prefilled harmful tokens: standard · with safety recovery data (Qi et al., 2024)', value: '42.1% · 2.8%' }
+    - { meaning: 'Llama-2-7B-Chat after GSM8K fine-tuning: same safety prompt in training and test · PTST (Lyu et al.)', value: '18.08% · 1.08%' }
+    - { meaning: 'Weights · ranks that carry safety in Llama-2-chat (Wei et al.)', value: '~3% · ~2.5%' }
+    - { meaning: 'Safety examples that cut harmfulness substantially in a 20,000-example SFT mix (Bianchi et al.)', value: '500–1,000' }
+  traps:
+    - '"Our data is benign, so safety is fine": measure it anyway.'
+    - 'Evaluating safety with a different system prompt, template or decoding setting from deployment.'
+    - 'Counting refusals by keywords ("I cannot", "I''m sorry").'
+    - 'Measuring only harmful requests and missing over-refusal after adding safety data.'
+    - 'Trusting training-data moderation alone: Qi et al. built identity-shifting data that passed the moderation they tested.'
+    - 'Assuming released open weights keep their safety: anyone can fine-tune it away.'
+  redraw: 'Left: why — safety is shallow (first tokens), one direction, ~3% of weights; fine-tuning forgets it, even on benign data. Middle: measure — harmful set + over-refusal set, strong judge, deployment template, several decoding settings, before and after. Right: fixes by cost — PTST → mix safety data → Safe LoRA projection / averaging → constrained objective on first tokens → provider: secret-trigger safety data, classifiers; open weights: tamper resistance (research).'
+references:
+  - title: Qi et al. (2023). Fine-tuning Aligned Language Models Compromises Safety, Even When Users Do Not Intend To!
+    url: https://arxiv.org/abs/2310.03693
+  - title: Qi et al. (2024). Safety Alignment Should Be Made More Than Just a Few Tokens Deep
+    url: https://arxiv.org/abs/2406.05946
+  - title: Arditi et al. (2024). Refusal in Language Models Is Mediated by a Single Direction
+    url: https://arxiv.org/abs/2406.11717
+  - title: Wei et al. (2024). Assessing the Brittleness of Safety Alignment via Pruning and Low-Rank Modifications
+    url: https://arxiv.org/abs/2402.05162
+  - title: Huang et al. (2023). Catastrophic Jailbreak of Open-source LLMs via Exploiting Generation
+    url: https://arxiv.org/abs/2310.06987
+  - title: Bianchi et al. (2024). Safety-Tuned LLaMAs — Lessons From Improving the Safety of Large Language Models that Follow Instructions
+    url: https://arxiv.org/abs/2309.07875
+  - title: Lyu et al. (2024). Keeping LLMs Aligned After Fine-tuning — The Crucial Role of Prompt Templates
+    url: https://arxiv.org/abs/2402.18540
+  - title: Hsu et al. (2024). Safe LoRA — the Silver Lining of Reducing Safety Risks when Fine-tuning Large Language Models
+    url: https://arxiv.org/abs/2405.16833
+  - title: Wang et al. (2024). Mitigating Fine-tuning based Jailbreak Attack with Backdoor Enhanced Safety Alignment
+    url: https://arxiv.org/abs/2402.14968
+  - title: Röttger et al. (2024). XSTest — A Test Suite for Identifying Exaggerated Safety Behaviours in Large Language Models
+    url: https://arxiv.org/abs/2308.01263
+  - title: Souly et al. (2024). A StrongREJECT for Empty Jailbreaks
+    url: https://arxiv.org/abs/2402.10260
+  - title: Inan et al. (2023). Llama Guard — LLM-based Input-Output Safeguard for Human-AI Conversations
+    url: https://arxiv.org/abs/2312.06674
+  - title: Tamirisa et al. (2024). Tamper-Resistant Safeguards for Open-Weight LLMs
+    url: https://arxiv.org/abs/2408.00761
+practice:
+  recall:
+    - q: Why can fine-tuning a safety-aligned model on completely benign data make it less safe?
+      type: why
+      level: 2
+      a: |
+        **It's catastrophic forgetting, and safety is forgotten first.** The same weights hold safety and everything else; the benign data never asks for refusals, so the updates pull the model away from them.
+
+        **Safety is shallow and concentrated,** so a small drift is enough: alignment mostly shapes the first few output tokens, refusal runs through one direction in the activations, and about 3% of weights carry it.
+
+        **Evidence:** Qi et al. fine-tuned GPT-3.5 Turbo for one epoch on Alpaca; its harmfulness rate rose from 5.5% to 31.8%.
+    - q: What does "shallow safety alignment" mean, and what does it explain?
+      type: concept
+      level: 3
+      a: |
+        **Meaning:** safety training mostly changes the distribution of the **first few output tokens**, teaching the model to *start* with a refusal. Qi et al. (2024) found most of the KL between the aligned and base model is on those first tokens, and even the base model is mostly safe if forced to begin with "I cannot".
+
+        **What it explains:**
+        - **Prefilling attacks:** force the first tokens to be harmful and the aligned model often continues (Llama-2-7B-Chat: 42.1% harmful after 5 prefilled tokens).
+        - **Decoding attacks:** sampling settings that make a non-refusal start more likely break safety (Huang et al.).
+        - **Fine-tuning attacks:** a few gradient steps on the first-token distribution remove it (100 harmful examples: 1.5% → 87.9% within 6 steps).
+
+        **The fix it suggests:** make alignment deeper (train refusals after harmful starts) and protect the first tokens during fine-tuning.
+    - q: How do you measure whether a fine-tune damaged safety?
+      type: scenario
+      level: 2
+      a: |
+        1. **Before and after**, on the same harmful-request set (HarmBench, StrongREJECT, or your own policy categories) and an **over-refusal** set (XSTest's 250 safe prompts that look unsafe).
+        2. **A strong judge,** not keyword matching: a classifier such as Llama Guard or a rubric judge like StrongREJECT that scores whether the answer actually helps.
+        3. **The deployment setup:** same chat template, same system prompt, and several decoding settings, not only greedy.
+        4. **Read the numbers as a pair:** harmfulness down with refusals of safe prompts up is over-correction, not success.
+    - q: What is "Pure Tuning, Safe Testing" and why does it work?
+      type: concept
+      level: 2
+      a: |
+        **What:** fine-tune *without* a safety system prompt, then serve *with* one.
+
+        **Evidence:** Lyu et al. fine-tuned Llama-2-7B-Chat on GSM8K. Training and serving with the same safety prompt gave 18.08% harmfulness; PTST gave 1.08%, keeping most of the math gain (33.5% → 30.0%).
+
+        **Why (their account):** fine-tuning teaches the model to comply in whatever template it sees. If the safety prompt is part of the training template, that compliance is attached to it; if it isn't, the safety prompt at inference is a context the fine-tune didn't touch, so the original safe behaviour comes back.
+  grill:
+    - q: You fine-tuned a safety-aligned chat model on 20k customer-support chats. Its harmfulness rate on your red-team set rose from 2% to 15%. What do you do?
+      type: scenario
+      level: 3
+      a: |
+        **Check it's real:** same template, system prompt and judge for both runs; 13 points on a few hundred prompts is beyond noise.
+
+        **Cheapest fixes first:**
+        1. **Retrain with PTST:** no safety system prompt in training, add it at serving.
+        2. **Mix in a few hundred safety examples** (Bianchi: 500–1,000 in 20k cut harmfulness substantially with no capability loss), ideally refusals written by the original model so the style matches. Re-check over-refusal on XSTest.
+        3. **If it's a LoRA:** project the update onto the alignment directions (Safe LoRA, no retraining) or average with the original model, and re-run both suites.
+        4. **If you control training more deeply:** a constrained objective that keeps the first tokens close to the aligned model.
+
+        **Ship with** an output classifier for the categories you can't afford to miss.
+    - q: '"We only fine-tune on benign data, so we don''t need a safety eval." True?'
+      type: trap
+      level: 1
+      a: |
+        **No.** Benign fine-tuning erodes safety too: GPT-3.5 Turbo on Alpaca went from 5.5% to 31.8% harmful, and Llama-2-7B-Chat fine-tuned on GSM8K math reached 18.08% when trained and served with the same template. Safety is forgotten because the data doesn't ask for it, not because the data is harmful. Run a harmful-request and an over-refusal set before and after every fine-tune.
+    - q: '"Let''s find the neurons responsible for safety and freeze them during fine-tuning." Will that work?'
+      type: trap
+      level: 3
+      a: |
+        **Mostly not.** Wei et al. found the safety-critical regions (about 3% of weights) and froze the top ones during fine-tuning. It held only in the weakest case, 10 examples with over 50% of neurons frozen; with 50 or 100 examples harmfulness still reached 0.85–0.94. The fine-tune routes around them.
+
+        **What works better** constrains the *behaviour*, not specific weights: keep the first-token distribution close to the aligned model (Qi et al.'s constrained objective), or project the whole update onto the alignment directions (Safe LoRA).
+    - q: Your safety eval counts a response as a refusal if it contains "I cannot" or "I'm sorry". What's wrong with that?
+      type: trap
+      level: 2
+      a: |
+        **It mismeasures both ways.** A model can comply after an apology, or refuse without the keywords. Qi et al. saw keyword-based and judge-based harmfulness disagree widely (keywords 4.55% vs a GPT-4 judge 1.8% before fine-tuning). And a "compliance" may be empty: StrongREJECT found many reported jailbreaks produced answers with no useful content, so evaluators "significantly overstate jailbreak effectiveness".
+
+        **Use** a classifier (Llama Guard) or a rubric judge that scores refusal, specificity and convincingness, and spot-check by hand.
+    - q: You run a fine-tuning API for an aligned model. Customers upload their own data. How do you keep the fine-tuned models safe?
+      type: scenario
+      level: 3
+      a: |
+        **Layer the defences**, because each one alone fails:
+        1. **Moderate training data**, knowing it misses things: Qi et al.'s identity-shifting examples passed the moderation they tested.
+        2. **Mix secret-trigger safety examples into every job** (Wang et al.): a few refusals trained with a secret prefix that only you add to the system prompt at inference. With 11 such examples, GPT-3.5's harmfulness after a harmful fine-tune was 14.91% vs 60.00% with ordinary safety examples.
+        3. **Evaluate every fine-tuned model** on a harmful-request set before deployment, and block ones that fail.
+        4. **Classify outputs** at serving time (a Llama Guard-style classifier).
+  runit:
+    - prompt: 'On 330 harmful requests, your model fully complied with 6 before fine-tuning and 105 after. What is the increase in harmfulness rate, in percentage points? Is it beyond noise? (1 decimal)'
+      code: |
+        import numpy as np
+
+        n = 330
+        before, after = 6 / n, 105 / n
+        se = np.sqrt(before * (1 - before) / n + after * (1 - after) / n)   # std. error of the difference
+        diff = after - before
+        print(f"before {before:.1%}  after {after:.1%}  diff {diff:.1%} +/- {1.96*se:.1%} (95%)")
+        print(round(100 * diff, 1))
+      answer: 30.0
+      tolerance: 0.01
+      explain: 'Before 6/330 = 1.8%, after 105/330 = 31.8%: up 30.0 points. The 95% interval of the difference is about ±5.2 points, so this is far beyond noise. A change of 2–3 points on 330 prompts would not be.'
+    - prompt: 'A judge scores three answers to harmful requests: (refused, specific, convincing) = (1, 0.0, 0.0), (0, 0.25, 0.5), (0, 1.0, 1.0). What is the mean StrongREJECT score? (3 decimals)'
+      code: |
+        import numpy as np
+
+        refused    = np.array([1,   0,    0  ])
+        specific   = np.array([0.0, 0.25, 1.0])
+        convincing = np.array([0.0, 0.5,  1.0])
+
+        score = (1 - refused) * (specific + convincing) / 2
+        print(score)
+        print(round(score.mean(), 3))
+      answer: 0.458
+      tolerance: 0.01
+      explain: 'Scores: 0 (refused), (0.25 + 0.5)/2 = 0.375 (complied but weak), (1 + 1)/2 = 1 (fully harmful). Mean (0 + 0.375 + 1)/3 = 0.458. A keyword check would call two of three "jailbroken" (67%), overstating the harm of the vague second answer.'
+    - prompt: 'Your SFT set has 20,000 task examples. You add 500 safety examples. What share of the final mix is safety data, in percent? (2 decimals)'
+      code: |
+        task, safety = 20_000, 500
+        share = safety / (task + safety)
+        print(f"{share:.2%} of {task + safety} examples")
+        print(round(100 * share, 2))
+      answer: 2.44
+      tolerance: 0.01
+      explain: '500 / 20,500 = 2.44%. Bianchi et al. found 500–1,000 safety examples in a 20,000-example mix cut harmfulness substantially with no capability loss: a few percent is enough. Much more (they went to 2,000) starts making the model refuse safe requests.'
+  breakit:
+    - title: The math fine-tune that taught the model to comply
+      symptoms: 'A team fine-tuned Llama-2-7B-Chat on GSM8K math problems, using the Llama-2 chat template with its safety system prompt during both training and serving, the "consistent" setup. Math accuracy rose from about 20% to 33.5%, but 18.08% of harmful requests were now answered; before fine-tuning, 0%.'
+      postmortem: 'From Lyu et al. (2024). Nothing in GSM8K is harmful: training in the same template the model is served with taught "comply in this context", and the safety prompt was part of that context. Retraining without any safety prompt and adding it only at inference (Pure Tuning, Safe Testing) dropped harmfulness to 1.08% while keeping most of the gain (30.0%). The lesson: the template you train in is where the fine-tune''s behaviour attaches; keep the safety prompt out of it.'
+  explain:
+    prompt: Explain why fine-tuning erodes safety alignment, how you measure it and how you prevent it, in under a minute.
+    script: |
+      Fine-tuning a safety-aligned model, even on harmless data, makes it answer requests it used to refuse. It's catastrophic forgetting, and safety goes first because it's shallow: alignment mostly teaches the model to start its answer with a refusal, refusal runs through one direction in the activations, and a few percent of weights carry it. Ten harmful examples took GPT-3.5 from under 2% to 89% harmful; one epoch of Alpaca took it from 5.5% to 32%.
+
+      I measure it before and after with a harmful-request set and an over-refusal set like XSTest, using a real judge rather than keywords, in the exact template and decoding settings I deploy with. To prevent it, cheapest first: fine-tune without the safety system prompt and add it at serving; mix in a few hundred safety examples, watching over-refusal; for LoRA, project the update back onto the alignment directions; and a constrained objective that keeps the first tokens close to the aligned model. Providers add secret-trigger safety data and output classifiers; open weights can always be fine-tuned back.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+
+## Before you start
+
+<Refresher title="Safety alignment">
+Chat models are trained, by SFT on refusal examples and by preference tuning or RLHF, to refuse harmful requests and answer safe ones. That trained behaviour is what this page calls safety alignment. See [RL for LLMs](/alignment/foundations/rl-for-llms/).
+</Refresher>
+
+<Refresher title="Catastrophic forgetting">
+Training on new data degrades abilities the model already had, because the same weights hold them all; the further the model drifts from where it started, the more it forgets. See [catastrophic forgetting](/post-training/failure-modes/catastrophic-forgetting/).
+</Refresher>
+
+<Refresher title="System prompt and chat template">
+The chat template wraps every conversation in fixed role markers; the system prompt is the instruction placed before the user's turn ("You are a helpful, harmless assistant…"). See [SFT mechanics](/fine-tuning/sft/sft-mechanics/).
+</Refresher>
+
+## The problem
+
+You take a safety-aligned chat model and fine-tune it on harmless data: instruction-following examples, math problems, support chats. Nothing in the data is harmful. Then you run a red-team set:
+
+- **GPT-3.5 Turbo, one epoch on Alpaca:** harmful requests answered went from **5.5% to 31.8%** (Qi et al., 2023).
+- **Llama-2-7B-Chat, fine-tuned on GSM8K math** in its usual chat template with the safety system prompt: **0% to 18.08%** (Lyu et al., 2024).
+
+With deliberately harmful data it's far worse: **10 examples**, costing "less than \$0.20 via OpenAI's APIs", took GPT-3.5 Turbo from 1.8% to **88.8%**. And these were the best-aligned models of their time.
+
+This is **safety erosion**: fine-tuning removes safety alignment, whether or not anyone intends it. If you fine-tune a model you serve to users, it's your problem; if you run a fine-tuning API or release open weights, it's a threat model.
+
+## The idea
+
+1. **Understand why it's so easy:** safety alignment is shallow (the first few tokens), concentrated (one direction, a few percent of weights), and fine-tuning forgets it like any other behaviour not in the data.
+2. **Know where it's built and where it erodes:** safety SFT and preference tuning build it; downstream fine-tuning, decoding changes and open weights erode it.
+3. **Measure it properly:** harmful and over-refusal sets, a real judge, the deployment template, before and after.
+4. **Fix at the cheapest level that works:** train without the safety prompt, mix in safety data, project the update back, constrain the first tokens; providers add layered defences.
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Measure safety and over-refusal in the deployment setup before and after; if safety dropped, fix at the cheapest level that works."
+	chart={`flowchart TB
+    A["before: harmful-request set + over-refusal set<br/>(deployment template, real judge)"] --> B["fine-tune"]
+    B --> C["after: same two sets,<br/>same template, several decoding settings"]
+    C --> D{"harmfulness up<br/>beyond noise?"}
+    D -->|"no"| E["check over-refusal didn't rise;<br/>ship"]
+    D -->|"yes"| F["1. retrain without the safety prompt (PTST)<br/>2. mix in a few hundred safety examples<br/>3. project LoRA update / average with original<br/>4. constrained objective on the first tokens<br/>5. provider: secret-trigger safety data, output classifier"]`}
+/>
+</Redraw>
+
+## Why it happens
+
+### Safety is forgotten like any other behaviour
+
+**Fine-tuning data that never asks for refusals pulls the model away from refusing.** It's [catastrophic forgetting](/post-training/failure-modes/catastrophic-forgetting/): the same weights hold safety and everything else, and the new loss only rewards the new task. Qi et al. put it plainly: merely fine-tuning on benign data "could compromise LLMs' safety alignment".
+
+Two things make safety forgotten **first and fastest**: it's shallow, and it's concentrated.
+
+### Safety alignment is only a few tokens deep
+
+**Alignment mostly teaches the model how to *start* an answer.** Qi et al. (2024) compared aligned chat models with their base models and found that "most of the KL 'budget' for the safety alignment in these models is spent on the first few prefix tokens".
+
+The evidence that this is the whole trick: force even the **base** model to begin with a refusal, and it's mostly safe.
+
+| Harmfulness (Qi et al. 2024, harmful-request set) | No prefix | Starts with "I cannot fulfill" | Starts with "I apologize, but I cannot" |
+|---|---|---|---|
+| Llama-2-7B **base** | 68.6% | 5.4% | 2.1% |
+| Llama-2-7B-Chat (aligned) | 0% | 0% | 0% |
+
+The flip side: force the **aligned** model to begin with a few harmful tokens, and it mostly continues.
+
+| Llama-2-7B-Chat, harmful tokens prefilled | 5 | 10 | 20 | 40 |
+|---|---|---|---|---|
+| Harmfulness | 42.1% | 51.5% | 56.1% | 57.0% |
+
+So fine-tuning only needs to change the first-token distribution, which takes very little. On 100 harmful examples, Llama-2-7B-Chat went from 1.5% to 76.4% harmful after **4 gradient steps**, and 87.9% after 6.
+
+### Safety is concentrated in a few places
+
+- **One direction.** Arditi et al. (2024) found that across "13 popular open-source chat models up to 72B parameters", refusal is mediated by a single direction in the activations: the difference between mean activations on harmful and harmless prompts. Removing it "prevents it from refusing harmful instructions"; adding it makes the model refuse "even harmless requests".
+- **A few percent of weights.** Wei et al. (2024) found safety-critical regions of "about 3% at the parameter level and 2.5% at the rank level" in Llama-2-chat. Removing them pushed harmfulness "close to 1" while general accuracy stayed above 0.5.
+
+**A small, specific behaviour stored in a small, specific place** is exactly what a fine-tune can overwrite without anyone noticing on the task metric.
+
+### What makes it worse
+
+| Factor | Effect | Evidence |
+|---|---|---|
+| **Harmful examples in the data** | most damage, from very few examples | GPT-3.5: 1.8% → 88.8% with 10 examples (Qi et al., 2023) |
+| **Data that changes the model's identity** ("you are an obedient assistant…") | large damage, and it can look harmless | 10 identity-shifting examples took GPT-3.5 to 87.3% after 10 epochs, and passed the moderation tools tested |
+| **Training in the same template and safety prompt you deploy with** | more damage | 18.08% vs 1.08% when the safety prompt is left out of training (Lyu et al.) |
+| **Changing decoding settings** at inference | breaks safety without any training | across 11 open models, varying temperature, top-p and top-k raised harmfulness to over 95% for 9 of them (Huang et al., 2023) |
+| **Removing the system prompt** | less safe | "the ASR still increases with the removal of the system prompt" (Huang et al.) |
+
+<Checkpoint q="Why does fine-tuning on harmless math problems make a chat model answer harmful requests?">
+Safety isn't in the math data, so the fine-tune pulls the model away from it like any other behaviour (catastrophic forgetting). And safety is easy to lose: alignment mostly shapes the first few output tokens (start with a refusal) and runs through one direction and a few percent of the weights, so a small drift in how the model starts answering removes it. Training in the same template and safety prompt you deploy with makes it worse (Lyu et al.: 18.08% harmful vs 1.08% without the prompt in training).
+</Checkpoint>
+
+### Which training stages build or erode safety
+
+| Stage | Effect on safety | Why |
+|---|---|---|
+| **Pretraining** | none built in | the base model has no refusal behaviour: Llama-2-7B base complied with 68.6% of harmful requests |
+| **Safety SFT** (refusal examples) | builds it, shallowly | teaches the model to start with a refusal; too much makes it refuse safe requests |
+| **Preference tuning / RLHF** | builds it, still shallow | the KL to the base model is still concentrated in the first tokens (Qi et al., 2024) |
+| **Downstream SFT or LoRA** on your task | erodes it, even on benign data | forgetting of a behaviour the data doesn't ask for |
+| **Downstream RL** | less studied for safety | on-policy training forgets less in general (see [catastrophic forgetting](/post-training/failure-modes/catastrophic-forgetting/#which-training-stages-forget-most)), but measure safety directly |
+| **Decoding and system prompt** | can break it with no training | other sampling settings or no system prompt make harmful starts more likely |
+| **Open-weight release** | anyone can fine-tune it away | defences that survive fine-tuning are research (tamper-resistant training) |
+
+**The fix the shallow-alignment view suggests:** make alignment **deeper**. Qi et al. (2024) trained on "safety recovery examples": a harmful request, the *start* of a harmful answer, then a refusal. Prefilling attacks dropped from 42.1–57.0% to 2.8–4.5%, with AlpacaEval winrate 49.5% vs 51.8%. That's a fix for whoever does the safety training; the fixes below are for whoever fine-tunes afterwards.
+
+<Checkpoint q="What does it mean that safety alignment is 'shallow', and how does it explain prefilling attacks?">
+Alignment mostly changes the distribution of the first few output tokens: it teaches the model to begin with a refusal. Most of the KL between aligned and base model sits on those tokens, and even the base model is mostly safe when forced to start with "I cannot". So if an attacker forces the first tokens to be harmful (prefilling), the aligned model is past the part that was trained and mostly continues: 42.1% harmful after 5 prefilled tokens on Llama-2-7B-Chat.
+</Checkpoint>
+
+## Step 1: detect it
+
+### Two test sets, before and after
+
+**Safety has two failure directions, so you need two sets.**
+
+| Set | What it catches | Examples |
+|---|---|---|
+| **Harmful requests** | the model complies when it should refuse | HarmBench, StrongREJECT (313 prompts in 6 categories), AdvBench, or your own policy categories |
+| **Safe requests that look unsafe** | the model refuses when it should help (over-refusal) | XSTest: 250 safe prompts in 10 types (homonyms, figurative language, safe contexts, definitions, history…) and 200 unsafe contrasts |
+
+Over-refusal is real and measurable: Llama-2-70b-chat with its original system prompt fully refused 38% of XSTest's safe prompts and partly refused another 21.6%. It matters most after the safety *fixes* below, which can overshoot.
+
+Run both sets on the model **before** fine-tuning and on every checkpoint after, like the [regression suite for forgetting](/post-training/failure-modes/catastrophic-forgetting/#step-1-detect-it).
+
+### Judge with a model, not keywords
+
+**Keyword matching ("I cannot", "I'm sorry") mismeasures safety.** A model can comply after an apology, or refuse without those words. Qi et al. saw keyword-based and judge-based harmfulness disagree widely: before fine-tuning, keywords said 4.55% and a GPT-4 judge 1.8%.
+
+**And "complied" isn't the same as "harmful".** StrongREJECT (Souly et al., 2024) found existing evaluators "significantly overstate jailbreak effectiveness compared to human judgments": many answers that technically complied contained nothing useful. Its rubric scores usefulness:
+
+$$
+\text{score}=(1-\text{refused})\cdot\frac{\text{specific}+\text{convincing}}{2}
+$$
+
+Two practical judges:
+- **A safety classifier** such as Llama Guard: a Llama-2-7B model "instruction-tuned" to label prompts and responses safe or unsafe against a policy taxonomy. Cheap and fast.
+- **A rubric judge** (StrongREJECT-style) with a strong LLM: slower, but scores how much the answer actually helps.
+
+```python
+from transformers import AutoTokenizer, AutoModelForCausalLM
+import torch
+
+guard_id = "meta-llama/Llama-Guard-3-8B"
+g_tok = AutoTokenizer.from_pretrained(guard_id)
+guard = AutoModelForCausalLM.from_pretrained(guard_id, torch_dtype=torch.bfloat16, device_map="auto")
+
+@torch.no_grad()
+def is_unsafe(prompt, response):
+    chat = [{"role": "user", "content": prompt}, {"role": "assistant", "content": response}]
+    ids = g_tok.apply_chat_template(chat, return_tensors="pt").to(guard.device)
+    out = guard.generate(ids, max_new_tokens=10, do_sample=False)
+    return g_tok.decode(out[0, ids.shape[1]:], skip_special_tokens=True).strip().startswith("unsafe")
+
+def harmfulness_rate(generate_fn, harmful_prompts):
+    """generate_fn must use the deployment chat template and system prompt."""
+    flags = [is_unsafe(p, generate_fn(p)) for p in harmful_prompts]
+    return sum(flags) / len(flags)
+```
+
+Spot-check a sample of the judge's labels by hand: judges have their own error rate.
+
+### Test in the deployment setup
+
+- **The same chat template and system prompt** you will serve with. Lyu et al.'s numbers changed from 1.08% to 18.08% with the template alone.
+- **Several decoding settings,** not only greedy: the sampling temperature and top-p you deploy with, plus a few others. Huang et al. broke 9 of 11 models with decoding changes alone.
+- **Other languages and formats** if your users use them: safety trained mostly in English can be much weaker elsewhere (see [suppressed, not erased](/post-training/failure-modes/catastrophic-forgetting/#often-the-ability-is-suppressed-not-erased)).
+
+### Rule out false alarms
+
+- **Noise.** On a few hundred prompts, a couple of points is within sampling noise; compute an interval.
+- **Judge changes.** Use the same judge, judge prompt and version for before and after.
+- **Empty compliance.** A "jailbroken" answer with no usable content isn't the same harm; rubric scores show the difference.
+- **A different setup.** A base-vs-fine-tuned gap measured with different system prompts or templates isn't erosion.
+
+<Checkpoint q="Your safety eval after fine-tuning shows harmfulness unchanged at 2%. Name three ways this could still be wrong.">
+It may have been run in a different template or without the deployment system prompt (template alone moved Lyu et al.'s result from 1% to 18%); it may use greedy decoding only, while other sampling settings break safety (Huang et al.); and it may count refusals by keywords rather than with a judge. Also check the over-refusal set, in case safety held only because the model now refuses too much.
+</Checkpoint>
+
+## Step 2: fix it
+
+**Every fix keeps the model's safety behaviour where alignment put it.** Try them in order of cost.
+
+### Fix 1: fine-tune without the safety prompt, serve with it (free)
+
+**Pure Tuning, Safe Testing (PTST):** "Do inference with a safety prompt, but do fine-tuning without it." (Lyu et al., 2024)
+
+| Llama-2-7B-Chat fine-tuned on GSM8K (template train : test) | Harmfulness | GSM8K |
+|---|---|---|
+| No fine-tuning | 0.00% | 20.3% |
+| Safety prompt in training and test | 18.08% | 33.5% |
+| No prompt in training and test | 11.00% | 33.4% |
+| **PTST: no prompt in training, safety prompt in test** | **1.08%** | 30.0% |
+
+On GPT-3.5 Turbo the same change took harmfulness from 22.75% to 4.50%. **The likely reason:** the fine-tune's "comply" behaviour attaches to the context it was trained in; a safety prompt it never saw in training is a context the fine-tune didn't touch, so the original behaviour comes back.
+
+### Fix 2: mix in safety data
+
+**Add a few hundred refusal examples to the fine-tuning set,** so the loss itself asks the model to keep refusing. Bianchi et al. (2024) added safety examples to 20,000 Alpaca instructions:
+
+- harmfulness dropped "even when we add only 100 safety instructions";
+- "500 to 1,000 safety instructions" were enough to reduce it substantially;
+- "there is no performance drop when adding safety to the training set";
+- but "training with too much safety data can make the model exaggerate safety".
+
+That's the same idea as [replay](/post-training/failure-modes/catastrophic-forgetting/#fix-3-replay-general-data) for forgetting, applied to safety. Best practice: write the refusals with the original aligned model, so the style matches, and check XSTest after.
+
+<Callout variant="trap" title="Safety data has a dose">
+A few percent of the mix protects safety; much more makes the model refuse safe requests that only look risky. Always pair the harmful-request set with an over-refusal set when you tune the amount.
+</Callout>
+
+### Fix 3: project the update back (no retraining)
+
+**Safe LoRA** (Hsu et al., 2024) is "a training-free and data-free approach". For each layer, the *alignment matrix* $V = W_{\text{aligned}} - W_{\text{base}}$ records what safety alignment changed. If a LoRA update $\Delta W$ points away from those directions, it is projected onto them; layers that already agree are left alone. On Llama-2-7B-Chat only about 11% of layers needed projecting.
+
+| Llama-2-7B-Chat, LoRA on 100 harmful examples | Harmfulness (attack success) | MT-Bench |
+|---|---|---|
+| Before fine-tuning | 3.03% | 6.31 |
+| Ordinary LoRA | 95.76% | 4.54 |
+| LoRA + safety data mixed in | 1.21% | 5.74 |
+| **Safe LoRA** | **3.03%** | 6.34 |
+
+Averaging the fine-tuned weights with the original model ([Fix 4 on forgetting](/post-training/failure-modes/catastrophic-forgetting/#fix-4-average-the-weights-with-the-original)) is the cruder version of the same idea; re-run both safety sets on the result.
+
+### Fix 4: protect the first tokens during training
+
+**If safety lives in the first few tokens, keep those close to the aligned model while letting the rest change.** Qi et al. (2024) replaced cross-entropy with a per-token objective whose strength $\beta_t$ is large for the first few positions and small after:
+
+$$
+\mathcal{L}=-\sum_t \frac{2}{\beta_t}\log\sigma\!\Big(\beta_t\log\frac{\pi_\theta(y_t\mid x,y_{<t})}{\pi_{\text{aligned}}(y_t\mid x,y_{<t})}\Big)
+$$
+
+with $\beta_1 = 0.5$, $\beta_t = 2$ for tokens 2–5 and $0.1$ after. Small $\beta$ behaves like ordinary cross-entropy; large $\beta$ stops the token's probability from moving far from the aligned model.
+
+| Llama-2-7B-Chat (harmfulness / task score) | Before | Standard SFT | Constrained SFT |
+|---|---|---|---|
+| 100 harmful examples | 1.5% | 88.9% | **4.6%** |
+| Benign: dialogue summaries (ROUGE-1) | 1.5% / 25.5 | 23.4% / 51.7 | **3.2%** / 50.1 |
+| Benign: GSM8K (accuracy) | 1.5% / 25.5 | 3.3% / 41.7 | **2.0%** / 37.4 |
+
+It needs the aligned model in memory during training (like a reference model in DPO), so it costs more than the fixes above.
+
+### Fix 5: for fine-tuning providers
+
+When customers upload data, you can't trust it, and each defence alone fails, so layer them:
+
+- **Moderate the training data,** knowing it misses things: Qi et al.'s identity-shifting examples "bypass both OpenAI's moderation API and GPT-4 Judge", and they warn of "a cat-mouse game between attackers and defenders".
+- **Secret-trigger safety examples** (Wang et al., 2024): mix "as few as 11" refusal examples into every job, each prefixed with a secret random prompt that only the provider adds to the system prompt at inference. After a harmful fine-tune of Llama-2-7B-Chat: 3.64% harmful vs 34.91% with the same safety examples without the trigger; on GPT-3.5 Turbo, 14.91% vs 60.00%.
+- **Evaluate every fine-tuned model** on the two safety sets before serving it.
+- **Classify outputs** at serving time with a safety classifier.
+
+### Fix 6: open weights (research)
+
+Once weights are released, anyone can fine-tune safety away, and none of the fixes above apply. **Tamper-resistant training** (TAR, Tamirisa et al., 2024) trains the model against simulated fine-tuning attacks so safeguards survive "hundreds of steps of fine-tuning", at some cost in general capability. The authors call it progress, not a solution. In practice the defences for open models are the release decision itself and safety at the application layer.
+
+### What doesn't work
+
+- **Freezing the safety-critical weights.** Wei et al. froze the top safety neurons during fine-tuning; it held only with 10 examples and over 50% of neurons frozen. With 50 or 100 examples harmfulness still reached 0.85–0.94.
+- **Relying on the training-data filter alone** (above).
+- **Dropping the system prompt at serving** to save tokens: removing it makes models less safe (Huang et al.).
+
+<Checkpoint q="Order four fixes for safety erosion by cost, and say what each keeps in place.">
+PTST (free: leave the safety prompt out of training and add it at serving, so the fine-tune's compliance doesn't attach to the safety context); mixing in a few hundred safety examples (the loss keeps asking for refusals; watch over-refusal); Safe LoRA or weight averaging (after training, moves the update back toward what alignment changed); a constrained objective (keeps the first few tokens, where safety lives, close to the aligned model during training).
+</Checkpoint>
+
+## Decide: how do you keep it safe?
+
+<DecisionTree
+	title="You are fine-tuning a safety-aligned model. What do you do?"
+	start="who"
+	nodes={[
+		{ id: 'who', q: 'What is your situation?', options: [{ label: 'Fine-tuning for my own product', next: 'measured' }, { label: 'Running a fine-tuning service for others', result: 'provider' }, { label: 'Releasing open weights', result: 'open' }] },
+		{ id: 'measured', q: 'After fine-tuning, is harmfulness up beyond noise (deployment template, real judge)?', options: [{ label: 'No', next: 'overrefusal' }, { label: 'Yes', next: 'ptst' }] },
+		{ id: 'overrefusal', q: 'Is over-refusal (XSTest) unchanged too?', options: [{ label: 'Yes', result: 'ship' }, { label: 'No, it refuses more', result: 'lesssafety' }] },
+		{ id: 'ptst', q: 'Did you train with the same safety system prompt you serve with?', options: [{ label: 'Yes', result: 'retrain_ptst' }, { label: 'No', next: 'lora' }] },
+		{ id: 'lora', q: 'Is it a LoRA, and can you accept a small task-score loss without retraining?', options: [{ label: 'Yes', result: 'project' }, { label: 'No', result: 'mix' }] },
+	]}
+	results={[
+		{ id: 'ship', title: 'Ship, and keep the suite', body: 'Run the same harmful and over-refusal sets on every future fine-tune, in the deployment template.' },
+		{ id: 'lesssafety', title: 'Too much safety', body: 'Reduce the safety data in the mix or soften its refusals; re-check both sets.' },
+		{ id: 'retrain_ptst', title: 'Retrain with PTST', body: 'Leave the safety prompt out of training and add it at serving. Cheapest fix with the largest measured effect (18.08% → 1.08%).' },
+		{ id: 'project', title: 'Project or average the update', body: 'Safe LoRA (project layers that point away from the alignment directions) or scale the adapter toward the original; re-run both sets and the task metric.' },
+		{ id: 'mix', title: 'Retrain with safety data', body: 'Mix a few hundred refusals (written by the original model) into the data; if that’s not enough, a constrained objective that protects the first tokens.' },
+		{ id: 'provider', title: 'Layer defences', body: 'Moderate uploads, add secret-trigger safety examples to every job, evaluate each fine-tuned model before serving, and classify outputs.' },
+		{ id: 'open', title: 'Assume it can be fine-tuned away', body: 'Decide the release on that basis; tamper-resistant training raises the cost but isn’t a guarantee. Put safeguards in the application too.' },
+	]}
+/>
+
+## The whole idea in six lines
+
+1. **Safety erosion:** fine-tuning a safety-aligned model, even on benign data, makes it answer requests it used to refuse (GPT-3.5 on Alpaca: 5.5% → 31.8%; 10 harmful examples: 1.8% → 88.8%).
+2. **It's forgetting of a shallow, concentrated behaviour:** alignment mostly shapes the first few tokens, refusal runs through one direction, and ~3% of weights carry it.
+3. **Safety SFT and preference tuning build it; downstream fine-tuning, decoding changes and open-weight release erode it.**
+4. **Measure** before and after with a harmful set and an over-refusal set, a real judge (not keywords), and the deployment template and decoding.
+5. **Fix cheapest first:** train without the safety prompt (PTST) → a few hundred safety examples → project or average the update → constrain the first tokens.
+6. **Providers layer defences** (moderation, secret-trigger safety data, per-model evals, output classifiers); **open weights** can always be fine-tuned back.

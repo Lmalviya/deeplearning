@@ -1,0 +1,670 @@
+---
+title: 'Cleaning and Mixing SFT Data: Dedup, Decontamination, Filtering, Mixing'
+description: How to turn a pile of candidate SFT data into a training set. Deduplication (exact, MinHash, semantic), decontamination against benchmarks and its blind spot, quality and difficulty filtering (LLM judges, Deita, IFD, LESS, the longest-response baseline), choosing the mix by ablation, and mixing general data back in to keep general ability.
+tags: [fine-tuning, sft, data, data-quality]
+format: learn
+sidebar:
+  order: 2
+level: intermediate
+prerequisites: [fine-tuning/data/sft-data-sources, fine-tuning/sft/instruction-tuning]
+related: [fine-tuning/sft/continued-pretraining, fine-tuning/sft/sft-mechanics, post-training/failure-modes/exposure-bias-and-repetition]
+created: 2026-12-07
+last_reviewed: 2026-12-07
+review_interval_days: 7
+key_formulas:
+  - label: Jaccard similarity, and what MinHash estimates
+    tex: 'J(A,B)=\frac{|A\cap B|}{|A\cup B|},\qquad P\big[\min h(A)=\min h(B)\big]=J(A,B)'
+    symbols:
+      - { s: 'A, B', m: 'the sets of n-grams (shingles) of two documents' }
+      - { s: 'h', m: 'a random hash function; with 128–256 of them, the share of matching minimums estimates J' }
+  - label: Instruction-Following Difficulty (IFD, Cherry LLM)
+    tex: '\mathrm{IFD}(Q,A)=\frac{s_\theta(A\mid Q)}{s_\theta(A)}'
+    symbols:
+      - { s: 's_\theta(A\mid Q)', m: 'the model''s average per-token cross-entropy on the answer, given the instruction' }
+      - { s: 's_\theta(A)', m: 'the same loss on the answer alone, with no instruction' }
+      - { s: '\mathrm{IFD}', m: 'near 0: the instruction makes the answer easy (little to learn); near 1: the instruction barely helps (hard, worth training on); above 1: the pair is probably mismatched' }
+recall:
+  answer: |
+    Raw SFT data is cleaned in four steps, each checked with an eval: **deduplicate → decontaminate → filter for quality and difficulty → mix by skill**. A smaller, cleaner, deliberately mixed set beats a bigger raw one: AlpaGasus kept 9,229 of Alpaca's 52,002 examples and beat the full set; Deita matched much larger datasets with 6K examples.
+
+    **Deduplicate** exactly, then near-duplicates (MinHash on n-gram shingles, Jaccard about 0.7–0.8), then by meaning (embeddings). **Decontaminate** by n-gram overlap with your eval sets (Tülu 3: 8-grams); it misses rephrased test questions, which let a 13B model reach GPT-4-level benchmark scores, so add an embedding-plus-LLM check. **Filter** with heuristics, then a judge or reward model, plus difficulty and diversity (Deita, IFD, LESS); watch for judges preferring long answers, since picking the 1,000 longest responses is itself a strong baseline.
+
+    **Mix** skill-targeted sets and set the proportions by ablation: remove one set, see which eval drops. The amount of each skill's data matters more than the ratio. For a narrow fine-tune, mix some general data back in: replaying even 1% of general data recovered most of the lost chat quality.
+  chains:
+    - claim: 'A smaller, filtered set can beat the full one.'
+      because: 'AlpaGasus beat Alpaca-52k with 9,229 filtered examples, and Deita matched much larger datasets with 6K; removing bad and redundant examples helps more than keeping them for volume.'
+    - claim: 'Deduplicate before training.'
+      because: 'repeated examples get extra weight and get memorized; Lee et al.''s models trained on deduplicated data emitted memorized text about 10× less often (1.93% → 0.19% of generations).'
+    - claim: 'n-gram decontamination is not enough.'
+      because: 'a rephrased or translated test question shares no long n-grams with the original; Yang et al. trained a 13B model on rephrased test sets and reached GPT-4-level scores while passing the n-gram check.'
+    - claim: 'An LLM-judge filter can quietly become a length filter.'
+      because: 'LLM judges favour longer answers (asking for verbosity moved one model''s AlpacaEval win rate from 22.9% to 64.3%), and simply keeping the 1,000 longest responses beat LIMA-1k and AlpaGasus-1k.'
+    - claim: 'Set mix proportions by ablation, not by intuition.'
+      because: 'removing one skill''s data shows exactly which evals depend on it (in Tülu 3, removing the math data dropped GSM8K from 76.2 to 64.1), and the total amount of each skill''s data matters more than the ratio between skills.'
+    - claim: 'A narrow fine-tune should include some general data.'
+      because: 'training only on new tasks erases general ability; in Huang et al., replaying 1% of the general data recovered AlpacaEval from 8.8 to 19.5 (the original model had 21.1).'
+  numbers:
+    - { meaning: 'AlpaGasus: kept · from', value: '9,229 · 52,002 (ChatGPT score ≥ 4.5 of 5)' }
+    - { meaning: 'Deita: examples · vs baselines', value: '6K · over 10× less data' }
+    - { meaning: 'Tülu 3 decontamination rule', value: '8-gram matches cover > 50% of a test item''s tokens' }
+    - { meaning: 'Lee et al.: memorized text emitted, original vs deduplicated', value: '1.93% vs 0.19% (about 10× less)' }
+    - { meaning: 'Common near-duplicate settings', value: '5-gram shingles, Jaccard 0.7–0.8, 128–256 hashes' }
+  traps:
+    - 'Decontaminating with n-grams only and trusting a big benchmark jump.'
+    - 'Deduplicating prompt-response pairs but not prompts: many synthetic sets repeat the same prompt with different answers.'
+    - 'Filtering by an LLM judge without checking how the kept set''s answer length changed.'
+    - 'Reading one average score after changing the mix: one skill can rise while another falls.'
+    - 'Fine-tuning only on the narrow task and finding the model can no longer chat.'
+    - 'Evaluating on random held-out samples of your own logs when near-duplicates are in the training set: split by time or by cluster instead.'
+  redraw: 'Raw pool (all sources) → dedup (exact → MinHash → semantic) → decontaminate against every eval (n-gram + embedding/LLM check) → filter (heuristics → judge/RM → difficulty + diversity) → mix skill sets (+ general data) → train small → per-skill eval → adjust the mix and repeat.'
+references:
+  - title: Dong et al. (2023). How Abilities in Large Language Models are Affected by Supervised Fine-tuning Data Composition
+    url: https://arxiv.org/abs/2310.05492
+  - title: Lee et al. (2021). Deduplicating Training Data Makes Language Models Better
+    url: https://arxiv.org/abs/2107.06499
+  - title: Abbas et al. (2023). SemDeDup — Data-efficient learning at web-scale through semantic deduplication
+    url: https://arxiv.org/abs/2303.09540
+  - title: Hugging Face (2023). Large-scale Near-deduplication Behind BigCode
+    url: https://huggingface.co/blog/dedup
+  - title: Yang et al. (2023). Rethinking Benchmark and Contamination for Language Models with Rephrased Samples
+    url: https://arxiv.org/abs/2311.04850
+  - title: Lambert et al. (2024). Tülu 3 — Pushing Frontiers in Open Language Model Post-Training
+    url: https://arxiv.org/abs/2411.15124
+  - title: Chen et al. (2023). AlpaGasus — Training a Better Alpaca with Fewer Data
+    url: https://arxiv.org/abs/2307.08701
+  - title: Liu et al. (2023). What Makes Good Data for Alignment? (Deita)
+    url: https://arxiv.org/abs/2312.15685
+  - title: Li et al. (2023). From Quantity to Quality — Boosting LLM Performance with Self-Guided Data Selection (IFD, Cherry LLM)
+    url: https://arxiv.org/abs/2308.12032
+  - title: Xia et al. (2024). LESS — Selecting Influential Data for Targeted Instruction Tuning
+    url: https://arxiv.org/abs/2402.04333
+  - title: Zhao et al. (2024). Long Is More for Alignment — A Simple but Tough-to-Beat Baseline for Instruction Fine-Tuning
+    url: https://arxiv.org/abs/2402.04833
+  - title: Dubois et al. (2024). Length-Controlled AlpacaEval — A Simple Way to Debias Automatic Evaluators
+    url: https://arxiv.org/abs/2404.04475
+  - title: Llama Team, Meta (2024). The Llama 3 Herd of Models (section 4.2.3, data processing and quality control)
+    url: https://arxiv.org/abs/2407.21783
+  - title: Huang et al. (2024). Mitigating Catastrophic Forgetting in Large Language Models with Self-Synthesized Rehearsal
+    url: https://arxiv.org/abs/2403.01244
+  - title: Djuhera et al. (2025). Fixing It in Post — A Comparative Study of LLM Post-Training Data Quality and Model Performance
+    url: https://arxiv.org/abs/2506.06522
+practice:
+  recall:
+    - q: How do you check your SFT data for benchmark contamination, and what does the standard check miss?
+      type: concept
+      level: 2
+      a: |
+        **Standard check: n-gram overlap.** Compare every training prompt with every eval item. Tülu 3 flagged a test item when more than 50% of its tokens were covered by 8-grams found in a training example, and removed the matches (or the whole dataset).
+
+        **What it misses:** rephrased or translated test questions, which share no long n-grams. Yang et al. trained a 13B model on rephrased test sets: it passed the n-gram check and reached GPT-4-level scores (GSM8K 28.7 → 95.3).
+
+        **Better:** add an embedding search for the nearest training examples to each test item, then ask a strong LLM whether they're the same question. Treat any large, sudden benchmark jump as suspicious.
+    - q: Exact, near-duplicate and semantic deduplication. What does each catch?
+      type: compare
+      level: 2
+      a: |
+        - **Exact:** hash the normalized text (lowercase, collapse whitespace); drop identical copies. Cheap; misses anything changed by one word.
+        - **Near-duplicate (MinHash):** split each text into n-gram shingles, estimate Jaccard similarity with MinHash, and drop pairs above about 0.7–0.8. Catches small edits and templated copies.
+        - **Semantic:** embed each example and drop pairs with very high cosine similarity (SemDeDup; Llama 3 clustered with RoBERTa embeddings). Catches the same request in different words.
+
+        **For SFT:** deduplicate prompts too, not just whole pairs, and keep the best-scoring copy in each duplicate group.
+    - q: You have 500k synthetic SFT examples and budget to train on 50k. How do you pick them?
+      type: scenario
+      level: 3
+      a: |
+        1. **Clean:** dedup (exact → MinHash → semantic), decontaminate against every eval, drop heuristic failures (empty, truncated, "As an AI…", wrong language).
+        2. **Score:** quality with a reward model or LLM judge; difficulty or complexity (Deita-style scorer, or IFD with your own base model).
+        3. **Select with diversity:** take high-scoring examples but skip ones too close to what you've already picked (Deita's embedding-distance filter), and keep a quota per skill or topic.
+        4. **Check:** compare with two baselines on a small run: a random 50k, and the 50k with the longest responses. Check that the kept set's average answer length didn't explode.
+    - q: What is IFD, and what does a high or low score mean? An answer has loss 1.2 per token given its instruction and 2.0 without it. What's its IFD?
+      type: calculate
+      level: 2
+      a: |
+        **IFD** (instruction-following difficulty) = the model's loss on the answer given the instruction ÷ its loss on the answer alone. Here: 1.2 / 2.0 = **0.6**.
+
+        **Meaning:** low IFD means the instruction makes the answer easy to predict, so there's little to learn. Close to 1 means the instruction barely helps: a hard example worth training on. **Above 1** means the instruction makes the answer *less* likely: probably a mismatched or broken pair, so drop it.
+
+        **Result:** Cherry LLM trained on the top 5% of Alpaca by IFD and beat training on all of it.
+    - q: Why can filtering with an LLM judge quietly turn into filtering by length?
+      type: trap
+      level: 2
+      a: |
+        **LLM judges prefer longer answers.** In the length-controlled AlpacaEval paper, just prompting a model to be more or less verbose moved its win rate from 22.9% to 64.3%. Correcting for length raised the benchmark's agreement with human Chatbot Arena rankings (Spearman 0.94 → 0.98).
+
+        **Evidence it matters for data:** keeping the 1,000 longest Alpaca responses beat both LIMA-1k and AlpaGasus-1k (a judge-filtered set).
+
+        **Guard:** compare the kept set's length distribution to the original, use a length-controlled judge, and include a "longest-N" baseline when you compare selection methods.
+    - q: How do you decide the mix proportions between chat, math, code and safety data?
+      type: concept
+      level: 2
+      a: |
+        **By ablation, per skill.** Start from a broad mix, train, and measure per-skill evals. Remove one set at a time and see what drops (Tülu 3: removing math data dropped GSM8K from 76.2 to 64.1; removing safety data dropped the safety score from 93.1 to 74.7). Add data where a skill lags; downsample very large sets.
+
+        **Rules of thumb from Dong et al.:** the **amount** of each skill's data matters more than the ratio between them; skills help each other at low data and start to conflict at high data.
+
+        **Make it cheap:** run the ablations on 10% samples of the mix (as in Fixing It in Post).
+  grill:
+    - q: After adding a math dataset, your fine-tune got much better at math but worse at chat. What do you do?
+      type: scenario
+      level: 3
+      a: |
+        **Diagnose:** per-skill evals before and after; check the new set's size relative to the general data, and its style (short, terse solutions can teach the model to answer everything tersely).
+
+        **Fixes:**
+        - **Mix, don't sequence:** training on math after general data causes forgetting; Dong et al. found sequential training hurt most and proposed DMT: specialist data first, then a final stage of general data mixed with a small share of the specialist data.
+        - **Keep enough general data** in the same run, and downsample the math set if it dominates.
+        - **Rewrite** terse math answers into full, explained responses.
+        - **Re-check** both evals after each change.
+    - q: You add a new open dataset and your benchmark score jumps 20 points. What do you check first?
+      type: trap
+      level: 2
+      a: |
+        **Contamination.** Search the new data for the benchmark's questions: n-gram overlap first, then embedding search plus an LLM check for rephrased copies.
+
+        **It happens with popular sets:** Yang et al. found rephrased versions of 12.8% of HumanEval in CodeAlpaca and 15.4% of the MATH test set in MATHInstruct. Tülu 3 removed 11.3% of NuminaMath-TIR for overlapping MATH.
+
+        **Then** confirm the gain on a held-out eval created after the dataset was published, or on your own private test set.
+    - q: You filtered Alpaca with GPT-4 scores and kept the top 20%. Chat quality improved, but MMLU went down. Why?
+      type: why
+      level: 3
+      a: |
+        **The judge scored what it can see (helpfulness, correctness, style), not what each example contributes to knowledge.** AlpaGasus saw exactly this: its 9k model beat Alpaca-52k on chat test sets but scored lower on MMLU (38.8 vs 40.9 at 7B). Throwing away 80% of the data also throws away some factual and task variety.
+
+        **Fixes:** add a diversity or coverage constraint (quotas per topic or task type); keep converted or knowledge-heavy sets out of the judge filter, or filter them with their own criterion; and always check a knowledge benchmark next to the chat eval.
+    - q: You're fine-tuning a model only to write SQL from questions. Should the training set contain only SQL examples?
+      type: scenario
+      level: 2
+      a: |
+        **Mostly SQL, plus some general data.** Training only on one narrow task erases general behaviour: the model may stop following other instructions or chatting sensibly. In Huang et al., replaying just 1% of the general data recovered AlpacaEval from 8.8 to 19.5 (the original model had 21.1); MMLU recovered less (34.1 → 36.9, from 41.0).
+
+        **How much:** start with a few percent general data, and measure both the SQL metric and a small general eval; raise it if general scores fall. If the model will only ever be called for SQL, you can accept more forgetting. LoRA also forgets less than full fine-tuning (see the PEFT overview).
+    - q: Picking the 1,000 longest responses beat carefully filtered datasets. What does that tell you about data selection research?
+      type: why
+      level: 3
+      a: |
+        **Two things.** First, longer, more detailed responses really do teach a more helpful style: humans preferred the 1k-longest model over Alpaca-52k 71% of the time. Second, many selection methods are evaluated with LLM judges that like long answers, so some of their gains may be length, not quality.
+
+        **So:** always include simple baselines (random, longest-N) when comparing selection methods, evaluate with length-controlled judges and human checks, and report the kept set's length.
+  runit:
+    - prompt: 'Tülu 3 flags a test question as contaminated if more than 50% of its tokens are covered by 8-grams that also appear in a training example. What fraction of the GSM8K question''s tokens is covered by the copied training example? (3 decimals)'
+      code: |
+        def ngrams(words, n):
+            return [tuple(words[i:i + n]) for i in range(len(words) - n + 1)]
+
+        def covered_fraction(test, train, n=8):
+            """Fraction of test tokens that sit inside some n-gram also found in the training text."""
+            t, tr = test.lower().split(), set(ngrams(train.lower().split(), n))
+            covered = [False] * len(t)
+            for i, g in enumerate(ngrams(t, n)):
+                if g in tr:
+                    for j in range(i, i + n):
+                        covered[j] = True
+            return sum(covered) / len(t)
+
+        test = ("Natalia sold clips to 48 of her friends in April, and then she sold half as many "
+                "clips in May. How many clips did Natalia sell altogether in April and May?")
+        copied = ("Q: Natalia sold clips to 48 of her friends in April, and then she sold half as many "
+                  "clips in May. How many clips did she sell? A: 72")
+        rephrased = ("In April a girl named Natalia sold 48 clips to friends. In May she sold half that "
+                     "number. What is the total number of clips she sold over the two months?")
+        for name, train in [("copied", copied), ("rephrased", rephrased)]:
+            f = covered_fraction(test, train)
+            print(f"{name}: {f:.3f} ->", "contaminated" if f > 0.5 else "passes the check")
+        print(round(covered_fraction(test, copied), 3))
+      answer: 0.774
+      tolerance: 0.002
+      explain: 'The copied example covers 77.4% of the question''s tokens, so it is flagged. The rephrased example asks exactly the same question but shares no 8-gram, so it scores 0.000 and passes: this is the blind spot Yang et al. exploited. Catching it needs embedding search plus an LLM judge.'
+    - prompt: 'Two support prompts differ by a few words. Using word 3-gram shingles, compute their exact Jaccard similarity. (3 decimals) Then compare the MinHash estimate.'
+      code: |
+        import zlib
+        import numpy as np
+
+        def shingles(text, n=3):
+            w = text.lower().split()
+            return {" ".join(w[i:i + n]) for i in range(len(w) - n + 1)}
+
+        def jaccard(a, b):
+            return len(a & b) / len(a | b)
+
+        def minhash(s, perms=256, seed=0):
+            rng = np.random.default_rng(seed)
+            p = 2_147_483_647                                    # a large prime
+            a = rng.integers(1, p, perms); b = rng.integers(0, p, perms)
+            h = np.array([zlib.crc32(x.encode()) % p for x in s])  # one integer per shingle
+            return ((a[:, None] * h[None, :] + b[:, None]) % p).min(axis=1)  # min per hash function
+
+        x = "How do I reset my password if I no longer have access to my email account"
+        y = "How can I reset my password if I no longer have access to my old email account"
+        A, B = shingles(x), shingles(y)
+        est = np.mean(minhash(A) == minhash(B))
+        print(f"exact Jaccard {jaccard(A, B):.3f}   MinHash estimate {est:.3f}")
+        print(round(jaccard(A, B), 3))
+      answer: 0.526
+      tolerance: 0.002
+      explain: 'Exact Jaccard is 0.526: changing two words breaks every 3-gram that touches them. MinHash with 256 hash functions estimates 0.516; its error is about √(J(1−J)/256) ≈ 0.03, which is why real pipelines use 128–256 functions. At a 0.7–0.8 threshold these two would not be merged; at the meaning level they are the same request, which only semantic (embedding) dedup catches.'
+  breakit:
+    - title: GPT-4-level scores from a 13B model
+      symptoms: 'A 13B model fine-tuned on a "clean" dataset scores about 95% on GSM8K and over 80% on HumanEval, above GPT-4''s 67% on HumanEval. The training data passed n-gram decontamination against both benchmarks.'
+      postmortem: 'This is Yang et al.''s demonstration (2023): the training set contained rephrased and translated versions of the test questions. Rephrasing keeps the meaning but breaks every long n-gram, so the standard check finds nothing. They also found such rephrased copies in real datasets: 12.8% of HumanEval in CodeAlpaca, 15.4% of the MATH test set in MATHInstruct. Fix: embedding search for each test item''s nearest training examples, then an LLM judge on the top matches; treat large jumps as suspicious; keep a private or post-dated test set.'
+  explain:
+    prompt: Explain how you clean and mix SFT data, in under a minute.
+    script: |
+      I clean SFT data in four steps and check each one with an eval. First deduplicate: exact copies, then near-duplicates with MinHash on n-gram shingles, then examples that mean the same thing using embeddings. Duplicates get memorized; deduplication made models emit memorized text about ten times less. Second, decontaminate against every benchmark I'll report: n-gram overlap catches copies, but not rephrased questions, so I add an embedding search and an LLM check. Third, filter: heuristics for broken examples, then a reward model or judge for quality, plus difficulty and diversity. Small filtered sets often beat big ones: AlpaGasus beat Alpaca with 9 thousand of its 52 thousand examples. But judges like long answers, so I always compare against a longest-responses baseline.
+
+      Finally I mix skill-specific sets and set proportions by ablation: remove one set, see what drops. General chat levels off around a thousand examples, while math and code keep improving with more data. And for a narrow fine-tune, I mix some general data back in so the model keeps its general ability.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+
+## Before you start
+
+<Refresher title="Where the candidate data comes from">
+SFT data comes from people, real user prompts, models (synthetic data) and converted datasets, usually all at once. Merging sources creates duplicates, overlaps with benchmarks, and uneven quality. See [where SFT data comes from](/fine-tuning/data/sft-data-sources/).
+</Refresher>
+
+<Refresher title="Per-token loss as a difficulty signal">
+The SFT loss is the average cross-entropy per answer token. A low loss means the model already predicts the answer well; a high loss means there's more to learn. Comparing the loss with and without the instruction shows how much the instruction helps. See [SFT mechanics](/fine-tuning/sft/sft-mechanics/).
+</Refresher>
+
+<Refresher title="What SFT mostly teaches">
+SFT mostly teaches format and style, which few examples can teach (LIMA: 1,000). Skills with right answers, such as math and code, need much more data, with correct answers. See [instruction tuning](/fine-tuning/sft/instruction-tuning/).
+</Refresher>
+
+## The problem
+
+You've collected candidate data from several sources: half a million examples, say. Training on all of it as-is goes wrong in four ways:
+
+- **Duplicates.** The same prompt appears many times, from several sources or from a generator that repeats itself. Repeated examples get extra weight and get memorized.
+- **Benchmark leaks.** Some training prompts are the eval questions, copied or rephrased, so your scores are inflated.
+- **Bad examples.** Empty, truncated, wrong or boilerplate answers. In Alpaca, "Design a company logo" had the answer `<nooutput>`, and one example classified a banana as an animal.
+- **The wrong balance.** One huge set, for example math, crowds out the others, and a skill you care about gets worse.
+
+**Fixing these usually means training on less data, and the model gets better.** AlpaGasus kept **9,229 of Alpaca's 52,002** examples and beat the full set. Training time fell from 80 to 14 minutes.
+
+## The idea
+
+**Clean in a fixed order, then choose the mix by experiment.**
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="The cleaning and mixing pipeline. Each step removes a different problem; the mix is then set by training small models and reading per-skill evals."
+	chart={`flowchart LR
+  A["raw pool<br/>(all sources)"] --> B["1. deduplicate<br/>exact → MinHash → semantic"]
+  B --> C["2. decontaminate<br/>n-gram + embedding/LLM"]
+  C --> D["3. filter<br/>heuristics → judge/RM →<br/>difficulty + diversity"]
+  D --> E["4. mix skill sets<br/>(+ general data)"]
+  E --> F["train small,<br/>per-skill evals"]
+  F -->|"adjust"| E`}
+/>
+</Redraw>
+
+The order matters:
+
+- **Deduplicate first.** It makes every later step cheaper.
+- **Decontaminate before filtering.** That way a good-looking leaked example can't win a quality score.
+- **Mix last,** because the mix is about how much of each clean set to use.
+
+**How much data each skill needs** is decided before collection: see [building SFT data](/fine-tuning/data/sft-data-sources/#step-2-decide-how-much-data-each-skill-needs). This page starts from the pile you collected.
+
+## Step 1: deduplicate
+
+### Why duplicates hurt
+
+**Duplicated data gets memorized, and it leaks into your evaluation splits.** Lee et al. (2021) studied pretraining text:
+
+- **Duplicates are common.** 3.04% of C4's training examples were near-duplicates, and 13.6% of RealNews's.
+- **Duplicates get memorized.** A 1.5B model trained on the original data emitted memorized training text in **1.93%** of its generations. Trained on the deduplicated data, **0.19%**: about **10× less**.
+- **Duplicates leak into evaluation.** 4.6% of C4's validation examples had a near-duplicate in the training set, so validation scores were partly memorization.
+
+SFT sets have the same problem, often worse:
+
+- **Synthetic generators repeat themselves.**
+- **Popular datasets are merged into one another,** so the same examples arrive from several sources.
+- **The same prompt often appears with several different answers.**
+
+### Three levels
+
+**1. Exact.** Normalize the text (lowercase, collapse whitespace, strip punctuation), hash it, and drop identical hashes. It's cheap, and it misses anything changed by one word.
+
+**2. Near-duplicate, with MinHash.** Split each text into overlapping n-grams called **shingles**, then compare the two sets of shingles with **Jaccard similarity**: shared shingles divided by all shingles.
+
+$$
+J(A,B)=\frac{|A\cap B|}{|A\cup B|}
+$$
+
+Comparing every pair is too slow for a million examples. **MinHash** gets around that:
+
+- Apply a random hash function to every shingle, and keep only the smallest value.
+- For two texts, the smallest values match with probability exactly equal to their Jaccard similarity.
+- With 128–256 hash functions, the share that match estimates $J$ to within about ±0.03.
+- A further step, locality-sensitive hashing (LSH), finds the likely-similar pairs without comparing every pair.
+
+Typical settings:
+
+| Pipeline | Shingles | Jaccard threshold | Hash functions |
+|---|---|---|---|
+| The Stack (BigCode) | 5-grams | 0.7 | 256 |
+| C4 (Lee et al.) | 5-grams | about 0.8 | 9,000 |
+
+**Use shingles of about 5 words, not single words.** With single words, unrelated texts that use common words look similar. BigCode found that 5-grams cut false matches sharply.
+
+**3. Semantic, with embeddings.** Embed each example, cluster the embeddings, and within each cluster drop examples whose cosine similarity to an already-kept example is above a threshold. This catches the same request written in different words.
+
+- **SemDeDup** used this on image-text data. It removed **37%** of a dataset with no loss in performance, and 50% with under 0.5% loss.
+- **Llama 3** used it for SFT data. It clustered dialogs with RoBERTa embeddings, sorted each cluster by quality × difficulty, and kept an example only if it wasn't too similar to the ones already kept. So in each group of similar examples, **the best one survives**.
+
+<Callout variant="trap" title="Compare the prompts on their own, not the whole example">
+**The problem.** Synthetic data often asks the teacher the same question several times. Say your set has these three examples:
+
+| Prompt | Answer |
+|---|---|
+| "Where is my order #1042?" | "Sorry for the wait! It left our warehouse on Monday…" |
+| "Where is my order #1042?" | "Your order is on its way and should arrive by Friday…" |
+| "Where is my order #1042?" | "Thanks for asking. Tracking shows it's in transit…" |
+
+If you deduplicate on the **whole example** (prompt + answer together), these are three different texts, so all three are kept. The model then trains on that one question three times, which has the same effect as copying it three times.
+
+**The fix.** Deduplicate on the **prompt only**. When several examples share a prompt, keep the best answer (or at most two). Do this across all your sources together, because two public datasets often contain the same prompts.
+</Callout>
+
+<Checkpoint q="Two prompts, 'How do I reset my password?' and 'I forgot my password, how can I change it?', survive MinHash dedup at threshold 0.8. Why, and what would catch them?">
+They share almost no 5-word shingles, so their Jaccard similarity is near zero. MinHash compares wording, not meaning. Semantic deduplication catches them: embed both, and drop one if their cosine similarity is above the threshold. Keep the copy with the better answer.
+</Checkpoint>
+
+## Step 2: decontaminate
+
+### Why it matters
+
+**If the eval questions are in your training data, your scores measure memory, not skill.** The risk is real. Popular datasets are often built from the same sources the benchmarks were built from, and synthetic generators reproduce famous test questions they saw in pretraining.
+
+### The standard check: n-gram overlap
+
+Compare each eval item with the training data, and flag it if they share long n-grams. **Tülu 3's rule:**
+
+- a test item counts as matched if **8-grams** shared with a training example cover **more than 50%** of its tokens;
+- a training dataset counts as contaminated if it matches more than 2% of an eval's items;
+- a contaminated dataset is removed whole if that doesn't hurt performance much; otherwise only the matching examples are removed.
+
+Even curated open datasets had to be cleaned:
+
+| Dataset | Overlapped with | Removed |
+|---|---|---|
+| NuminaMath-TIR | MATH | 11.3% |
+| WildChat (GPT-4 subset) | safety evals | 5.4% |
+| Evol CodeAlpaca | HumanEval | 3.5% |
+| WildGuardMix | safety evals | 1.1% |
+| WildJailbreak | safety evals | 0.7% |
+
+### What it misses: rephrased questions
+
+**A rephrased or translated test question shares no long n-grams with the original, so the n-gram check passes it.** Yang et al. (2023) showed how far that goes. They fine-tuned models on rephrased versions of the test sets:
+
+| Model | Benchmark | Normal | Trained on rephrased test items |
+|---|---|---|---|
+| Llama 2 13B | GSM8K | 28.7 | **95.3** |
+| Llama 2 13B | MMLU | 54.8 | **89.9** |
+| CodeLlama 13B | HumanEval | 36.0 | **81.1** (GPT-4: 67.0) |
+
+All of these passed n-gram decontamination.
+
+They also found rephrased copies in real, popular datasets:
+
+- **CodeAlpaca:** 12.8% of HumanEval.
+- **Evol-Instruct-Code:** 7.9% of HumanEval.
+- **MATHInstruct:** 15.4% of the MATH test set.
+
+**Their fix, the "LLM decontaminator":**
+1. For each test item, use embedding search to find the most similar training examples.
+2. Ask a strong LLM whether any of them is the same question.
+
+On rephrased MMLU items it scored F1 0.94–0.97. The n-gram check scored 0.
+
+**For your own evaluation set,** for example one drawn from your product logs, split by **time** (train on older logs, test on newer ones) or by **cluster**, so that near-duplicates can't land on both sides.
+
+<Checkpoint q="Your training data passed 8-gram decontamination against GSM8K, but the model's GSM8K score jumped from 30 to 80 after adding a new math dataset. What do you do?">
+Suspect rephrased contamination. Run an embedding search for each GSM8K question's nearest neighbours in the new dataset, and have an LLM judge whether they're the same problem. Remove the matches and re-evaluate. Also confirm the gain on a math eval the dataset couldn't have seen: one published after it, or a private set.
+</Checkpoint>
+
+## Step 3: filter for quality, difficulty and diversity
+
+The methods below go roughly from cheapest to most targeted. Modern pipelines combine several.
+
+### Heuristics first
+
+These rules are cheap and catch the obvious junk. Drop examples that have:
+
+- empty or truncated answers;
+- "As an AI language model…" boilerplate;
+- mentions of other models or companies (Tülu 3 filtered "OpenAI");
+- the wrong language;
+- extreme lengths;
+- broken markup or code that doesn't parse.
+
+Also drop **mismatched pairs**, where the answer doesn't respond to the prompt.
+
+### Score each example with an LLM judge or a reward model
+
+**AlpaGasus** (2023):
+- **How:** ChatGPT rated the **accuracy** of each Alpaca example from 0 to 5, and only examples scoring **≥ 4.5** were kept: **9,229 of 52,002** (17.75%).
+- **Chat:** the 9k model beat Alpaca-52k on all four chat test sets, judged by GPT-4.
+- **Small sets were enough:** about 6k high-quality examples already roughly matched Alpaca.
+- **The catch:** MMLU went *down*, 38.8 vs 40.9 at 7B. The filter kept the examples that looked best, and some knowledge went with the discarded ones.
+
+**Llama 3** combined two scorers. An example counted as high quality if it was in the **top quarter of reward-model scores**, or got the top score from a Llama-based judge. The judge used a 3-point scale for general English and a 2-point scale for code.
+
+### Add difficulty and diversity
+
+**High quality isn't enough. You also want hard examples, and you want them varied.**
+
+- **Deita** (2023) scored every example for **complexity** and **quality**. It trained a small scorer on ChatGPT's rankings of Evol-Instruct-style variants, and multiplied the two scores. It then went down the ranking and kept an example only if it **wasn't too close in embedding space** to one already chosen.
+  - With **6K** examples, Mistral-7B reached 7.22 on MT-Bench and 80.8% on AlpacaEval.
+  - That rivals models trained on over 10× more data.
+- **IFD** (Cherry LLM, 2023) lets the model being trained judge difficulty, with no external judge:
+
+$$
+\mathrm{IFD}(Q,A)=\frac{s_\theta(A\mid Q)}{s_\theta(A)}
+$$
+
+The two terms are the model's loss on the answer **with** the instruction and **without** it. How to read the score:
+
+- **Near 0:** the instruction makes the answer easy, so there's little to learn.
+- **Near 1:** the instruction barely helps; a hard example.
+- **Above 1:** the pair is probably mismatched; drop it.
+
+The top **5%** of Alpaca by IFD beat training on all of Alpaca: AlpacaEval 34.7 vs 26.5. In human evaluation it won 49, tied 25 and lost 26 out of 100.
+
+- **LESS** (2024) selects data **for a target task**. It computes a compressed gradient for each training example: LoRA gradients, shrunk with a random projection. It then keeps the examples whose gradients point in the same direction as a few examples of the target task.
+  - Training on the selected **5%** often beat training on the full dataset, on MMLU, TydiQA and BBH.
+  - A small model's selection also worked for larger models and other model families.
+
+### The baseline every method must beat: the longest answers
+
+**Simply keeping the 1,000 examples with the longest responses is very hard to beat.** "Long Is More" (Zhao et al., 2024) tested this on Llama-2-7B:
+
+| SFT data | Size | AlpacaEval 2 |
+|---|---|---|
+| AlpaGasus-1k (judge-filtered) | 1,000 | 2.69 |
+| LIMA | 1,000 | 2.74 |
+| Alpaca, all of it | 52,002 | 2.74 |
+| **Alpaca, 1k longest** | 1,000 | **3.16** |
+| Alpaca, 1k longest, answers rewritten by GPT-3.5 | 1,000 | **6.00** |
+
+Humans preferred the 1k-longest model to Alpaca-52k **71%** of the time. Longer, more detailed answers really do teach a more helpful style.
+
+<Callout variant="trap" title="LLM judges like long answers, so check what your filter kept">
+In the length-controlled AlpacaEval paper, asking the same model to be more or less verbose moved its win rate from **22.9% to 64.3%**. Correcting for length raised the benchmark's agreement with human Chatbot Arena rankings from 0.94 to 0.98. If you filter or evaluate with an LLM judge, compare answer lengths before and after, use a length-controlled judge, and include a "longest-N" baseline.
+</Callout>
+
+| Method | Signal | Cost | Use it for |
+|---|---|---|---|
+| Heuristics | rules | very low | always, first |
+| LLM judge or reward model | quality score | one call per example | general quality |
+| Deita | complexity × quality + diversity | trained scorers + embeddings | picking a small, strong general set |
+| IFD | your own model's loss with and without the instruction | two forward passes per example | difficulty, and finding mismatched pairs |
+| LESS | gradient similarity to target-task examples | a warm-up LoRA run + gradients | data for one target task |
+| Longest-N | response length | free | the baseline to compare against |
+
+<Checkpoint q="A selection method's chosen 10k examples beat a random 10k on an LLM-judged chat benchmark. What two checks would you run before trusting it?">
+1. Compare against a longest-N baseline, and check the chosen set's answer lengths. The win may just be longer answers that the judge prefers.
+2. Check other evals: a knowledge benchmark such as MMLU, and any skill benchmarks. Filtering can trade knowledge or coverage for chat style, as AlpaGasus did on MMLU.
+</Checkpoint>
+
+## Step 4: mix the skills
+
+### Build the mix from skill-targeted sets
+
+Modern mixes are put together from **one set per skill**: general chat, math, code, instruction following, safety, multilingual. That way you can measure each skill, and raise or lower its share. To read the effect of each set, **remove one at a time** and retrain. Tülu 3's ablation with Llama-3.1-8B:
+
+| Removed from the mix | Average | What fell |
+|---|---|---|
+| nothing (full mix) | 60.1 | — |
+| WildChat (real user prompts) | 58.9 | AlpacaEval 2: 12.4 → 7.5 |
+| safety data | 58.0 | safety: 93.1 → 74.7 |
+| persona data | 58.6 | IFEval: 72.8 → 53.6 |
+| math data | 58.2 | GSM8K: 76.2 → 64.1; MATH: 31.5 → 23.5 |
+
+**Each set carries its own skill, and its effect barely shows in the average.** Read the per-skill columns. They then added data where a skill lagged, and downsampled very large sets.
+
+### Amount matters more than ratio; skills conflict at scale
+
+Dong et al. mixed math, code and general data in different amounts and ratios, and found three things:
+
+- **The amount of each skill's data matters more than the ratio between them.** "The data ratio is insignificant."
+- **Skills help each other at low data, and conflict at high data.** With little data, mixing improved all three; with full data, they got in each other's way.
+- **Training on them one after another causes forgetting:**
+
+| 7B model | GSM8K | HumanEval | MT-Bench (general) |
+|---|---|---|---|
+| Only general data | 11.1 | 10.4 | 5.88 |
+| Only math data | 49.1 | 6.7 | 2.53 |
+| All mixed together (multi-task) | 47.5 | 14.6 | 5.76 |
+| One after another (sequential) | 31.4 | 15.9 | 5.72 |
+| **DMT: specialist data, then general + a little specialist** | 41.9 | 17.7 | **6.08** |
+
+Mixing everything at once kept math best. Sequential training lost a third of the math gain. Their two-stage DMT method kept general ability best, with less forgetting. **Default to one mixed run.** Use DMT when general ability matters most.
+
+### Make mix experiments cheap
+
+- **Run ablations on samples.** "Fixing It in Post" ran its mix ablations on 10% samples of each mix, about 100k examples, before building the full 808k-example TuluTalk.
+- **Adjust over rounds.** Llama 3 retrained several times and adjusted its mix each round, based on per-skill evals.
+- **Tag every example** with its skill, quality and difficulty, as TuluTalk did with Magpie's tags. Changing the mix then becomes a query, not a new data pipeline.
+
+<Checkpoint q="You remove your safety dataset (10% of the mix) and the average score barely changes. Is it safe to drop?">
+Not without looking at the safety column. In Tülu 3, removing safety data lowered the average by only 2 points but dropped the safety score from 93.1 to 74.7. Averages hide per-skill effects. Read the eval that the removed set targets, then decide.
+</Checkpoint>
+
+## Keeping general ability: mix general data back in
+
+**If you fine-tune only on a narrow task, the model loses general ability.** It stops following other instructions well, or chatting sensibly. The cheapest fix is **replay**: keep a share of general instruction data in the mix.
+
+Huang et al. (2024) fine-tuned Alpaca-7b on five new tasks, then measured its general ability:
+
+| Alpaca-7b | MMLU | AlpacaEval win rate |
+|---|---|---|
+| Before the new tasks | 41.0 | 21.1 |
+| After, no general data | 34.1 | 8.8 |
+| After, with **1%** of the general data replayed | 36.9 | **19.5** |
+| After, with 10% replayed | 36.4 | 20.1 |
+
+- **A small amount of general data recovered most of the chat quality.**
+- **Knowledge (MMLU) recovered less.** Replay limits forgetting; it doesn't fully undo it.
+- **Forgetting grows with model size.** Luo et al. found that larger models (1.1B up to 7.1B) forgot more domain knowledge during fine-tuning.
+
+Start with a few percent of general data, and raise it if your general eval drops. How to *measure* forgetting, and the other fixes (LoRA, lower learning rates, regularization), are on the [catastrophic forgetting](/post-training/failure-modes/catastrophic-forgetting/) page. Replay for continued pretraining is on [continued pretraining](/fine-tuning/sft/continued-pretraining/#2-replay-mix-the-old-data-back-in).
+
+## Decide
+
+<DecisionTree
+	title="What's wrong with your SFT data?"
+	start="symptom"
+	nodes={[
+		{ id: 'symptom', q: 'What are you seeing after training?', options: [{ label: 'A benchmark score that looks too good, or jumped suddenly', result: 'decon' }, { label: 'The model repeats training examples word for word', result: 'dedup' }, { label: 'Junk in outputs: boilerplate, broken answers, wrong facts', result: 'filter' }, { label: 'One skill improved, another got worse', next: 'which' }, { label: 'Too much data for the compute budget', result: 'select' }] },
+		{ id: 'which', q: 'Was the drop in general ability (chat, instruction following) after training on narrow data?', options: [{ label: 'Yes', result: 'replay' }, { label: 'No, between two specialist skills', result: 'mix' }] },
+	]}
+	results={[
+		{ id: 'decon', title: 'Decontaminate properly', body: 'n-gram overlap against every eval, then embedding search plus an LLM judge for rephrased copies. Confirm the gain on a private or post-dated test set.' },
+		{ id: 'dedup', title: 'Deduplicate at all three levels', body: 'Exact, MinHash near-duplicates (5-gram shingles, Jaccard 0.7–0.8), then semantic. Deduplicate prompts, not just pairs, and keep the best copy per group.' },
+		{ id: 'filter', title: 'Filter for quality', body: 'Heuristics first, then a reward model or LLM judge; drop mismatched pairs (IFD above 1). Check that the kept set did not just get longer.' },
+		{ id: 'replay', title: 'Mix general data back in', body: 'Replay a few percent of general instruction data in the same run (1% recovered most chat quality in Huang et al.); consider LoRA. Measure a general eval every run.' },
+		{ id: 'mix', title: 'Rebalance the mix by ablation', body: 'Per-skill evals; remove or downsample one set at a time; add data for the lagging skill. Train mixed, not one skill after another.' },
+		{ id: 'select', title: 'Select a smaller, stronger subset', body: 'Score quality and difficulty (judge or Deita-style, IFD), keep a diverse set with per-topic quotas, or use LESS for one target task. Compare with random and longest-N baselines.' },
+	]}
+/>
+
+## Using it
+
+A compact cleaning pass with `datasketch` for MinHash. Exact dedup, near-dup dedup on prompts, n-gram decontamination, and heuristics:
+
+```python
+import hashlib, re
+from datasketch import MinHash, MinHashLSH
+
+def norm(t):            return re.sub(r"\s+", " ", t.lower()).strip()
+def words(t):           return norm(t).split()
+def shingles(t, n=5):   w = words(t); return {" ".join(w[i:i+n]) for i in range(max(1, len(w)-n+1))}
+
+def minhash(t, perms=256):
+    m = MinHash(num_perm=perms)
+    for s in shingles(t):
+        m.update(s.encode())
+    return m
+
+def clean(examples, eval_items, jaccard=0.8, n=8):
+    # 1. exact dedup on the prompt
+    seen, out = set(), []
+    for ex in examples:
+        h = hashlib.md5(norm(ex["prompt"]).encode()).hexdigest()
+        if h not in seen:
+            seen.add(h); out.append(ex)
+
+    # 2. near-duplicate dedup on the prompt (keep the first; sort by quality beforehand to keep the best)
+    lsh, kept = MinHashLSH(threshold=jaccard, num_perm=256), []
+    for i, ex in enumerate(out):
+        m = minhash(ex["prompt"])
+        if not lsh.query(m):
+            lsh.insert(str(i), m); kept.append(ex)
+
+    # 3. n-gram decontamination: drop a training example if it covers > 50% of any eval item's tokens
+    def grams(w): return {tuple(w[i:i+n]) for i in range(len(w)-n+1)}
+    def covered(test_w, train_grams):
+        hit = [False] * len(test_w)
+        for i in range(len(test_w)-n+1):
+            if tuple(test_w[i:i+n]) in train_grams:
+                hit[i:i+n] = [True] * n
+        return sum(hit) / max(1, len(test_w))
+    evals = [words(e) for e in eval_items]
+    def contaminated(ex):
+        g = grams(words(ex["prompt"] + " " + ex["response"]))
+        return any(covered(e, g) > 0.5 for e in evals)   # in production, index eval n-grams instead
+
+    # 4. heuristics
+    bad = re.compile(r"as an ai language model|openai|<nooutput>", re.I)
+    return [ex for ex in kept
+            if not contaminated(ex) and ex["response"].strip() and not bad.search(ex["response"])]
+```
+
+Then score what's left (a reward model or judge, plus difficulty), add semantic dedup with your embedding model, and build the mix from tagged, skill-specific sets.
+
+**Checklist:**
+
+- **Dedup:** exact → MinHash on prompts (5-grams, 0.7–0.8) → semantic. Keep the best copy in each group.
+- **Decontaminate:** against every eval you'll report. n-gram matching, plus embedding and LLM checks for rephrasings. Split your own test sets by time or cluster.
+- **Filter:** heuristics → reward model or judge → difficulty and diversity. Watch answer length. Compare with random and longest-N baselines.
+- **Mix:** one set per skill, set by remove-one ablations on samples, trained in one mixed run, with a few percent general data for narrow tasks.
+- **Read per-skill evals, never just the average.**
+
+## The whole idea in six lines
+
+1. Clean in order: **deduplicate → decontaminate → filter → mix**, checking each step with evals.
+2. **Deduplicate** exactly, then with MinHash on 5-gram shingles (Jaccard 0.7–0.8), then by meaning; duplicates get memorized (Lee et al.: about 10× more).
+3. **Decontaminate** with n-grams (Tülu 3: 8-grams, more than 50% of a test item's tokens), but add embedding and LLM checks: rephrased test items pass n-gram checks.
+4. **Filter** with heuristics, a judge or reward model, difficulty and diversity (AlpaGasus, Deita, IFD, LESS). Small curated sets often win, but judges like long answers: always compare with longest-N.
+5. **Mix** skill-specific sets, set by remove-one ablations; the amount of each skill's data matters more than the ratio; train mixed, not one skill after another.
+6. For narrow fine-tunes, **replay** some general data: 1% recovered most chat quality.

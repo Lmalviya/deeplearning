@@ -56,15 +56,13 @@ export const AREAS = [
 	{
 		id: 'fine-tuning',
 		label: 'Fine-tuning',
-		blurb: 'When to fine-tune, parameter-efficient methods, and teaching new capabilities.',
+		blurb: 'When to fine-tune, how SFT works, SFT data and parameter-efficient methods.',
 		topics: [
 			{ id: 'foundations', label: 'Foundations' },
 			{ id: 'sft', label: 'Training methods' },
 			{ id: 'data', label: 'SFT data' },
 			{ id: 'peft', label: 'Parameter-efficient (PEFT)' },
 			{ id: 'training', label: 'Running a fine-tune' },
-			{ id: 'failure-modes', label: 'What goes wrong' },
-			{ id: 'capabilities', label: 'Teaching a skill' },
 		],
 	},
 	{
@@ -76,6 +74,15 @@ export const AREAS = [
 			{ id: 'rewards', label: 'Rewards' },
 			{ id: 'methods', label: 'Methods' },
 			{ id: 'practice', label: 'In practice' },
+		],
+	},
+	{
+		id: 'post-training',
+		label: 'Post-training: problems & skills',
+		blurb: 'What goes wrong after training and how to teach a skill, across SFT, preference tuning and RL.',
+		topics: [
+			{ id: 'failure-modes', label: 'What goes wrong' },
+			{ id: 'capabilities', label: 'Teaching a skill' },
 		],
 	},
 	{

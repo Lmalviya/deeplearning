@@ -7,7 +7,7 @@ sidebar:
   order: 1
 level: beginner
 prerequisites: [pretraining/objectives/causal-language-modeling]
-related: [fine-tuning/foundations/sft-vs-preference-and-rl, alignment/foundations/why-alignment, fine-tuning/peft/peft-overview]
+related: [fine-tuning/foundations/sft-vs-preference-and-rl, alignment/foundations/rl-for-llms, fine-tuning/peft/peft-overview]
 created: 2026-12-06
 last_reviewed: 2026-12-06
 review_interval_days: 14
@@ -240,7 +240,7 @@ SFT gets a model to behave like an assistant. It has three built-in limits, and 
 
 **2. It practises on perfect text, but generates from its own.** In training, the model predicts each next token after the *correct* previous tokens, taken from the example. This is called **teacher forcing**. In use, it predicts after the tokens *it* generated. As long as it doesn't slip, the two look the same. After one mistake, it's in a situation it never practised: continuing from a wrong step.
 
-*Example.* In a math solution, the model writes "12 × 4 = 46" in step two. Every training example had correct steps, so it has never seen text that continues from a wrong one. It doesn't notice and repair the mistake; it builds the rest of the solution on 46. This gap between training and use is called **exposure bias**. It's explained in [instruction tuning](/fine-tuning/sft/instruction-tuning/#exposure-bias-training-on-perfect-text-generating-from-your-own), and how to diagnose and fix it in [fixing exposure bias and repetition](/fine-tuning/failure-modes/exposure-bias-and-repetition/).
+*Example.* In a math solution, the model writes "12 × 4 = 46" in step two. Every training example had correct steps, so it has never seen text that continues from a wrong one. It doesn't notice and repair the mistake; it builds the rest of the solution on 46. This gap between training and use is called **exposure bias**. It's explained in [instruction tuning](/fine-tuning/sft/instruction-tuning/#exposure-bias-training-on-perfect-text-generating-from-your-own), and how to diagnose and fix it in [fixing exposure bias and repetition](/post-training/failure-modes/exposure-bias-and-repetition/).
 
 **3. It can't be better than its examples.** The best a perfectly trained SFT model can do is reproduce its writers, including their mistakes and their style. For hard tasks, such as competition math or long code, people can't write enough perfect answers, and the model can't learn to go beyond the ones they did write.
 
@@ -363,7 +363,7 @@ Both improve answers the model already produces: preferences compare them, RLVR 
 | Should I fine-tune at all, or prompt, or use RAG? | [When to fine-tune](/fine-tuning/foundations/when-to-fine-tune/) |
 | How SFT works: loss, templates, what it learns, exposure bias | the SFT section of this area |
 | Doing it cheaply | [PEFT](/fine-tuning/peft/peft-overview/) |
-| Reward models, PPO, DPO, GRPO, RLVR | the alignment area, starting from [why alignment](/alignment/foundations/why-alignment/) |
+| Reward models, PPO, DPO, GRPO, RLVR | the alignment area, starting from [RL for LLMs](/alignment/foundations/rl-for-llms/) |
 
 ## The whole idea in five lines
 

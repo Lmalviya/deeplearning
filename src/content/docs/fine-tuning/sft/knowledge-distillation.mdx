@@ -7,7 +7,7 @@ sidebar:
   order: 4
 level: intermediate
 prerequisites: [fine-tuning/sft/instruction-tuning, foundations/math/kl-divergence]
-related: [foundations/building-blocks/softmax, fine-tuning/failure-modes/exposure-bias-and-repetition, fine-tuning/sft/continued-pretraining, foundations/losses/label-smoothing]
+related: [foundations/building-blocks/softmax, post-training/failure-modes/exposure-bias-and-repetition, fine-tuning/sft/continued-pretraining, foundations/losses/label-smoothing]
 created: 2026-12-07
 last_reviewed: 2026-12-07
 review_interval_days: 7
@@ -414,9 +414,9 @@ Reverse KL(student ‖ teacher): it penalises the student for putting probabilit
 
 ## The limit of all three: the student never trains on its own outputs
 
-In every type above, the student only trains on text it didn't write: the teacher's answers, or the dataset's text with the teacher's probabilities attached. At inference the student continues from **its own** tokens. After one early mistake it's in a situation it never trained on, and errors can compound. That's [exposure bias](/fine-tuning/failure-modes/exposure-bias-and-repetition/), and distilled students suffer it too, especially on long reasoning.
+In every type above, the student only trains on text it didn't write: the teacher's answers, or the dataset's text with the teacher's probabilities attached. At inference the student continues from **its own** tokens. After one early mistake it's in a situation it never trained on, and errors can compound. That's [exposure bias](/post-training/failure-modes/exposure-bias-and-repetition/), and distilled students suffer it too, especially on long reasoning.
 
-The fix is to let the student generate and have the teacher grade what it actually produced, token by token: **on-policy distillation**. The GKD paper frames it as a dial: λ = 0 is supervised distillation on fixed data, λ = 1 trains only on the student's own samples. Because it is a reinforcement-learning-style loop, it gets its own page after RLHF and GRPO. The [exposure bias page](/fine-tuning/failure-modes/exposure-bias-and-repetition/) shows its results.
+The fix is to let the student generate and have the teacher grade what it actually produced, token by token: **on-policy distillation**. The GKD paper frames it as a dial: λ = 0 is supervised distillation on fixed data, λ = 1 trains only on the student's own samples. Because it is a reinforcement-learning-style loop, it gets its own page after RLHF and GRPO. The [exposure bias page](/post-training/failure-modes/exposure-bias-and-repetition/) shows its results.
 
 <Callout variant="insight" title="Where each type fits in a modern pipeline">
 Pruning plus logit distillation builds the small **base** model (Llama 3.2, Minitron). Sequence-level distillation provides its **SFT** data (Gemma 2, DeepSeek-R1-Distill). On-policy distillation or RL comes **last**, to fix what off-policy training leaves behind.

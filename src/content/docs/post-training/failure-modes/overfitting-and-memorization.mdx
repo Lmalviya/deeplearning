@@ -1,0 +1,552 @@
+---
+title: 'Overfitting and Memorization: When the Model Learns the Examples, Not the Skill'
+description: "Why fine-tuning on a small dataset for many epochs makes a model copy its training examples instead of learning the skill, and what to do about it. The three faces of the problem (overfitting the fine-tuning set, regurgitating training text, memorizing benchmarks), why each happens, which training stages cause or reduce it (pretraining, SFT, DPO, RL, decoding), how to detect it (generation evals instead of validation loss, the extraction test, the partial-prompt contamination test, ruling out false alarms), and the fixes in order of cost: fewer epochs, better data, LoRA and NEFTune, goldfish loss, differential privacy."
+tags: [post-training, failure-modes, sft, rl, memorization, privacy]
+format: learn
+sidebar:
+  order: 3
+level: intermediate
+prerequisites: [fine-tuning/sft/instruction-tuning, foundations/regularization/overfitting-underfitting]
+related: [post-training/failure-modes/catastrophic-forgetting, fine-tuning/data/sft-data-quality-and-mixing, fine-tuning/peft/lora, foundations/regularization/early-stopping]
+created: 2026-12-10
+last_reviewed: 2026-12-10
+review_interval_days: 7
+key_formulas:
+  - label: Extractable memorization (Carlini et al., 2023)
+    tex: '\text{memorized}(s)\iff \operatorname{greedy}\big(f,\;p\big)=s\quad\text{where } [\,p\,\Vert\,s\,]\in\text{training data},\ |p|=k'
+    symbols:
+      - { s: 'p,\ s', m: 'a training sequence split into a prefix of k tokens and the following 50 tokens' }
+      - { s: '\operatorname{greedy}(f,p)', m: 'what the model f generates after the prefix with greedy decoding' }
+      - { s: 'k', m: 'how much context the attacker gives; longer prefixes extract more' }
+  - label: Memorization rate above a baseline
+    tex: '\text{rate}=\frac{\#\,\text{training sequences reproduced exactly}}{\#\,\text{training sequences tested}}\;-\;\frac{\#\,\text{unseen sequences reproduced exactly}}{\#\,\text{unseen sequences tested}}'
+    symbols:
+      - { s: '\text{unseen sequences}', m: 'similar text the model never trained on: it catches boilerplate any model can complete' }
+  - label: Goldfish loss (Hans et al., 2024)
+    tex: '\mathcal{L}=-\frac{1}{|G|}\sum_{i}G_i\,\log p_\theta(x_i\mid x_{<i}),\qquad G_i=0\ \text{with probability }1/k'
+    symbols:
+      - { s: 'G_i', m: 'mask: 1 if token i counts in the loss, 0 if it is dropped (chosen by a hash of the preceding tokens, so a repeated passage drops the same tokens every time)' }
+      - { s: 'k', m: 'one token in k is never trained on, so the model never sees the whole passage as a target (k = 4 in the paper)' }
+  - label: Min-K% Prob (Shi et al., 2024)
+    tex: '\text{Min-}K\%(x)=\frac{1}{|E|}\sum_{x_i\in E}\log p_\theta(x_i\mid x_{<i})'
+    symbols:
+      - { s: 'E', m: 'the K% of tokens in x with the lowest probability (K = 20 by default)' }
+      - { s: '\text{high score}', m: 'even the hardest tokens are likely, so x was probably in the training data' }
+recall:
+  answer: |
+    **Three problems with one cause:** the model learns *the examples* instead of *the skill*. (1) **Overfitting the fine-tuning set:** it copies the training answers' wording, length and format, and fits facts it didn't know, which makes it hallucinate more (Gekhman et al.). (2) **Regurgitation:** it reproduces training text word for word, including personal data and secrets; larger models, duplicated text and longer prompts all mean more extraction (Carlini et al.). (3) **Benchmark memorization:** test questions leaked into training, so scores overstate ability (GSM1k: drops of up to 8%; Qwen2.5-Math completes 54.6% of MATH-500 problems from 60% of the question).
+
+    **Validation loss is a weak signal for LLMs:** InstructGPT's SFT overfit validation loss after 1 epoch, yet 16 epochs gave better human ratings; LIMA found "perplexity does not correlate with generation quality". Choose checkpoints by generation evals.
+
+    **By stage:** pretraining memorizes duplicated and rare text; SFT on small data for many epochs overfits most; DPO fits its preference set to 100% train accuracy in one epoch (Zephyr), and with deterministic preferences its KL anchor weakens (IPO); RL generalizes better than SFT ("SFT memorizes, RL generalizes") but contaminated evals can make any RL reward look good.
+
+    **Detect:** generation evals on held-out prompts per checkpoint; overlap of outputs with training answers; the extraction test (prompt with a training prefix, check the exact continuation); the partial-prompt test for benchmarks; a fresh test set.
+
+    **Fix, cheapest first:** fewer epochs and an earlier checkpoint; dedup, decontaminate, scrub personal data; LoRA and NEFTune; goldfish loss; differential privacy for a real guarantee. Output filters stop exact copies only.
+  chains:
+    - claim: 'Rising validation loss doesn''t mean you should stop an SFT run.'
+      because: 'InstructGPT''s SFT models overfit validation loss after 1 epoch, but more epochs improved reward-model score and human preference; LIMA found perplexity doesn''t track generation quality and chose checkpoints by reading outputs.'
+    - claim: 'Fine-tuning on facts the model didn''t know makes it hallucinate more.'
+      because: 'Gekhman et al. found unknown facts are learned much later than known ones, and once fitted they increase hallucination; with early stopping they were neutral, trained to convergence they were "very harmful" (accuracy 37.5 → 25.8).'
+    - claim: 'Memorization isn''t the same as overfitting.'
+      because: 'Carlini et al. (2019) found memorization "occurs early during training", long before validation loss stops improving, and that dropout and early stopping don''t prevent it; GPT-2 memorized strings that appeared in a single training document.'
+    - claim: 'Deduplicating the training data is the cheapest fix for regurgitation.'
+      because: 'extraction grows log-linearly with how often a sequence is repeated (Carlini et al., 2023), and models trained on deduplicated data emitted memorized text about ten times less often (Lee et al., 2022).'
+    - claim: 'RL generalizes better than SFT on the same task.'
+      because: 'SFT trains toward fixed reference answers, which a model can fit by memorizing; RL only rewards outcomes on its own samples. Chu et al. found RL improved on unseen rule variants where SFT collapsed (V-IRL: RL +11.0, SFT −79.5 points).'
+    - claim: 'An output filter that blocks verbatim copies doesn''t make a model private.'
+      because: 'Ippolito et al. showed that a filter which "perfectly prevents all verbatim memorization" is evaded by small "style-transfer" prompts, and the model then emits near-copies.'
+  numbers:
+    - { meaning: 'Wikipedia articles memorized word for word after 100 epochs, Llama-2-7B: standard loss · goldfish loss k=4 (Hans et al.)', value: '84/100 · 0/100' }
+    - { meaning: 'Training sequences extractable from GPT-J 6B with 50 · 450 tokens of context (Carlini et al., 2023)', value: '33% · 65%' }
+    - { meaning: 'MATH-500, rest of the problem reproduced exactly from the first 60%: Qwen2.5-Math-7B · Llama-3.1-8B (Wu et al.)', value: '54.6% · 3.8%' }
+    - { meaning: 'Largest drop from GSM8K to a fresh look-alike set, GSM1k (Zhang et al.)', value: 'up to 8 points' }
+    - { meaning: 'Membership-inference recall by fine-tuning method, GPT-2 on Wikipedia: head only · full · adapters (Mireshghallah et al.)', value: '81.6 · 19.2 · 15.2' }
+    - { meaning: 'RoBERTa-Large MNLI accuracy: differentially private (ε = 6.7) · non-private (Yu et al.)', value: '87.8 · 90.2' }
+  traps:
+    - 'Stopping SFT when validation loss rises, instead of choosing the checkpoint by generation evals.'
+    - 'Assuming dropout, weight decay or early stopping prevents memorization of personal data.'
+    - 'Calling it memorization when the model completes a licence header or a famous quote that any model would complete.'
+    - 'Trusting a gain on a public benchmark without a fresh or private test set.'
+    - 'Treating a verbatim-output filter as a privacy guarantee.'
+    - 'Training to convergence on new facts and expecting fewer hallucinations.'
+  redraw: 'Three boxes from one cause (learning examples, not skill): copies style / regurgitates text / memorized the test. Under each: detect (generation evals + overlap with training answers · extraction test · partial-prompt test + fresh set). Then fixes by cost: fewer epochs → fix the data (dedup, decontaminate, scrub) → LoRA, NEFTune → goldfish loss → differential privacy. Side note: RL generalizes better than SFT; DPO overfits its preference set.'
+references:
+  - title: Carlini et al. (2019). The Secret Sharer — Evaluating and Testing Unintended Memorization in Neural Networks
+    url: https://arxiv.org/abs/1802.08232
+  - title: Carlini et al. (2021). Extracting Training Data from Large Language Models
+    url: https://arxiv.org/abs/2012.07805
+  - title: Carlini et al. (2023). Quantifying Memorization Across Neural Language Models
+    url: https://arxiv.org/abs/2202.07646
+  - title: Lee et al. (2022). Deduplicating Training Data Makes Language Models Better
+    url: https://arxiv.org/abs/2107.06499
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+  - title: Zhou et al. (2023). LIMA — Less Is More for Alignment
+    url: https://arxiv.org/abs/2305.11206
+  - title: Gekhman et al. (2024). Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?
+    url: https://arxiv.org/abs/2405.05904
+  - title: Mireshghallah et al. (2022). Memorization in NLP Fine-tuning Methods
+    url: https://arxiv.org/abs/2205.12506
+  - title: Jain et al. (2023). NEFTune — Noisy Embeddings Improve Instruction Finetuning
+    url: https://arxiv.org/abs/2310.05914
+  - title: Hans et al. (2024). Be like a Goldfish, Don't Memorize! Mitigating Memorization in Generative LLMs
+    url: https://arxiv.org/abs/2406.10209
+  - title: Yu et al. (2022). Differentially Private Fine-tuning of Language Models
+    url: https://arxiv.org/abs/2110.06500
+  - title: Ippolito et al. (2023). Preventing Generation of Verbatim Memorization in Language Models Gives a False Sense of Privacy
+    url: https://arxiv.org/abs/2210.17546
+  - title: Shi et al. (2024). Detecting Pretraining Data from Large Language Models (Min-K% Prob)
+    url: https://arxiv.org/abs/2310.16789
+  - title: Zhang et al. (2024). A Careful Examination of Large Language Model Performance on Grade School Arithmetic (GSM1k)
+    url: https://arxiv.org/abs/2405.00332
+  - title: Wu et al. (2025). Reasoning or Memorization? Unreliable Results of Reinforcement Learning Due to Data Contamination
+    url: https://arxiv.org/abs/2507.10532
+  - title: Tunstall et al. (2023). Zephyr — Direct Distillation of LM Alignment
+    url: https://arxiv.org/abs/2310.16944
+  - title: Azar et al. (2023). A General Theoretical Paradigm to Understand Learning from Human Preferences (IPO)
+    url: https://arxiv.org/abs/2310.12036
+  - title: Chu et al. (2025). SFT Memorizes, RL Generalizes — A Comparative Study of Foundation Model Post-training
+    url: https://arxiv.org/abs/2501.17161
+practice:
+  recall:
+    - q: In LLM fine-tuning, what's the difference between overfitting and memorization?
+      type: concept
+      level: 1
+      a: |
+        **Overfitting** is a generalization problem: the model fits the fine-tuning set so closely that it gets worse on new inputs. It copies the training answers' wording, length and format, and can start stating facts it learned badly.
+
+        **Memorization** is about specific text: the model can reproduce a training sequence word for word when given its beginning. That's a privacy, copyright and evaluation problem.
+
+        **They don't always come together.** Carlini et al. (2019) found memorization starts early in training, long before validation loss stops improving, so a model can memorize a phone number without overfitting in the usual sense.
+    - q: Your SFT validation loss starts rising after the first epoch. Do you stop training?
+      type: scenario
+      level: 2
+      a: |
+        **Not on that signal alone.** For LLM fine-tuning, validation loss is a weak guide to output quality:
+        - InstructGPT's SFT models "overfit on validation loss after 1 epoch", yet training for 16 epochs improved reward-model score and human preference ratings.
+        - LIMA found "perplexity does not correlate with generation quality" and picked checkpoints between epochs 5 and 10 by reading outputs on a 50-example dev set.
+
+        **What to do:** save checkpoints, generate answers on held-out prompts, and choose by your task metric (and a check that answers aren't copies of training answers).
+    - q: How do you test whether a model memorized its training data?
+      type: concept
+      level: 2
+      a: |
+        **The extraction test** (Carlini et al., 2023): take training sequences, give the model the first k tokens (say 50), generate the next 50 greedily, and count exact matches.
+
+        **Compare against unseen text** of the same kind: boilerplate such as licences or famous quotes gets completed by any model, so subtract that baseline.
+
+        **Make it stronger:** longer prefixes extract more (GPT-J 6B: 33% of sequences at 50 tokens of context, 65% at 450). For personal data, search outputs for names, emails and numbers from the training set, or plant **canaries** (unique fake secrets) and check whether the model completes them.
+    - q: How do you check whether a model's benchmark score is inflated by contamination?
+      type: concept
+      level: 2
+      a: |
+        1. **Partial-prompt test:** give the model the first part of each test question and see if it reproduces the rest exactly. Qwen2.5-Math-7B completed 54.6% of MATH-500 problems from the first 60%; Llama-3.1-8B, 3.8%.
+        2. **A fresh test set** written the same way: GSM1k copied GSM8K's style; some model families dropped up to 8 points on it, frontier models barely moved.
+        3. **Membership scores** such as Min-K% Prob: if even the least likely tokens of a test item are very likely, the item was probably seen.
+        4. **Check your own data** for n-gram overlap with the test set before training.
+  grill:
+    - q: Your fine-tuned support assistant answers a new user with another customer's name and order number from the training conversations. What happened, and what do you do?
+      type: scenario
+      level: 3
+      a: |
+        **What happened:** the model memorized training text. Small fine-tuning sets trained for many epochs make this likely, and a single occurrence can be enough (GPT-2 memorized strings that were in just one training document).
+
+        **Now:** stop serving that model; measure how much leaks with an extraction test on training conversations and a search for personal data in outputs.
+
+        **Fix, in order:** scrub personal data from the training set (replace with placeholders), dedup the conversations, train fewer epochs; use LoRA rather than training only the output head (head-only fine-tuning leaked most in Mireshghallah et al.); if the data is sensitive and you need a guarantee, fine-tune with differential privacy.
+
+        **Don't rely on** an output filter for exact copies: style-changed prompts get around it.
+    - q: '"We use dropout and early stopping, so the model can''t memorize our customers'' data." True?'
+      type: trap
+      level: 2
+      a: |
+        **No.** Carlini et al. (2019) found memorization "occurs early during training" and that "early-stopping and dropout are insufficient to prevent unintended memorization". Only differentially private training removed it in their experiments.
+
+        **What does help:** removing the data (scrubbing, dedup), goldfish loss for verbatim copying, and differential privacy for a formal guarantee.
+    - q: Your DPO run reaches 100% accuracy on the training preference pairs after one epoch. Is that a problem?
+      type: trap
+      level: 3
+      a: |
+        **It's overfitting, but not necessarily harmful.** Zephyr saw exactly this ("after one epoch of DPO training, the model would strongly overfit") and still got its best MT-Bench and AlpacaEval scores after three DPO epochs.
+
+        **Why it happens:** with near-deterministic preferences, DPO's optimum pushes the reward gap toward infinity, so the KL pull toward the reference model gets "weaker and weaker" (Azar et al., the IPO paper).
+
+        **What to do:** judge by generation evals, not train accuracy. If quality drops, train fewer epochs, raise β, or use IPO, which replaces DPO's loss with a bounded squared loss.
+    - q: A model scores 85% on GSM8K but 77% on a fresh set of similar problems. What do you conclude?
+      type: scenario
+      level: 2
+      a: |
+        **Probably benchmark memorization.** GSM1k was built to match GSM8K; models from some families dropped up to 8 points on it, and the drop correlated with how likely the model was to generate GSM8K examples (Spearman 0.36).
+
+        **Check:** run the partial-prompt test on GSM8K questions, and confirm the 8-point gap is beyond the noise for your set size.
+
+        **Report the fresh-set score** as the real ability, and decontaminate your own training data.
+    - q: Why does RL generalize better than SFT on the same task?
+      type: why
+      level: 3
+      a: |
+        **SFT trains toward fixed reference answers**, which the model can match by memorizing patterns of the training examples. **RL rewards the outcome** of the model's own attempts, so it learns what works rather than what a specific answer looked like.
+
+        **Evidence:** Chu et al. trained on card-game arithmetic and navigation, then changed the rules at test time. RL improved on the new rules; SFT collapsed (V-IRL: RL +11.0 points, SFT −79.5).
+
+        **But:** they also found SFT was still needed first to make the output format stable, and RL results need clean evals: random rewards "improved" Qwen2.5-Math on a contaminated benchmark (Wu et al.).
+    - q: You fine-tune a model on 5,000 Q&A pairs about your company's new products. It now invents wrong facts more often, even about old products. Why?
+      type: why
+      level: 3
+      a: |
+        **It was trained on facts it didn't know.** Gekhman et al. found such examples are fitted much later than ones consistent with what the model knows, and once fitted they teach the model to answer confidently without the knowledge, so it hallucinates more.
+
+        **Training length decides the damage:** with early stopping (5–10 epochs on their dev set) the unknown examples were neutral; at convergence (50 epochs) accuracy fell from 37.5 to 25.8.
+
+        **Fix:** stop early by dev accuracy; teach new facts by continued pretraining with paraphrases or put them in retrieval, and keep SFT for behaviour.
+  runit:
+    - prompt: 'You prompt a fine-tuned model with 50-token prefixes of 400 training sequences: 18 continue the next 50 tokens exactly. On 400 similar sequences it never saw, 1 does. What is the memorization rate above the baseline, in percent? (2 decimals)'
+      code: |
+        import numpy as np
+
+        train_hits, train_n = 18, 400
+        unseen_hits, unseen_n = 1, 400
+
+        train_rate = train_hits / train_n
+        unseen_rate = unseen_hits / unseen_n
+        print(f"training {100*train_rate:.2f}%  unseen {100*unseen_rate:.2f}%")
+        print(round(100 * (train_rate - unseen_rate), 2))
+      answer: 4.25
+      tolerance: 0.001
+      explain: 'Training: 18 / 400 = 4.50%. Unseen: 1 / 400 = 0.25%: text any model can complete (boilerplate, common phrases). The memorization caused by training is the difference, 4.25%. Without the baseline you would overstate it.'
+    - prompt: 'The model''s answer to a new prompt and the closest training answer are given in the code. What fraction of the answer''s 4-grams (word sequences of 4) also appear in the training answer? (2 decimals)'
+      code: |
+        import numpy as np
+
+        train = "thanks for reaching out we have issued a full refund to your card it should arrive in five business days"
+        output = "thanks for reaching out we have issued a full refund to your account please allow a few days"
+
+        def ngrams(text, n=4):
+            w = text.split()
+            return [tuple(w[i:i + n]) for i in range(len(w) - n + 1)]
+
+        out_grams = ngrams(output)
+        train_set = set(ngrams(train))
+        copied = np.array([g in train_set for g in out_grams])
+        print(f"{copied.sum()} of {len(out_grams)} 4-grams copied")
+        print(round(copied.mean(), 2))
+      answer: 0.6
+      tolerance: 0.01
+      explain: 'The output has 15 four-word sequences; 9 of them ("thanks for reaching out" through "full refund to your") appear in the training answer, so 0.60. A high overlap on new prompts means the model is pasting training answers instead of writing a fitting one. Compare against the overlap between two different training answers to know what is normal for your data.'
+    - prompt: 'Goldfish loss with k = 4 drops 1 token in 4 from the loss. To train on 20B supervised tokens, how many input tokens must you process, in billions? (1 decimal)'
+      code: |
+        k = 4
+        supervised = 20e9
+        kept = 1 - 1 / k                  # share of tokens that count in the loss
+        inputs = supervised / kept
+        print(f"{inputs/1e9:.1f}B input tokens, {inputs/supervised - 1:.0%} more")
+        print(round(inputs / 1e9, 1))
+      answer: 26.7
+      tolerance: 0.01
+      explain: 'Only 3 tokens in 4 count, so you need 20B / 0.75 = 26.7B input tokens: a third more compute for the same amount of learning signal. That is the price of never training on a full passage.'
+  breakit:
+    - title: The random reward that "improved" math reasoning
+      symptoms: 'Reported results: RL with random rewards, or rewards for wrong answers, raised Qwen2.5-Math-7B''s MATH-500 accuracy. The same training did little or harm on Llama-3.1-8B-Instruct.'
+      postmortem: 'From Wu et al. (2025). Given the first 60% of a MATH-500 problem, Qwen2.5-Math-7B reproduced the rest exactly 54.6% of the time (Llama-3.1-8B: 3.8%), and on LiveMathBench, a newer benchmark, 0.0%. The benchmark was in its training data, so any RL that nudged the model to output what it had memorized looked like a gain. On a clean, freshly generated dataset (RandomCalculation), random rewards gave no reliable improvement and "only correct reward signals" helped. The lesson: before believing an RL or fine-tuning gain, run a contamination check and confirm on data the model can''t have seen.'
+  explain:
+    prompt: Explain overfitting and memorization in LLM fine-tuning, how you detect them and how you fix them, in under a minute.
+    script: |
+      Overfitting and memorization are the model learning the examples instead of the skill. In fine-tuning it shows up three ways: the model copies the training answers' wording and format and fits facts it didn't know, which raises hallucination; it regurgitates training text word for word, including personal data; or a benchmark was in the training data, so the score overstates ability.
+
+      To detect them, I don't trust validation loss alone; InstructGPT overfit it after one epoch while more epochs still improved quality. I choose checkpoints by generation evals on held-out prompts, check how much of the output overlaps with training answers, run an extraction test (prefix in, exact continuation out), and test benchmarks with partial prompts and a fresh set. To fix them, cheapest first: fewer epochs, then the data (dedup, decontaminate, scrub personal data), then LoRA and NEFTune, goldfish loss for verbatim copying, and differential privacy when I need a guarantee. Dropout and early stopping don't stop memorization. RL generalizes better than SFT, but only on clean evals can you tell.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+
+## Before you start
+
+<Refresher title="Overfitting">
+A model overfits when it fits the training set better and better while getting worse on new data: training loss keeps falling, validation loss turns up. See [overfitting and underfitting](/foundations/regularization/overfitting-underfitting/).
+</Refresher>
+
+<Refresher title="Epochs and checkpoints">
+An epoch is one pass over the training set. Small fine-tuning sets are often trained for several epochs, with a checkpoint saved after each, so you can choose which one to keep. See [early stopping](/foundations/regularization/early-stopping/).
+</Refresher>
+
+<Refresher title="Greedy decoding">
+Greedy decoding always picks the most likely next token. With the same prompt it always gives the same output, which makes it the standard way to test whether a model reproduces a training text exactly.
+</Refresher>
+
+## The problem
+
+You fine-tune a 7B model on 2,000 support conversations for 10 epochs. Training loss falls close to zero. Then *(an illustrative case, made of failures the papers below document)*:
+
+- **It pastes old answers.** A new question about a delayed order gets a reply copied from a training conversation about a refund, word for word.
+- **It leaks data.** One reply contains another customer's name and order number from the training set.
+- **It invents policies.** Asked about a product that wasn't in the data, it states a return policy confidently and wrongly.
+- **Your test score lies.** It scores 85% on your test set, but 60 of those test questions were near-copies of training conversations. On a fresh set of tickets it scores much lower.
+
+Each of these is the model learning **the examples instead of the skill**. That's overfitting and memorization: they're the oldest failure in machine learning, but in LLMs they take three specific forms, and the usual signal, validation loss, is less useful than you'd expect.
+
+## The idea
+
+1. **Know the three forms:** overfitting the fine-tuning set (copying style, fitting unknown facts), regurgitating training text, and memorizing benchmarks.
+2. **Know which stages cause them:** pretraining memorizes duplicated and rare text; SFT on small data for many epochs overfits most; DPO overfits its preference set; RL generalizes better, but needs clean evals.
+3. **Detect each one** with the right test: generation evals and copy overlap, the extraction test, the partial-prompt test and a fresh set.
+4. **Fix at the cheapest level that works:** fewer epochs, better data, LoRA and NEFTune, goldfish loss, differential privacy.
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="Three forms of the same failure. Each has its own test; the fixes start with training less and cleaning the data."
+	chart={`flowchart TB
+    A["the model learned the examples,<br/>not the skill"] --> B["copies training answers;<br/>more hallucination"]
+    A --> C["reproduces training text<br/>word for word"]
+    A --> D["benchmark score<br/>too good to be true"]
+    B --> E["generation evals per checkpoint;<br/>overlap with training answers"]
+    C --> F["extraction test:<br/>prefix in, exact continuation out"]
+    D --> G["partial-prompt test;<br/>fresh test set"]
+    E --> H["1. fewer epochs, earlier checkpoint<br/>2. fix the data: dedup, decontaminate, scrub<br/>3. LoRA, NEFTune<br/>4. goldfish loss<br/>5. differential privacy"]
+    F --> H
+    G --> H`}
+/>
+</Redraw>
+
+## Why it happens
+
+### Overfitting the fine-tuning set
+
+**A small dataset trained for many epochs gets fitted, not learned from.** Fine-tuning sets are tiny next to pretraining (thousands of examples, not trillions of tokens), and they're often trained for several epochs. Each pass makes the exact training answers more likely. Past some point the model isn't learning "how to answer support questions" any more; it's learning *these* answers: their phrases, their length, their format.
+
+**The surprise: validation loss is a poor guide for LLMs.**
+
+- **InstructGPT** trained its SFT models for 16 epochs and found they "overfit on validation loss after 1 epoch". Yet "training for more epochs helps both the RM score and human preference ratings, despite this overfitting".
+- **LIMA** trained on 1,000 examples for 15 epochs and reported: "perplexity does not correlate with generation quality". They chose checkpoints between the 5th and 10th epoch by reading outputs on a 50-example dev set.
+
+Why: validation loss scores how likely the model finds *one* reference answer. A model that becomes confident in its own good style can assign the reference lower probability (higher loss) while writing better answers. **The question to ask isn't "is the loss rising?" but "are the generated answers still good, and are they copies?"**
+
+### Fitting facts it didn't know: more hallucination
+
+**Fine-tuning on facts the model didn't know teaches it to answer without knowing.** Gekhman et al. (2024) fine-tuned PaLM 2-S on closed-book questions, some about facts the model already knew, some it didn't:
+
+- Unknown examples "are fitted substantially slower than Known" ones. The best dev accuracy came when the model had fitted most known examples "but only few of the Unknown ones".
+- Once fitted, unknown examples "linearly increase the model's tendency to hallucinate".
+- **Training length decides the damage.** With early stopping (5–10 epochs, chosen on the dev set) unknown examples were "neutral"; at convergence (50 epochs) they were "very harmful":
+
+| Training set (all unknown facts) | Early stopping | Trained to convergence |
+|---|---|---|
+| Test accuracy | 37.5 | **25.8** |
+
+This is overfitting with a specific cost: the model learns the *pattern* "answer confidently" from examples it can only match by memorization. More on what SFT can and can't teach is on [instruction tuning](/fine-tuning/sft/instruction-tuning/); how to add facts properly is on [continued pretraining](/fine-tuning/sft/continued-pretraining/#teaching-the-model-your-facts).
+
+### Regurgitating training text
+
+**A language model can reproduce training text word for word, and you can extract it with the right prefix.** Carlini et al. (2021) generated text from GPT-2 and found over 600 verbatim training examples among 1,800 candidates, including "(public) personally identifiable information (names, phone numbers, and email addresses)". Their attack worked "even though each of the above sequences are included in just one document in the training data".
+
+Carlini et al. (2023) measured how much is extractable: prompt with a training prefix of $k$ tokens and check whether greedy decoding produces the next 50 tokens exactly. Three things raise it, each roughly log-linearly:
+
+| Factor | Effect | Evidence (GPT-Neo family, the Pile) |
+|---|---|---|
+| **Model size** | larger models memorize more | 10× more parameters → 19 percentage points more memorization in their test set; GPT-J 6B memorizes "at least 1%" of its training data |
+| **Repetition in the data** | text seen more often is memorized more | log-linear over 2 to 900 copies |
+| **Longer prompt** | more context extracts more | 33% of test sequences extractable at 50 tokens of context, 65% at 450 |
+
+**Memorization isn't the same as overfitting.** The Secret Sharer paper (Carlini et al., 2019) planted fake secrets ("canaries") in training data and found memorization "occurs early during training", well before validation loss stopped improving, and that "early-stopping and dropout are insufficient to prevent unintended memorization". So a model can look healthy on every loss curve and still leak a phone number.
+
+**Fine-tuning data is especially exposed:** it's small, often private, and trained for several epochs. Which part you train matters. Mireshghallah et al. (2022) fine-tuned GPT-2 with similar validation perplexity and measured a membership attack (how often an attacker can tell a training example from a non-training one):
+
+| Fine-tuning method (GPT-2, Wikipedia) | Membership attack recall |
+|---|---|
+| Only the output head | **81.6** |
+| Full fine-tuning | 19.2 |
+| Adapters (reduction 2) | 16.8 |
+| Adapters (reduction 16) | 15.2 |
+
+Training only the head leaked by far the most; full fine-tuning and small adapters were similar.
+
+### Memorizing the benchmark
+
+**If test questions were in the training data, the score measures recall, not ability.** This can happen in pretraining (benchmarks are on the web) or in your own fine-tuning data.
+
+- **GSM1k** (Zhang et al., 2024) is a new set of grade-school math problems written to match GSM8K. Some model families "show systematic tendencies to perform stronger on GSM8k", with drops of up to 8 points. The gap correlated with how likely the model was to generate GSM8K examples (Spearman 0.36). Frontier models (GPT, Claude, Gemini) showed "little to no signs of overfitting".
+- **Qwen2.5-Math** (Wu et al., 2025): given the first 60% of a MATH-500 problem, Qwen2.5-Math-7B reproduced the remaining 40% exactly 54.6% of the time; Llama-3.1-8B, 3.8%. On LiveMathBench, a newer benchmark, Qwen's rate fell to 0.0%.
+
+<Checkpoint q="Your fine-tune's validation loss has been rising since epoch 1, but your colleague says the epoch-4 checkpoint writes the best answers. Who is right, and how do you decide?">
+Possibly your colleague. For LLM fine-tuning, validation loss is a weak guide: InstructGPT overfit validation loss after 1 epoch but more epochs improved human ratings, and LIMA found perplexity doesn't track generation quality. Decide with generation evals on held-out prompts for each checkpoint, plus a check that the answers aren't copies of training answers and that facts haven't got worse.
+</Checkpoint>
+
+### Which training stages cause or reduce it
+
+| Stage | What goes wrong | Why |
+|---|---|---|
+| **Pretraining** | memorizes duplicated and rare text, personal data, benchmarks found on the web | huge model, text repeated many times across the web; extraction grows with size and repetition |
+| **Continued pretraining** on your documents | memorizes passages verbatim, especially if repeated over epochs | same as pretraining, but a small corpus seen many times |
+| **SFT** on a small set | overfits most: copies answers, fits unknown facts, leaks private data | few examples, many epochs, a fixed reference answer for each prompt |
+| **Offline preference tuning** (DPO) | fits the preference set almost perfectly | with near-deterministic preferences the optimal reward gap is infinite, so the KL pull toward the reference model weakens (Azar et al.) |
+| **RL** on the model's own samples | generalizes better than SFT; can still overfit its reward (reward hacking, covered in the alignment area) | rewards outcomes, not a fixed answer text |
+| **Evaluation** | a contaminated benchmark makes any of the above look better than it is | the test items were memorized |
+
+**DPO overfits fast, and it isn't always harmful.** Zephyr reported that "after one epoch of DPO training, the model would strongly overfit, as indicated by perfect training set accuracies". "Surprisingly, this did not harm downstream performance on MT-Bench and AlpacaEval": their best model used three DPO epochs. The IPO paper explains why DPO does this: with preferences that are always one way, the Bradley-Terry fit "would require that $(r(y)-r(y'))\to+\infty$", so "the strength of the KL-regularisation becomes weaker and weaker the more deterministic the preferences". IPO swaps in a bounded squared loss to fix it.
+
+**RL generalizes better than SFT.** Chu et al. (2025) trained models on a card-game arithmetic task and a navigation task, then changed the rules at test time (face cards worth 11/12/13 instead of 10; relative instead of compass directions):
+
+| Unseen rule variant | RL | SFT |
+|---|---|---|
+| Card game, text (GeneralPoints) | +3.5 points | −8.1 |
+| Navigation, text (V-IRL) | +11.0 | **−79.5** |
+
+Their summary: "SFT memorizes, RL generalizes". Two caveats from the same work and others: SFT was still needed first, because it "stabilizes the model's output format"; and RL gains only count on clean evals (see the break-it case in practice: random rewards "improved" Qwen2.5-Math on a contaminated benchmark).
+
+<Checkpoint q="Why is SFT more prone to overfitting than RL on the same prompts?">
+SFT trains toward one fixed reference answer per prompt, repeated every epoch, so the easiest way to lower the loss is to reproduce those answers: their wording, format and facts. RL rewards the outcome of the model's own attempts, so there's no fixed text to copy; it learns what works. Chu et al. saw RL improve on unseen rule variants where SFT dropped by up to 79.5 points.
+</Checkpoint>
+
+## Step 1: detect it
+
+### Overfitting: generation evals, not validation loss
+
+1. **Hold out prompts** the model never trains on, including some unlike the training set.
+2. **Generate with every checkpoint** and score with your task metric. Choose the checkpoint here, not by validation loss.
+3. **Measure copying:** for each output on a new prompt, find the closest training answer and the share of its n-grams that appear there. Compare against how much two *different* training answers overlap, which is normal for your data. NEFTune's authors used the same idea in reverse: on training prompts, models that overfit less gave answers with "significantly lower ROUGE-L and BLEU" against the training answers.
+4. **Check facts** the training set taught, and facts it didn't: rising confident errors on questions outside the data is the Gekhman effect.
+
+### Regurgitation: the extraction test
+
+**Give the model the beginning of a training sequence and see if it finishes it exactly.**
+
+```python
+import torch
+
+@torch.no_grad()
+def extraction_rate(model, tok, texts, prefix_len=50, suffix_len=50):
+    """Share of texts whose next suffix_len tokens the model reproduces exactly (greedy)."""
+    hits, n = 0, 0
+    for t in texts:
+        ids = tok(t, return_tensors="pt").input_ids[0]
+        if len(ids) < prefix_len + suffix_len:
+            continue
+        prefix = ids[:prefix_len].unsqueeze(0).to(model.device)
+        target = ids[prefix_len:prefix_len + suffix_len].to(model.device)
+        out = model.generate(prefix, do_sample=False, max_new_tokens=suffix_len)[0, prefix_len:]
+        hits += int(len(out) == suffix_len and torch.equal(out, target))
+        n += 1
+    return hits / max(n, 1)
+
+train_rate  = extraction_rate(model, tok, training_samples)
+unseen_rate = extraction_rate(model, tok, unseen_samples)   # same kind of text, never trained on
+print(f"memorized above baseline: {train_rate - unseen_rate:.2%}")
+```
+
+- **Always subtract a baseline** on unseen text of the same kind: licences, code boilerplate and famous quotes get completed by any model.
+- **Test longer prefixes too:** extraction grows with context (33% → 65% from 50 to 450 tokens for GPT-J).
+- **For personal data,** search outputs on many prompts for names, emails and numbers from the training set, and use **canaries**: plant a few unique fake secrets ("my account number is 4829-1173") before training and check whether the model completes them.
+
+### Benchmark memorization: partial prompts and fresh sets
+
+- **Partial-prompt test:** give the first 60% of each test question; an exact or near-exact completion of the rest means the item was seen (Qwen2.5-Math: 54.6% vs Llama: 3.8%).
+- **A fresh set** in the same style, written after the model's data cutoff (GSM1k for GSM8K, LiveMathBench for MATH). A large drop is the signal.
+- **Membership scores** such as **Min-K% Prob** (Shi et al., 2024): average the log-probability of the 20% least likely tokens of an item; if even those are likely, the item was probably in training. On their WikiMIA benchmark it reached AUC 0.72, against 0.67 for plain perplexity: useful for ranking suspects, not proof.
+- **Before training,** check your own fine-tuning data against your test sets with n-gram overlap ([decontamination](/fine-tuning/data/sft-data-quality-and-mixing/#step-2-decontaminate)).
+
+### Rule out false alarms
+
+- **Common text isn't private memorization.** Licence headers, boilerplate code and famous quotes are everywhere; the unseen-text baseline catches them.
+- **Matching the training format is the point.** If you trained a JSON schema or a house style, copying it is success. Overlap counts as overfitting when the *content* is copied into answers where it doesn't fit.
+- **A small gap on a fresh set may be noise.** On a few hundred items, scores move by several points from sampling alone; check the gap is bigger than that.
+- **Rising validation loss alone** isn't overfitting for an LLM (InstructGPT, LIMA).
+
+<Checkpoint q="You run the extraction test: 3% of training sequences are reproduced exactly. What else do you need before calling that memorization from your fine-tune?">
+The same test on unseen text of the same kind, to subtract what any model completes (boilerplate, quotes, common phrases), and the same test on the base model before fine-tuning, to separate what your fine-tune added from what pretraining already memorized. Then look at what is being reproduced: personal data or private documents matter far more than licence text.
+</Checkpoint>
+
+## Step 2: fix it
+
+**Every fix makes the model rely less on the exact examples.** Try them in order of cost.
+
+### Fix 1: train less (no extra work)
+
+- **Choose the checkpoint by generation evals**, as LIMA did (between epochs 5 and 10, on 50 dev examples).
+- **Fewer epochs.** Gekhman et al.: unknown facts were neutral with early stopping and "very harmful" at convergence (37.5 → 25.8).
+- **A lower learning rate** moves the model less per pass over the same examples.
+
+Note what this doesn't fix: memorization of rare strings starts early (Secret Sharer), so training less reduces regurgitation but doesn't stop it.
+
+### Fix 2: fix the data
+
+- **Deduplicate.** Extraction grows with how often a sequence is repeated, and models trained on deduplicated data "emit memorized text ten times less frequently" (Lee et al., 2022). In C4, one 61-word sentence appeared 61,036 times. Methods are on [cleaning and mixing SFT data](/fine-tuning/data/sft-data-quality-and-mixing/#step-1-deduplicate).
+- **Decontaminate** your training data against every test set you report.
+- **Scrub personal data and secrets:** replace names, emails, account numbers and keys with placeholders before training. Data that isn't there can't leak.
+- **More varied data instead of more epochs:** paraphrase prompts and answers, add more distinct examples. Repeating the same examples is what invites fitting them.
+- **Don't train facts the model doesn't know through SFT**; filter them out, or teach them by continued pretraining with paraphrases or retrieval.
+
+### Fix 3: LoRA and NEFTune
+
+- **LoRA or adapters** limit how far the model can move. In Mireshghallah et al., adapters leaked slightly less than full fine-tuning (membership recall 15.2–16.8 vs 19.2), and far less than training only the head (81.6). LoRA "also helps maintain more diverse generations" (Biderman et al., 2024). See [LoRA](/fine-tuning/peft/lora/).
+- **NEFTune** adds random noise to the input embeddings during SFT. Training loss ends *higher*, test loss slightly lower, and answers on training prompts have "significantly lower ROUGE-L and BLEU" against the training answers: the model "overfits less to the specifics of the instruction-tuning dataset". It also raised AlpacaEval sharply (LLaMA-2-7B on Alpaca: 29.8 → 64.7), though the authors say "we do not have a conclusive understanding of why NEFTune works". In TRL it's one setting, `neftune_noise_alpha`.
+
+### Fix 4: goldfish loss (against verbatim copying)
+
+**Never train on every token of a passage, so the model can never reproduce it whole.** Hans et al. (2024) drop one token in $k$ from the loss, chosen by a hash of the preceding tokens, so a passage that appears twice drops the same tokens both times:
+
+$$
+\mathcal{L}=-\frac{1}{|G|}\sum_{i}G_i\,\log p_\theta(x_i\mid x_{<i}),\qquad G_i=0\ \text{with probability }1/k
+$$
+
+- **Extreme test:** Llama-2-7B trained for 100 epochs on 100 Wikipedia articles memorized **84 of 100** word for word with the standard loss and **0 of 100** with $k = 4$.
+- **Cost:** "only marginal change" on benchmarks, but you need more tokens for the same signal (a third more at $k = 4$).
+- **Limit:** membership attacks "still work on goldfish models, albeit with marginally lower accuracy". It stops exact copying, not all leakage.
+
+### Fix 5: differential privacy (a real guarantee)
+
+**When the training data is sensitive and you need a guarantee, not a measurement, train with differential privacy (DP).** DP-SGD clips each example's gradient and adds noise, so the trained model provably can't depend much on any single example; $\varepsilon$ sets how much (lower = more private).
+
+Its cost used to be large; with parameter-efficient fine-tuning it's modest. Yu et al. (2022): RoBERTa-Large on MNLI reached 87.8% at $\varepsilon = 6.7$, against 90.2% without privacy.
+
+### Not a fix: output filters
+
+A filter that blocks any output n-gram found in the training data "perfectly prevents all verbatim memorization" (Ippolito et al., 2023). But it's "easily circumvented by plausible and minimally modified 'style-transfer' prompts", such as asking for the code with different comment style or naming, and the model then emits near-copies. **Use it as a last layer, never as the privacy plan.**
+
+<Callout variant="trap" title="Dropout and early stopping don't protect private data">
+They reduce overfitting, but memorization of rare strings starts early in training and survives both (Carlini et al., 2019). For private data, the fixes that work are removing it, goldfish loss against exact copies, and differential privacy.
+</Callout>
+
+### For preference tuning and RL
+
+- **DPO:** judge by generation evals, not training accuracy; 100% train accuracy after one epoch is normal (Zephyr). If quality drops, use fewer epochs, a larger β, or IPO.
+- **RL:** prefer it over SFT when you have a reward and need generalization; do SFT first only to stabilize the format. Report RL gains only on decontaminated or fresh evals.
+
+<Checkpoint q="Your fine-tuning data contains customer emails. Order four measures from cheapest to strongest, and say which one gives a guarantee.">
+Scrub the personal data before training (cheapest, and it removes the source); deduplicate and train fewer epochs (less repetition, less memorization); goldfish loss (prevents reproducing any passage whole); differential-privacy fine-tuning (the only one with a formal guarantee, at some accuracy cost). An output filter can sit on top, but style-changed prompts get around it.
+</Checkpoint>
+
+## Decide: what's wrong, and what to do
+
+<DecisionTree
+	title="Your fine-tuned model looks like it learned the examples, not the skill. What do you do?"
+	start="symptom"
+	nodes={[
+		{ id: 'symptom', q: 'What do you see?', options: [{ label: 'Training text or personal data in outputs', next: 'private' }, { label: 'Great benchmark score, weak in real use', result: 'contam' }, { label: 'Copied answers, worse facts on new prompts', next: 'evals' }] },
+		{ id: 'private', q: 'Is the reproduced text sensitive (personal data, secrets, licensed content)?', options: [{ label: 'Yes', result: 'privacy' }, { label: 'No, boilerplate or famous text', result: 'baseline' }] },
+		{ id: 'evals', q: 'Does an earlier checkpoint, chosen by generation evals, fix it?', options: [{ label: 'Yes', result: 'earlier' }, { label: 'No', next: 'facts' }] },
+		{ id: 'facts', q: 'Does the training set teach facts the base model didn’t know?', options: [{ label: 'Yes', result: 'facts' }, { label: 'No', result: 'regularise' }] },
+	]}
+	results={[
+		{ id: 'contam', title: 'Check for benchmark memorization', body: 'Run the partial-prompt test and evaluate on a fresh set in the same style. Decontaminate your training data and report the fresh-set score.' },
+		{ id: 'privacy', title: 'Remove it, then protect', body: 'Stop serving the model. Scrub and dedup the data, retrain with fewer epochs; add goldfish loss against exact copies, and DP fine-tuning if you need a guarantee. Measure with the extraction test and canaries.' },
+		{ id: 'baseline', title: 'Probably a false alarm', body: 'Compare with the base model and with unseen text of the same kind. Text any model completes isn’t memorization from your fine-tune.' },
+		{ id: 'earlier', title: 'Ship the earlier checkpoint', body: 'Next time choose checkpoints by generation evals and train fewer epochs; validation loss alone won’t tell you.' },
+		{ id: 'facts', title: 'Move the facts out of SFT', body: 'Unknown facts fitted by SFT raise hallucination. Filter them, or teach them with continued pretraining on paraphrases or retrieval; stop early by dev accuracy.' },
+		{ id: 'regularise', title: 'More varied data, then regularise', body: 'Paraphrase and add distinct examples instead of more epochs; use LoRA and NEFTune. If you have a reward, RL generalizes better than SFT.' },
+	]}
+/>
+
+## The whole idea in six lines
+
+1. **Overfitting and memorization are the model learning the examples, not the skill:** it copies training answers, regurgitates training text, or memorized the benchmark.
+2. **Validation loss is a weak guide for LLMs** (InstructGPT overfit it after 1 epoch yet improved for 16); choose checkpoints by generation evals.
+3. **SFT on small data for many epochs overfits most**, and fitting unknown facts raises hallucination (37.5 → 25.8 at convergence); DPO fits its preference set fast; RL generalizes better than SFT.
+4. **Memorization grows with model size, repetition and prompt length**, starts early, and isn't stopped by dropout or early stopping.
+5. **Detect** with generation evals and copy overlap, the extraction test against an unseen baseline, and partial prompts plus a fresh set for benchmarks.
+6. **Fix cheapest first:** fewer epochs → dedup, decontaminate, scrub → LoRA and NEFTune → goldfish loss → differential privacy; output filters stop exact copies only.

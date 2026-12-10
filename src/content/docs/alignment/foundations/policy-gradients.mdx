@@ -1,0 +1,446 @@
+---
+title: 'Policy Gradients: From REINFORCE to Advantages'
+description: "How to get a gradient for a reward you can't differentiate: the log-derivative trick and the REINFORCE estimator derived step by step, what it does to a softmax, why it is so noisy, why subtracting a baseline keeps it unbiased and cuts the variance, and the baselines used for LLMs (moving average, leave-one-out RLOO, group mean and std in GRPO, a learned value model with GAE), with the evidence that simple REINFORCE-style methods match PPO for RLHF and what PPO adds next."
+tags: [alignment, rl, policy-gradient, foundations]
+format: learn
+sidebar:
+  order: 3
+level: intermediate
+prerequisites: [alignment/foundations/rl-for-llms]
+related: [alignment/methods/ppo-rlhf, alignment/methods/grpo, foundations/losses/cross-entropy]
+created: 2026-12-10
+last_reviewed: 2026-12-10
+review_interval_days: 7
+key_formulas:
+  - label: The policy gradient (REINFORCE)
+    tex: '\nabla_\theta J(\theta)=\mathbb{E}_{y\sim\pi_\theta}\big[R(y)\,\nabla_\theta\log\pi_\theta(y)\big]\approx\frac{1}{N}\sum_{i=1}^{N}R(y_i)\,\nabla_\theta\log\pi_\theta(y_i)'
+    symbols:
+      - { s: 'J(\theta)', m: 'expected reward of the policy' }
+      - { s: 'y_i', m: 'answers sampled from the current policy' }
+      - { s: '\log\pi_\theta(y)', m: 'for an LLM, the sum of the answer''s token log-probabilities' }
+  - label: With a baseline (advantage)
+    tex: '\nabla_\theta J=\mathbb{E}\big[(R(y)-b)\,\nabla_\theta\log\pi_\theta(y)\big],\qquad A(y)=R(y)-b'
+    symbols:
+      - { s: 'b', m: 'any baseline that doesn''t depend on the sampled answer: the gradient stays unbiased' }
+  - label: RLOO advantage (leave-one-out baseline)
+    tex: 'A_i=R(y_i)-\frac{1}{k-1}\sum_{j\neq i}R(y_j)'
+    symbols:
+      - { s: 'k', m: 'answers sampled for the same prompt; each one''s baseline is the mean reward of the others' }
+  - label: Group-normalized advantage (GRPO)
+    tex: 'A_i=\frac{R(y_i)-\operatorname{mean}(R_{1..G})}{\operatorname{std}(R_{1..G})}'
+    symbols:
+      - { s: 'G', m: 'group size: answers sampled for the same prompt' }
+  - label: Generalized advantage estimation (GAE)
+    tex: '\delta_t=r_t+\gamma V(s_{t+1})-V(s_t),\qquad \hat A_t=\sum_{l\ge 0}(\gamma\lambda)^l\,\delta_{t+l}'
+    symbols:
+      - { s: 'V', m: 'a learned value model: expected future reward from state s' }
+      - { s: '\lambda', m: '0 = one-step (low variance, biased if V is wrong); 1 = full return minus V (unbiased, high variance)' }
+recall:
+  answer: |
+    **The problem:** we want to maximize expected reward, but the reward isn't differentiable (sampled tokens, a verifier).
+
+    **The trick:** $\nabla_\theta\pi = \pi\,\nabla_\theta\log\pi$, so $\nabla J = \mathbb{E}[R(y)\,\nabla\log\pi_\theta(y)]$. Sample answers, and push up each one's log-probability in proportion to its reward. That's **REINFORCE** (Williams, 1992). For an LLM, $\log\pi(y)$ is the sum of the token log-probs, so it's a reward-weighted cross-entropy on the model's own samples.
+
+    **It's very noisy.** With all-positive rewards every sample is pushed up; only the average over many samples sorts good from bad. **Subtracting a baseline** $b$ doesn't change the expected gradient ($\mathbb{E}[\nabla\log\pi]=0$) but can cut the variance enormously. $A = R - b$ is the **advantage**: "better or worse than expected".
+
+    **Baselines for LLMs:** a moving average of rewards; **RLOO**, the mean of the other $k-1$ answers to the same prompt; **GRPO**, the group mean divided by the group std; or a **value model** per token with **GAE** ($\lambda$ trades bias for variance), as in PPO. Ahmadian et al. found RLOO beat PPO for RLHF on all three of their setups (by 10.3 to 32.1 win-rate points) with far less machinery. What plain policy gradients lack is a safe way to take several steps on the same samples, which is what PPO's clipping adds.
+  chains:
+    - claim: 'You can get a gradient of expected reward without differentiating the reward.'
+      because: 'the log-derivative trick moves the gradient onto log π, which is differentiable; the reward only appears as a weight.'
+    - claim: 'Subtracting a baseline doesn''t bias the policy gradient.'
+      because: 'E[∇log π(y)] = Σ ∇π(y) = ∇Σπ(y) = ∇1 = 0, so E[b ∇log π] = 0 for any b that doesn''t depend on the sampled y.'
+    - claim: 'A baseline can reduce the variance by orders of magnitude.'
+      because: 'with rewards of 10, 11 and 12, every sample is pushed up hard and the noise swamps the signal; subtracting the mean (11) leaves only the differences that matter. In the run-it example the variance drops 364×.'
+    - claim: 'RLOO and GRPO need no value model.'
+      because: 'they sample several answers per prompt and use the others'' rewards as the baseline, which estimates the prompt''s expected reward without training anything.'
+    - claim: 'Plain REINFORCE can only take one step per batch of samples.'
+      because: 'the gradient formula assumes the samples came from the current policy; after one update they don''t, so reusing them needs importance weights and a limit on the step, which is what PPO adds.'
+  numbers:
+    - { meaning: 'Variance of the gradient without vs with a mean baseline, rewards [10, 11, 12], uniform policy over 3 answers (run-it)', value: '80.9 vs 0.22 (364×)' }
+    - { meaning: 'Samples per prompt for RLOO in Ahmadian et al.', value: 'k = 2 or 4' }
+    - { meaning: 'Win-rate, RLOO (k=4) vs PPO: TL;DR · HH Pythia · HH Llama (Ahmadian et al.)', value: '77.9 vs 67.6 · 43.7 vs 29.2 · 64.1 vs 32.0' }
+    - { meaning: 'DeepSeekMath-Instruct after GRPO: GSM8K · MATH', value: '82.9 → 88.2 · 46.8 → 51.7' }
+  traps:
+    - 'Forgetting that a baseline must not depend on the sampled answer itself (that biases the gradient).'
+    - 'Computing the loss with the advantage still attached to the graph: detach it.'
+    - 'Reusing a batch of samples for many gradient steps with plain REINFORCE.'
+    - 'Reading the policy-gradient "loss" value as a measure of progress: watch the reward instead.'
+    - 'Thinking PPO is required for RLHF: REINFORCE with a good baseline is often enough.'
+  redraw: 'Top: ∇E[R] = E[R ∇log π] (log-derivative trick). Arrow: noisy → subtract baseline b (unbiased since E[∇log π] = 0) → advantage A = R − b. Branches for b: moving average · RLOO (mean of the other k−1) · GRPO (group mean, / std) · value model V(s) per token + GAE(λ). Bottom: one step per batch → PPO adds clipped reuse.'
+references:
+  - title: Williams (1992). Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning (REINFORCE)
+    url: https://doi.org/10.1007/BF00992696
+  - title: Schulman et al. (2016). High-Dimensional Continuous Control Using Generalized Advantage Estimation
+    url: https://arxiv.org/abs/1506.02438
+  - title: Kool, van Hoof & Welling (2019). Buy 4 REINFORCE Samples, Get a Baseline for Free!
+    url: https://openreview.net/forum?id=r1lgTGL5DE
+  - title: Ahmadian et al. (2024). Back to Basics — Revisiting REINFORCE Style Optimization for Learning from Human Feedback in LLMs
+    url: https://arxiv.org/abs/2402.14740
+  - title: Shao et al. (2024). DeepSeekMath — Pushing the Limits of Mathematical Reasoning in Open Language Models (GRPO)
+    url: https://arxiv.org/abs/2402.03300
+  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
+    url: https://arxiv.org/abs/2203.02155
+practice:
+  recall:
+    - q: Derive the policy gradient. Why can we optimize a reward that isn't differentiable?
+      type: concept
+      level: 2
+      a: |
+        $$J(\theta)=\mathbb{E}_{y\sim\pi_\theta}[R(y)]=\sum_y \pi_\theta(y)R(y)$$
+        $$\nabla J=\sum_y R(y)\,\nabla\pi_\theta(y)=\sum_y R(y)\,\pi_\theta(y)\,\nabla\log\pi_\theta(y)=\mathbb{E}_{y\sim\pi_\theta}\big[R(y)\nabla\log\pi_\theta(y)\big]$$
+
+        **Key step:** $\nabla\pi = \pi\,\nabla\log\pi$ (the log-derivative trick). The gradient now only needs $\nabla\log\pi_\theta$, which the network gives us; $R$ is just a number per sample. Estimate the expectation with samples from the current policy.
+    - q: Why does subtracting a baseline not change the expected gradient, and why use one?
+      type: why
+      level: 2
+      a: |
+        **Unbiased:** $\mathbb{E}_{y\sim\pi}[b\,\nabla\log\pi(y)] = b\sum_y\nabla\pi(y) = b\,\nabla\sum_y\pi(y) = b\,\nabla 1 = 0$, as long as $b$ doesn't depend on the sampled $y$.
+
+        **Why:** it cuts variance. If all rewards are positive, plain REINFORCE pushes every sample up and relies on averaging to sort them out. With $b \approx$ the expected reward, better-than-average answers go up and worse ones go down. $A = R - b$ is the **advantage**.
+    - q: What are RLOO and GRPO advantages, and how do they differ from PPO's?
+      type: compare
+      level: 2
+      a: |
+        **RLOO:** sample $k$ answers per prompt; each answer's baseline is the mean reward of the other $k-1$: $A_i = R_i - \frac{1}{k-1}\sum_{j\ne i}R_j$. Unbiased, no extra model.
+
+        **GRPO:** sample a group of $G$; $A_i = (R_i - \text{mean})/\text{std}$. No extra model; the std scaling makes every prompt's advantages a similar size.
+
+        **PPO:** a learned **value model** predicts expected future reward at each token; GAE turns its errors into per-token advantages. Finer credit assignment, but a second model as large as the policy.
+
+        Both RLOO and GRPO give the same advantage to every token of an answer.
+    - q: What does λ do in generalized advantage estimation?
+      type: concept
+      level: 3
+      a: |
+        GAE sums the value model's one-step errors $\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$ with weights $(\gamma\lambda)^l$.
+        - **λ = 0:** $\hat A_t = \delta_t$: low variance, but biased whenever $V$ is wrong.
+        - **λ = 1:** the full return minus $V(s_t)$: unbiased "regardless of the accuracy of V", but high variance.
+
+        λ in between trades the two. For LLMs with one reward at the end, InstructGPT used GAE with no discount (γ = 1).
+  grill:
+    - q: Your REINFORCE run on an LLM is very unstable; rewards from your reward model are all between 4 and 6. What do you change first?
+      type: scenario
+      level: 2
+      a: |
+        **Add a baseline.** With all-positive rewards, every sampled answer is pushed up, and the useful signal (the ±1 differences) is buried in noise. Subtract an estimate of the expected reward:
+        - cheapest: a moving average of recent rewards;
+        - better: sample 2–4 answers per prompt and use the leave-one-out mean (RLOO), which matches the baseline to each prompt's difficulty;
+        - or normalize within the group (GRPO).
+
+        Then check the usual suspects: learning rate, KL penalty, and that the advantage is detached from the graph.
+    - q: '"We need PPO for RLHF; REINFORCE is too simple." Do you agree?'
+      type: trap
+      level: 3
+      a: |
+        **Not necessarily.** Ahmadian et al. (2024) argued "many components of PPO are unnecessary in an RLHF context": the policy starts strong, the reward comes once per answer, and "modeling partial completions is not necessary". RLOO with k = 4 beat PPO by 10.3, 14.5 and 32.1 win-rate points on their three setups, and needs no value model ("PPO typically requires loading up to 4 models simultaneously"); even plain policy gradient beat PPO, by up to 20.3 points.
+
+        **What PPO still offers:** clipped updates that let you safely take several gradient steps on each batch of expensive samples, and per-token credit from the value model.
+    - q: Why do RLOO and GRPO sample several answers per prompt, when one answer per prompt across a big batch would cover more prompts?
+      type: why
+      level: 3
+      a: |
+        **To get a per-prompt baseline for free.** Some prompts are easy (every answer scores high), some hard. A single global baseline mixes them, so an easy prompt's mediocre answer still looks "good". Several answers to the same prompt estimate that prompt's expected reward, so the advantage says "better than this model usually does on *this* prompt".
+
+        **It also replaces the value model,** which would otherwise have to learn per-prompt expected reward. Kool et al.'s title sums it up: "Buy 4 REINFORCE samples, get a baseline for free!"
+
+        **The catch:** if all answers to a prompt get the same reward (all right or all wrong), every advantage is 0 and that prompt teaches nothing.
+    - q: After computing advantages, you do 8 gradient steps on the same batch with the plain REINFORCE loss. What goes wrong?
+      type: trap
+      level: 3
+      a: |
+        **The estimator assumes the samples came from the current policy.** After the first step they came from an older one, so the gradient is biased, and repeated steps on the same advantages can push the policy far in one direction (large, unstable updates).
+
+        **Fix:** either one step per batch (plain REINFORCE/RLOO), or reweight by the probability ratio $\pi_\theta/\pi_{\text{old}}$ and clip it, which is PPO (and GRPO's objective).
+  runit:
+    - prompt: 'A softmax policy over 3 answers has logits [0, 0, 0]. You sample answer 3 and get reward 1. With REINFORCE (no baseline) and learning rate 1, the logit gradient is R·(onehot − π). What is answer 3''s probability after one step? (3 decimals)'
+      code: |
+        import numpy as np
+
+        def softmax(z):
+            e = np.exp(z - z.max())
+            return e / e.sum()
+
+        logits = np.zeros(3)
+        pi = softmax(logits)
+        a, R, lr = 2, 1.0, 1.0                 # answer 3 is index 2
+        grad = R * (np.eye(3)[a] - pi)          # d/dlogits of R * log pi(a)
+        logits = logits + lr * grad
+        print("grad", np.round(grad, 3), "new pi", np.round(softmax(logits), 3))
+        print(round(softmax(logits)[a], 3))
+      answer: 0.576
+      tolerance: 0.001
+      explain: 'π = [1/3, 1/3, 1/3]; the gradient of log π(a) w.r.t. the logits is onehot − π = [−1/3, −1/3, 2/3]. After the step the logits are [−0.333, −0.333, 0.667] and answer 3 gets e^0.667 / (2e^−0.333 + e^0.667) = 0.576. The sampled answer goes up, the others go down, in proportion to the reward. For an LLM the same happens at every token of the sampled answer.'
+    - prompt: 'Four answers to the same prompt get rewards [1, 0, 0, 1]. What is the RLOO advantage of the first answer? (3 decimals)'
+      code: |
+        import numpy as np
+
+        R = np.array([1.0, 0.0, 0.0, 1.0])
+        k = len(R)
+        baseline = (R.sum() - R) / (k - 1)      # mean of the OTHER k-1 rewards
+        A = R - baseline
+        print("baselines", np.round(baseline, 3), "advantages", np.round(A, 3))
+        print(round(A[0], 3))
+      answer: 0.667
+      tolerance: 0.001
+      explain: 'The first answer''s baseline is the mean of the others, (0 + 0 + 1) / 3 = 0.333, so A = 1 − 0.333 = 0.667; each wrong answer''s baseline is (1 + 0 + 1) / 3 = 0.667, so A = −0.667. The advantages sum to zero across the group. If all four had the same reward, every advantage would be 0: that prompt would teach nothing.'
+    - prompt: 'A uniform policy over 3 answers with rewards [10, 11, 12]. Compute the variance of the REINFORCE logit gradient with no baseline and with baseline b = 11. How many times larger is it without the baseline? (round to whole number)'
+      code: |
+        import numpy as np
+
+        pi = np.ones(3) / 3
+        R = np.array([10.0, 11.0, 12.0])
+
+        def grad_stats(b):
+            g = np.array([(R[a] - b) * (np.eye(3)[a] - pi) for a in range(3)])  # gradient if answer a is sampled
+            mean = (pi[:, None] * g).sum(0)
+            var = (pi[:, None] * (g - mean) ** 2).sum()                         # total variance
+            return mean, var
+
+        m0, v0 = grad_stats(0.0)
+        m1, v1 = grad_stats(11.0)
+        print("mean (no baseline):", np.round(m0, 3), " mean (b=11):", np.round(m1, 3))
+        print(f"variance: {v0:.2f} vs {v1:.2f}")
+        print(round(v0 / v1))
+      answer: 364
+      tolerance: 0.01
+      explain: 'Both expected gradients are the same, [−0.333, 0, 0.333]: the baseline doesn''t bias anything. But without it, every sample is pushed up by about 11 and the gradient is dominated by noise (variance 80.9); with b = 11 only the ±1 differences remain (variance 0.22): 364× less. That is why every practical method uses some baseline.'
+  breakit:
+    - title: The prompts that taught nothing
+      symptoms: 'A team ran GRPO on math with a verifier, 8 answers per prompt. Training reward rose quickly, then stalled. Logging showed that most batches had near-zero gradient norms, even though the model still failed many benchmark problems.'
+      postmortem: 'With a group baseline, an answer''s advantage is its reward minus the group mean. If all 8 answers to a prompt are correct, or all 8 are wrong, every advantage is 0 and that prompt contributes no gradient. Early on the model learned the easy prompts (all correct) and never solved the hard ones (all wrong), so most of each batch was wasted. The fix is in the data, not the estimator: filter or resample prompts so each batch has prompts the model sometimes solves (pass rate between 0 and 1), increase the group size on hard prompts, or add easier versions of the hard problems.'
+  explain:
+    prompt: Explain how policy gradients let you train a language model on a reward, and why baselines matter, in under a minute.
+    script: |
+      We want to maximize the expected reward of the model's answers, but the reward isn't differentiable: the answer is sampled tokens, and the reward might be a program. The log-derivative trick fixes that: the gradient of expected reward equals the expected value of reward times the gradient of the log-probability of the answer. So you sample answers, and push up each one's log-probability in proportion to its reward. That's REINFORCE; for an LLM it's a reward-weighted cross-entropy on the model's own samples.
+
+      Plain REINFORCE is very noisy, especially when rewards are all positive, because everything gets pushed up. Subtracting a baseline that doesn't depend on the sample keeps the gradient unbiased and cuts the variance, and reward minus baseline is the advantage. For LLMs the baseline is a moving average, the mean of the other answers to the same prompt as in RLOO, the group mean and std as in GRPO, or a learned value model with GAE as in PPO. Simple REINFORCE with a good baseline often matches PPO for RLHF.
+changelog: []
+---
+
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Refresher from '../../../../components/learn/Refresher.astro';
+import Redraw from '../../../../components/learn/Redraw.astro';
+import Mermaid from '../../../../components/viz/Mermaid';
+import DecisionTree from '../../../../components/DecisionTree.astro';
+
+## Before you start
+
+<Refresher title="The RL setup for an LLM">
+The LLM is the policy; it samples an answer token by token; the answer gets one reward at the end (minus a per-token KL penalty to the starting model). See [RL for LLMs](/alignment/foundations/rl-for-llms/).
+</Refresher>
+
+<Refresher title="Log-probability of an answer">
+The probability of an answer is the product of its token probabilities, so its log-probability is the sum: $\log\pi(y\mid x)=\sum_t\log\pi(y_t\mid x,y_{<t})$. Minimizing $-\log\pi(y)$ on a given answer is ordinary cross-entropy training.
+</Refresher>
+
+<Refresher title="Variance of an estimate">
+An average of noisy samples is right on average (unbiased) but can still be far off for any one batch. Lower variance means fewer samples for the same accuracy.
+</Refresher>
+
+## The problem
+
+You want to maximize the expected reward of your model's answers:
+
+$$
+J(\theta)=\mathbb{E}_{y\sim\pi_\theta}\big[R(y)\big]
+$$
+
+Gradient descent needs $\nabla_\theta J$. But:
+
+- **$y$ is sampled.** Sampling a token is a discrete choice; there's no gradient through it.
+- **$R$ may not be differentiable at all:** "did the unit tests pass?" has no gradient.
+
+So we can't just backpropagate from the reward. We need a way to get $\nabla_\theta J$ using only **samples** and **their rewards**.
+
+## The idea
+
+1. **Move the gradient off the reward and onto $\log\pi$**, which is differentiable (the log-derivative trick).
+2. **Sample answers, and push up each one's log-probability in proportion to its reward.** That's REINFORCE.
+3. **Subtract a baseline** so that only better-than-expected answers go up: same expected gradient, much less noise. Reward minus baseline is the **advantage**.
+4. **Choose the baseline:** other answers to the same prompt (RLOO, GRPO) or a learned value model (PPO with GAE).
+
+<Redraw>
+<Mermaid
+	client:visible
+	caption="REINFORCE turns rewards into a gradient through log-probabilities; a baseline turns rewards into advantages, which keeps the gradient unbiased and cuts its noise."
+	chart={`flowchart LR
+    S["sample answers<br/>y ~ π_θ"] --> R["rewards R(y)"]
+    R --> B{"baseline b?"}
+    B --> B1["moving average"]
+    B --> B2["RLOO: mean of the<br/>other k−1 answers"]
+    B --> B3["GRPO: group mean,<br/>÷ group std"]
+    B --> B4["value model V(s)<br/>+ GAE (PPO)"]
+    B1 --> A["advantage A = R − b"]
+    B2 --> A
+    B3 --> A
+    B4 --> A
+    A --> G["gradient: A · ∇log π_θ(y)<br/>→ update"]`}
+/>
+</Redraw>
+
+## How it works
+
+### The log-derivative trick
+
+Write the expectation as a sum over answers and differentiate:
+
+$$
+\nabla_\theta J=\nabla_\theta\sum_y \pi_\theta(y)\,R(y)=\sum_y R(y)\,\nabla_\theta\pi_\theta(y)
+$$
+
+The reward is just a number for each answer; only $\pi_\theta$ depends on $\theta$. Now use $\nabla\log\pi = \frac{\nabla\pi}{\pi}$, so $\nabla\pi=\pi\,\nabla\log\pi$:
+
+$$
+\nabla_\theta J=\sum_y \pi_\theta(y)\,R(y)\,\nabla_\theta\log\pi_\theta(y)=\mathbb{E}_{y\sim\pi_\theta}\big[R(y)\,\nabla_\theta\log\pi_\theta(y)\big]
+$$
+
+**It's an expectation under the policy again, so we can estimate it by sampling:**
+
+$$
+\nabla_\theta J\approx\frac{1}{N}\sum_{i=1}^{N}R(y_i)\,\nabla_\theta\log\pi_\theta(y_i)
+$$
+
+This is **REINFORCE** (Williams, 1992). For an LLM, $\log\pi_\theta(y)=\sum_t\log\pi_\theta(y_t\mid x,y_{<t})$, so the update is **cross-entropy on the model's own samples, weighted by their reward**: good samples are trained on like SFT examples; samples with reward 0 aren't.
+
+### What it does, in numbers
+
+Take a softmax policy over three answers, logits $[0,0,0]$, so each has probability 1/3. For a softmax, $\nabla_{\text{logits}}\log\pi(a)=\text{onehot}(a)-\pi$.
+
+You sample answer 3 and get $R = 1$. The gradient is $1\cdot([0,0,1]-[\tfrac13,\tfrac13,\tfrac13])=[-\tfrac13,-\tfrac13,\tfrac23]$. One step with learning rate 1 gives logits $[-0.33,-0.33,0.67]$ and probabilities $[0.21, 0.21, \mathbf{0.58}]$: **the rewarded answer went up, the others down.**
+
+<Checkpoint q="Why does the log-derivative trick let us train on a reward that has no gradient, like a unit-test result?">
+It rewrites the gradient of expected reward as the expected value of R(y) times the gradient of log π(y). The gradient only flows through log π, which the network provides; the reward is just a number that weights each sample. So we sample answers, score them any way we like, and weight their log-probability gradients by the score.
+</Checkpoint>
+
+### Why it's noisy, and why a baseline fixes it
+
+**Plain REINFORCE pushes up every sampled answer with positive reward.** If rewards are 10, 11 and 12, all three samples get pushed up hard, and only the averaging over many samples reveals that 12 is better than 10. Most of each gradient is noise.
+
+**Subtract a baseline $b$.** The expected gradient doesn't change, as long as $b$ doesn't depend on the sampled answer:
+
+$$
+\mathbb{E}_{y\sim\pi}\big[b\,\nabla\log\pi(y)\big]=b\sum_y\nabla\pi(y)=b\,\nabla\sum_y\pi(y)=b\,\nabla 1=0
+$$
+
+So
+
+$$
+\nabla_\theta J=\mathbb{E}\big[(R(y)-b)\,\nabla_\theta\log\pi_\theta(y)\big],\qquad A(y)=R(y)-b
+$$
+
+$A$ is the **advantage**: how much better than expected this answer was. Better-than-average answers go up, worse ones go **down**, which plain REINFORCE with positive rewards never does directly.
+
+**How much it helps:** for a uniform policy over three answers with rewards [10, 11, 12], the expected gradient is $[-0.33, 0, 0.33]$ with or without a baseline. Without one, its variance is **80.9**; with $b = 11$, it's **0.22**, 364 times smaller (worked in the run-it exercise).
+
+<Checkpoint q="Why doesn't subtracting a baseline bias the policy gradient, and what does it change?">
+Because the expected value of ∇log π under the policy is 0: Σ ∇π(y) = ∇ Σ π(y) = ∇1 = 0, so any constant (or anything not depending on the sampled answer) times it averages to 0. What changes is the variance: with b near the expected reward, the weights become small positive and negative advantages instead of large positive rewards, so each sample's gradient carries signal instead of noise.
+</Checkpoint>
+
+## Choosing a baseline for an LLM
+
+| Baseline | Advantage | Extra model? | Used by |
+|---|---|---|---|
+| **None** | $R$ | no | textbook REINFORCE only |
+| **Moving average** of recent rewards | $R - \bar R$ | no | REINFORCE baselines in Ahmadian et al. |
+| **Leave-one-out (RLOO)** | $R_i - \frac{1}{k-1}\sum_{j\ne i}R_j$ | no; needs $k$ answers per prompt | RLOO (Kool et al., 2019; Ahmadian et al., 2024) |
+| **Group mean and std** | $\frac{R_i - \text{mean}}{\text{std}}$ | no; needs $G$ answers per prompt | GRPO (DeepSeekMath, DeepSeek-R1) |
+| **Learned value model** + GAE | per token: $\sum_l(\gamma\lambda)^l\delta_{t+l}$ | yes, as large as the policy | PPO (InstructGPT) |
+
+### Several answers per prompt: RLOO and GRPO
+
+**A global baseline mixes easy and hard prompts.** On an easy prompt, a mediocre answer still scores above the global average and gets pushed up. Sampling **several answers to the same prompt** gives each prompt its own baseline:
+
+- **RLOO** (leave-one-out): each answer's baseline is the mean reward of the *other* $k-1$ answers, which keeps it independent of the answer itself (so unbiased). The idea is from Kool et al. (2019), "Buy 4 REINFORCE Samples, Get a Baseline for Free!"; Ahmadian et al. used $k$ = 2 and 4.
+- **GRPO** also divides by the group's standard deviation, so every prompt's advantages have a similar size. DeepSeekMath introduced it to save memory: "GRPO foregoes the critic model, instead estimating the baseline from group scores". It took DeepSeekMath-Instruct from 82.9% to 88.2% on GSM8K and 46.8% to 51.7% on MATH.
+
+**One catch for both:** if every answer to a prompt gets the same reward (all correct or all wrong), every advantage is 0 and that prompt teaches nothing.
+
+### A learned value model and GAE
+
+**PPO trains a value model $V(s_t)$** that predicts, at each token, the reward still to come. That gives **per-token** credit instead of one advantage for the whole answer. Its one-step error is $\delta_t=r_t+\gamma V(s_{t+1})-V(s_t)$, and **generalized advantage estimation** (Schulman et al.) blends them:
+
+$$
+\hat A_t=\sum_{l\ge 0}(\gamma\lambda)^l\,\delta_{t+l}
+$$
+
+- **λ = 0:** $\hat A_t=\delta_t$: lowest variance, but biased if $V$ is wrong.
+- **λ = 1:** the full return minus $V(s_t)$: "γ-just regardless of the accuracy of V, but it has high variance".
+
+InstructGPT used GAE with no discount and initialized the value model from the reward model. The cost: a second model as large as the policy, trained alongside it.
+
+### Do you need the value model? The evidence
+
+Ahmadian et al. (2024) tested this on RLHF (TL;DR summarization and Anthropic-HH, with Pythia-6.9B and Llama-7B) and concluded "many components of PPO are unnecessary in an RLHF context". Their reasons: the policy starts strong, the reward comes once per answer, and "modeling partial completions is not necessary". Final win-rates on held-out prompts (judged by GPT-4 through AlpacaFarm):
+
+| Method | TL;DR | HH (Pythia-6.9B) | HH (Llama-7B) |
+|---|---|---|---|
+| **RLOO, k = 4** | **77.9** | 43.7 | **64.1** |
+| RLOO, k = 2 | 74.2 | **47.6** | 62.2 |
+| REINFORCE with moving-average baseline | 70.7 | 37.9 | 55.3 |
+| PPO | 67.6 | 29.2 | 32.0 |
+| DPO | 66.6 | 39.0 | 61.9 |
+
+RLOO beat PPO everywhere, and needs one model fewer: "PPO typically requires loading up to 4 models simultaneously". Even their plain policy-gradient baseline beat PPO "by 3.2% to 20.3%".
+
+<Checkpoint q="Why sample 4 answers per prompt instead of 1, if the batch then covers fewer prompts?">
+To give each prompt its own baseline: the mean reward of the other answers estimates how well the model usually does on this prompt, so the advantage reflects "better than usual here" rather than "better than the global average", which confuses easy and hard prompts. It removes the need for a value model (RLOO, GRPO). The cost is that a prompt where all answers get the same reward contributes nothing.
+</Checkpoint>
+
+## Using it: the loss in code
+
+The policy-gradient "loss" is built so that its gradient equals the estimator: $-A\cdot\log\pi_\theta(y)$, with $A$ treated as a constant.
+
+```python
+import torch
+
+def rloo_loss(token_logps, mask, rewards, k):
+    """
+    token_logps: (B*k, T) log-probs of the sampled answer tokens under the current policy
+    mask:        (B*k, T) 1 for answer tokens, 0 for padding
+    rewards:     (B*k,)   one reward per answer (already KL-penalised if you use a per-answer KL)
+    k:           answers per prompt; rows are grouped as [prompt0 x k, prompt1 x k, ...]
+    """
+    r = rewards.view(-1, k)
+    baseline = (r.sum(1, keepdim=True) - r) / (k - 1)    # mean of the other k-1 answers
+    adv = (r - baseline).view(-1).detach()               # a constant weight, no gradient
+    seq_logp = (token_logps * mask).sum(1)               # log pi(y) = sum of token log-probs
+    return -(adv * seq_logp).mean()                      # minimize => push up high-advantage answers
+```
+
+For GRPO, replace the baseline line with the group mean and divide by the group std (plus a small epsilon).
+
+<Callout variant="trap" title="The loss value isn't a progress signal">
+The policy-gradient loss changes meaning every batch (new samples, new advantages) and can go up while the policy improves. Monitor mean reward, KL to the reference, answer length and entropy instead.
+</Callout>
+
+### What's missing: reusing samples safely
+
+**The estimator assumes the samples came from the current policy.** Generating answers is the expensive part, so you'd like several gradient steps per batch, but after the first step the samples are from an older policy and the gradient is off, and repeated steps can move the policy too far. The fix is to reweight by $\pi_\theta/\pi_{\text{old}}$ and clip that ratio: that's **PPO** (and the objective GRPO uses). See [PPO for RLHF](/alignment/methods/ppo-rlhf/) and [GRPO](/alignment/methods/grpo/).
+
+## Decide: which advantage estimator?
+
+<DecisionTree
+	title="You're implementing the policy-gradient step for an LLM. Which baseline?"
+	start="samples"
+	nodes={[
+		{ id: 'samples', q: 'Can you sample several answers (2–16) per prompt?', options: [{ label: 'Yes', next: 'scale' }, { label: 'No, one per prompt', next: 'value' }] },
+		{ id: 'scale', q: 'Do reward scales differ a lot between prompts (e.g. some prompts all near 0, others spread out)?', options: [{ label: 'Yes', result: 'grpo' }, { label: 'No', result: 'rloo' }] },
+		{ id: 'value', q: 'Can you afford a value model as large as the policy, and do you need per-token credit?', options: [{ label: 'Yes', result: 'ppo' }, { label: 'No', result: 'ma' }] },
+	]}
+	results={[
+		{ id: 'grpo', title: 'Group-normalized (GRPO)', body: 'Advantage = (reward − group mean) / group std. No value model; equalizes prompts. Filter prompts where all answers tie.' },
+		{ id: 'rloo', title: 'Leave-one-out (RLOO)', body: 'Advantage = reward − mean of the other k−1. Unbiased, no value model; k = 2–4 already works well for RLHF.' },
+		{ id: 'ppo', title: 'Value model + GAE (PPO)', body: 'Per-token advantages; λ trades bias for variance. Initialize the value model from the reward model, as InstructGPT did.' },
+		{ id: 'ma', title: 'Moving-average baseline', body: 'Cheapest: subtract a running mean of rewards. Noisier, because it ignores how hard each prompt is.' },
+	]}
+/>
+
+## The whole idea in six lines
+
+1. **The reward isn't differentiable,** but $\nabla\,\mathbb{E}[R]=\mathbb{E}[R\,\nabla\log\pi]$: weight each sample's log-probability gradient by its reward (REINFORCE).
+2. **For an LLM that's reward-weighted cross-entropy on the model's own samples,** with $\log\pi(y)$ the sum of token log-probs.
+3. **It's very noisy;** subtracting a baseline keeps it unbiased ($\mathbb{E}[\nabla\log\pi]=0$) and can cut variance by orders of magnitude (364× in the example).
+4. **Advantage = reward − baseline:** better-than-expected answers go up, worse ones go down.
+5. **Baselines:** moving average; the other answers to the same prompt (RLOO, GRPO, no extra model); or a value model with GAE (PPO, per-token credit).
+6. **REINFORCE with a good baseline often matches PPO for RLHF;** what PPO adds is safe reuse of each batch through clipped probability ratios.
