@@ -1,0 +1,205 @@
+---
+title: 'Generalized Advantage Estimation (GAE)'
+description: 'How PPO estimates per-token advantages: Monte Carlo vs the temporal-difference residual, N-step estimators, GAE''s λ-weighted mix and its bias-variance trade-off, the outcome-reward simplification, and the backward recursion from OpenInstruct.'
+tags: [alignment, rl, gae, advantage, critic, td, methods]
+format: learn
+sidebar:
+  order: 4
+level: advanced
+prerequisites: [alignment/methods/ppo, alignment/foundations/rl-fundamentals]
+related: [alignment/methods/ppo, alignment/methods/policy-gradient-map]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: TD residual
+    tex: '\delta_t=r_t+\gamma V(s_{t+1})-V(s_t)'
+    symbols:
+      - { s: 'r_t', m: 'actual observed reward at step t' }
+      - { s: 'V', m: 'the critic''s value estimate' }
+  - label: GAE
+    tex: 'A_t^{GAE}=\sum_{l\ge 0}(\gamma\lambda)^l\,\delta_{t+l},\qquad A_t=\delta_t+\gamma\lambda A_{t+1}'
+    symbols:
+      - { s: '\lambda', m: '0 = one-step TD (low variance, high bias); 1 = Monte Carlo (high variance, low bias)' }
+recall:
+  answer: |
+    The advantage A = Q − V says how much better an action is than average. PPO estimates it per token. **Monte Carlo** uses the actual return minus V(s_t): low bias, high variance. The **TD residual** δ_t = r_t + γV(s_{t+1}) − V(s_t) uses one real reward plus the critic: lower variance, but biased because the critic is imperfect.
+
+    **N-step estimators** use real rewards for N steps: small N is low variance/high bias, large N the reverse, and N = T recovers Monte Carlo. **GAE** averages all N-step estimators with weights set by λ: λ = 0 gives one-step TD, λ = 1 gives Monte Carlo, and λ controls the bias-variance trade-off.
+
+    With **outcome rewards** the reward is zero except at the last step, so most δ_t are just γV(s_{t+1}) − V(s_t), and only the final term contains the real outcome reward. GAE is computed by iterating backward: A_t = δ_t + γλ·A_{t+1}.
+  chains:
+    - claim: 'The TD residual is biased.'
+      because: 'It relies on the critic, and accurately anticipating final rewards from a partial response is difficult.'
+    - claim: 'GAE is computed in reverse order.'
+      because: 'Each A_t depends on A_{t+1} through A_t = δ_t + γλ·A_{t+1}.'
+  traps:
+    - 'Larger λ means more real reward information: lower bias, higher variance (not the other way round).'
+  redraw: 'The spectrum TD (N = 1, λ = 0) → N-step → Monte Carlo (N = T, λ = 1), labelled with bias and variance.'
+practice:
+  recall:
+    - q: 'Monte Carlo vs TD advantage estimates?'
+      type: compare
+      level: 1
+      a: |
+        **MC:** return of the full trajectory minus V(s_t): low bias (exact information), high variance.
+        **TD:** r_t + γV(s_{t+1}) − V(s_t): lower variance, biased because the critic is not exact.
+    - q: 'What are N-step estimators, and what N recovers Monte Carlo?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** Estimators that use real rewards for N steps, then the critic. Lower N: low variance, high bias; higher N: lower bias, higher variance. N = total number of steps gives the MC estimate.
+    - q: 'What does λ do in GAE?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** It weights the N-step estimates: λ = 0 gives the one-step TD residual, λ = 1 recovers Monte Carlo. Increasing λ uses more exact reward information (lower bias, higher variance).
+    - q: 'How does GAE simplify with outcome rewards?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** The reward is zero except at the last step, so most TD residuals are γV(s_{t+1}) − V(s_t); only the final term contains the actual outcome reward.
+  grill:
+    - q: 'Why does the GAE code iterate backwards?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** A_t = δ_t + γλ·A_{t+1}, so each advantage needs the next one. Iterating in reverse computes the recursion efficiently (lastgaelam), then the list is reversed.
+    - q: 'V along a wrong answer: 0.75 → 0.85 → 0.92 → 0.10, final reward 0, γ = 1. With λ = 0, which token gets the blame?'
+      type: calculate
+      level: 3
+      a: |
+        **Answer.** δ = +0.10, +0.07, −0.82, −0.10. With λ = 0 each token's advantage is its own δ, so only the "78" token (−0.82) is blamed; with λ = 1 every token is blamed (−0.75, −0.85, −0.92, −0.10).
+  runit:
+    - prompt: 'Values along a completion are V = [0.75, 0.85, 0.92, 0.10] and the final reward is 0 (γ = 1). With λ = 1, what is the advantage of the first step?'
+      code: |
+        import numpy as np
+        V = np.array([0.75, 0.85, 0.92, 0.10])
+        r = np.array([0.0, 0.0, 0.0, 0.0])
+        gamma, lam = 1.0, 1.0
+        A, last = np.zeros(4), 0.0
+        for t in reversed(range(4)):
+            nv = V[t + 1] if t < 3 else 0.0
+            delta = r[t] + gamma * nv - V[t]
+            last = delta + gamma * lam * last
+            A[t] = last
+        print(np.round(A, 2))
+        print(round(A[0], 2))
+      answer: -0.75
+      tolerance: 0.01
+      explain: 'With λ = 1, GAE is Monte Carlo: A_0 = (total reward 0) − V(s_0) = −0.75. The δ values are +0.10, +0.07, −0.82, −0.10 and they sum to −0.75.'
+  explain:
+    prompt: Explain GAE in under a minute.
+    script: |
+      PPO needs an advantage for every token. Monte Carlo uses the real return minus the critic's value: unbiased but noisy. The one-step TD residual, reward plus next value minus current value, leans on the critic: low noise but biased. N-step estimators sit in between. GAE averages all of them with weights set by lambda: lambda zero is pure TD, lambda one is Monte Carlo. With outcome rewards, most residuals are just changes in the critic's value, and only the last one sees the real reward. You compute it backwards: each advantage is its residual plus gamma lambda times the next advantage.
+references:
+  - title: 'Schulman et al. (2015). High-Dimensional Continuous Control Using Generalized Advantage Estimation'
+    url: https://arxiv.org/abs/1506.02438
+  - title: 'AI2 OpenInstruct (PPO script)'
+    url: https://github.com/allenai/open-instruct
+  - title: 'Cameron R. Wolfe: PPO for LLMs (GAE section)'
+    url: https://cameronrwolfe.substack.com/p/ppo-llm
+changelog: []
+---
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+The above [PPO implementation](/alignment/methods/ppo/#ppo-implementation) uses a simple advantage estimation that takes the difference between the return and predicted value function. In practice, however, most PPO implementations estimate the advantage using GAE
+
+The advantage tells us how much better a given action is compared to the average action in a given state: $A(s_t, a_t) = Q(s_t, a_t) - V(s_t)$. The value function in this formulation is estimated by our critic, but we have not yet discussed in detail how the advantage function can be computed. In PPO, the advantage function is estimated on a per-token (or action) basis. There are two main approaches that can be used to compute the advantage, and these approaches form the basis for most other techniques.
+
+## (1) Monte Carlo (MC)
+
+**(1) Monte Carlo (MC).** An MC estimate of the advantage relies upon the actual reward observed for the full trajectory. Namely, the advantage is computed as the difference between the cumulative reward for the full trajectory $R(s_t)$11 and the value function for the current state $V(s_t)$, as predicted by the critic.
+
+So far, our discussions of PPO have assumed an MC approach for estimating the advantage. The MC estimate has low bias because it relies on the actual reward observed for the trajectory (exact information), but MC estimates also have high variance. Therefore, we need to take many samples and make a sufficient number of observations to yield an accurate advantage estimate—this can be expensive.
+
+## (2) Temporal Difference (TD)
+
+**(2) Temporal Difference (TD).** The TD residual uses per-token value predictions from the critic to form a one-step estimate of the advantage, as shown below.
+
+![Temporal disfference residual](../../../../assets/alignment/image-53.png)
+<p class="fig-cap">Temporal disfference residual</p>
+
+This TD residual analyzes how much the expected reward changes after predicting a single token and observing the actual reward for that action. We subtract the value for the current state $V(s_t)$ from the sum of:
+
+1. The observed reward for the current state $r_t$.
+2. The (discounted) value of the next state $V(s_{t+1})$.
+
+Similarly to $V(s_t)$, the sum of these two terms captures the expected return at state $s_t$. However, the reward for the current state is captured via the actual observed reward $r_t$ rather than being estimated by the critic. Therefore, the difference between these terms is capturing how much better the actual reward observed at state $s_t$ is than expected—this is the advantage!
+
+By using the actual reward $r_t$, we incorporate some exact information into our advantage estimate—the terms in the estimate come partly from our critic and partly from real rewards. Using such token-level rewards to estimate the advantage lowers the variance of the policy gradient. If our value function were exact, then the TD residual would also form an unbiased advantage estimate. Unfortunately, we do not have access to the ground truth value function, so we train a critic to estimate the value function13. Because accurately anticipating final rewards from a partial response is difficult, the TD residual is biased.
+
+<Checkpoint q="Compare the MC and TD advantage estimates on bias and variance.">
+MC: the actual return minus $V(s_t)$: low bias (exact information) but high variance, needing many samples. TD: $r_t + \gamma V(s_{t+1}) - V(s_t)$: lower variance, but biased because the critic is not the true value function.
+</Checkpoint>
+
+## N-step estimators
+
+**N-step estimators.** The TD residual analyzes the difference between actual and expected reward for a single step. However, we can generalize this idea to capture any number of steps. As shown below, an N-step advantage estimator has a similar structure to the TD residual, but it incorporates real rewards for N states, where N can be greater than one.
+
+![N-Step advantage estimators](../../../../assets/alignment/image-54.png)
+<p class="fig-cap">N-Step advantage estimators</p>
+
+Similarly to the single-step TD residual, advantage estimators with lower values of N have low variance but high bias. As we increase the value of N, however, we are incorporating more exact reward information into the advantage estimate, thus lowering the bias (and, in turn, increasing variance)
+
+Taking this further, we can even recover an MC estimate by setting N equal to the total number of steps in the trajectory! This setting of N simply yields the difference between cumulative reward and the value of the current state $V(s_t)$. Therefore, different settings of N yield different tradeoffs in bias and variance, spanning all the way from the single-step TD residual (high bias, low variance) to an MC estimate (high variance, low bias).
+
+## Generalized Advantage Estimation
+
+Generalized Advantage Estimation (GAE), which is the most commonly-used approach for estimating the advantage with PPO, makes use of N-step advantage estimates. Instead of choosing a single value of N, however, GAE uses all values of N by taking an average of N-step advantage estimates with different values of N. This is done by introducing a mixing parameter λ for GAE as shown below
+
+![GAE formulation](../../../../assets/alignment/image-55.png)
+<p class="fig-cap">GAE formulation</p>
+
+In this formulation, setting λ = 0 yields a single-step TD residual because only the first term in the sum receives a non-zero weight. Additionally, a setting of λ = 1 recovers the MC estimate. To see this, we can expand the definition of each TD residual in the sum, yielding the difference in cumulative discounted rewards and the value function of the current state $V(s_t)$; see below.
+
+![GAE equations](../../../../assets/alignment/image-56.png)
+<p class="fig-cap">GAE equations</p>
+
+The benefit of GAE is that the value of λ ∈ [0, 1] controls the bias variance tradeoff. As we increase the value of λ, more exact reward information is used in the advantage estimate, thus lowering the bias (but increasing variance). Similarly, we can use lower values of λ to reduce variance at the cost of higher bias.
+
+<Checkpoint q="What do λ = 0 and λ = 1 give in GAE, and which way does increasing λ move bias and variance?">
+λ = 0: the single-step TD residual. λ = 1: the Monte Carlo estimate. Increasing λ uses more exact reward information: lower bias, higher variance.
+</Checkpoint>
+
+## Outcome rewards
+
+**Outcome rewards.** When we are working with LLMs, we usually use an outcome reward setup, which simplifies GAE. The reward is always zero15, unless we are at the final step of the trajectory. In this scenario, most of the TD residual terms in our GAE summation are simply the difference in (discounted) value functions between two time steps $\gamma V(s_{t + 1}) - V(s_t)$. The final term in the summation contains the actual outcome reward observed for the trajectory.
+
+## GAE implementation
+
+**GAE implementation.** To make the concept of GAE more concrete, let's examine a real-world example adapted from AI2's OpenInstruct library. The full PPO training script, available here, is a great resource for learning the details of PPO in a production-grade training setting. The GAE component of this script is shown below with some additional comments for clarity. We can efficiently compute the GAE recursion by iterating through the sequence in reverse order.
+
+```python
+import torch
+
+# store advantages in reverse order while iterating thru sequence
+advantages_reversed = []
+
+# iterate backward to compute GAE recursion
+lastgaelam = 0
+gen_length = responses.shape[1]
+for t in reversed(range(gen_length)):
+    if t < gen_length - 1:
+        # get value model prediction for time t + 1
+        nextvalues = values[:, t + 1]
+    else:
+        # no values predicted beyond end of sequence
+        nextvalues = 0.0
+
+    # compute TD residual at time t    
+    delta = rewards[:, t] + gamma * nextvalues - values[:, t]
+
+    # add to the discounted sum of TD residuals for GAE    
+    lastgaelam = delta + gamma * lam * lastgaelam
+
+    # store the advantage for step t in our list
+    advantages_reversed.append(lastgaelam)
+
+# put the list of advantages in the correct order
+advantages = torch.stack(advantages_reversed[::-1], axis=1)
+```
+
+<Checkpoint q="With an outcome reward, what are most of the TD residuals, and how is GAE computed in code?">
+Most residuals are just the change in value $\gamma V(s_{t+1}) - V(s_t)$; only the final term contains the real outcome reward. The code iterates backwards: delta = reward + γ·next value − value, then lastgaelam = delta + γλ·lastgaelam, and reverses the list at the end.
+</Checkpoint>

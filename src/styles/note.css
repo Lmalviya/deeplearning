@@ -2334,3 +2334,20 @@ input[type='range']:focus-visible::-webkit-slider-thumb {
 	border-color: var(--fn-accent);
 	color: var(--fn-accent);
 }
+
+/* Figures copied from notes: image followed by <p class="fig-cap">caption</p>. */
+.sl-markdown-content p:has(> img) {
+	text-align: center;
+}
+.sl-markdown-content p > img {
+	max-width: 100%;
+	height: auto;
+	border-radius: var(--fn-radius-sm);
+	background: #fff;
+}
+.sl-markdown-content .fig-cap {
+	margin-top: 0.3rem;
+	text-align: center;
+	font: italic 400 0.85rem/1.4 var(--fn-font-sans);
+	color: var(--fn-muted);
+}

@@ -1,0 +1,165 @@
+---
+title: 'Process Reward Models'
+description: 'Process reward models (PRMs): scores at every step of a chain of thought, the per-step cross-entropy loss, how step labels are packaged in TRL, and a three-class PRM implementation.'
+tags: [alignment, reward-model, prm, reasoning, rewards]
+format: learn
+sidebar:
+  order: 3
+level: intermediate
+prerequisites: [alignment/rewards/reward-models, alignment/rewards/outcome-reward-models]
+related: [alignment/rewards/outcome-reward-models, alignment/methods/grpo]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: Per-step PRM loss (10)
+    tex: '\mathcal{L}_{\text{PRM}}(\theta)=-\mathbb{E}_{(x,s)\sim\mathcal{D}}\Big[\sum_{i=1}^{K}\big(y_{s_i}\log r_\theta(s_i\mid x,s_{<i})+(1-y_{s_i})\log(1-r_\theta(s_i\mid x,s_{<i}))\big)\Big]'
+    symbols:
+      - { s: 's', m: 'a sampled chain-of-thought with K annotated steps' }
+      - { s: 'y_{s_i}', m: '1 if the i-th step is correct, else 0' }
+      - { s: 'r_\theta(s_i\mid x,s_{<i})', m: 'predicted probability that step s_i is valid given the prompt and previous steps' }
+recall:
+  answer: |
+    A PRM (originally a process-supervised reward model) outputs a score at every step of a chain-of-thought. A standard RM outputs a score only at the EOS token, and an ORM at every token. A PRM needs supervision at the end of each reasoning step; the tokens in a step are trained toward that step's target.
+
+    A binary PRM uses a per-step cross-entropy loss over the K annotated steps. Traditionally the PRM predicts only at the end of a step (e.g. a double newline or special token), often with three labels: −1 incorrect, 0 neutral, 1 correct. These say whether the step is correct, not necessarily whether the model is on the right path. The loss looks like the ORM's, with labels at different intervals; all other positions are masked with −100.
+  chains:
+    - claim: 'A PRM''s labels sit only at step boundaries.'
+      because: 'Supervision is given at the end of each reasoning step; other tokens are masked with −100.'
+    - claim: 'PRM and ORM losses look very similar.'
+      because: 'Both are cross-entropy; only where the labels are applied differs (each step vs every token).'
+  traps:
+    - 'PRM labels say whether a step is correct, not necessarily whether the model is on the right path.'
+  redraw: 'Prompt + steps separated by a separator token; labels only at separators, −100 elsewhere.'
+practice:
+  recall:
+    - q: 'Standard RM vs ORM vs PRM: where does each output a score?'
+      type: compare
+      level: 1
+      a: |
+        **Answer.** Standard RM: only at the EOS token. ORM: at every token. PRM: at every step of the chain-of-thought (at the end of each reasoning step).
+    - q: 'What do the three PRM classes mean?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** −1 for incorrect, 0 for neutral, 1 for correct (mapped to class indices 0, 1, 2). They tie to whether the step is correct, not necessarily to whether the model is on the right path.
+    - q: 'How does TRL package per-step labels?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** It appends the separator token IDs to each step's tokens, and the label list is −100 for every token except the last one of the step, which carries the step's label.
+  grill:
+    - q: 'Your PRM loss is computed on every token of the completion. What is wrong?'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** A PRM computes the loss only at step boundaries (where labels ≠ −100). Training every token toward a label is the ORM setup.
+  explain:
+    prompt: Explain a process reward model in under a minute.
+    script: |
+      A process reward model scores each step of a chain of thought, not just the final answer. You split a solution into steps with a separator token, label each step correct, neutral or incorrect, and train a classification head only at the separator positions, masking everything else. The loss is cross-entropy, like an outcome reward model's, just applied at step ends. It gives finer credit assignment, but the step labels are expensive to collect.
+references:
+  - title: 'Lightman et al. (2023). Let''s Verify Step by Step'
+    url: https://arxiv.org/abs/2305.20050
+  - title: 'Hugging Face TRL: PRM Trainer'
+    url: https://huggingface.co/docs/trl/prm_trainer
+  - title: 'Nathan Lambert, RLHF book: Reward Modeling'
+    url: https://rlhfbook.com/c/05-reward-models
+changelog: []
+---
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+Process Reward Models (PRMs), originally called process-supervised reward models, are reward models trained to output scores at every step in a chain-of-thought reasoning process. These differ from a [standard RM](/alignment/rewards/reward-models/) that outputs a score only at an EOS token or an [ORM](/alignment/rewards/outcome-reward-models/) that outputs a score at every token. Process Reward Models require supervision at the end of each reasoning step, and then are trained similarly where the tokens in the step are trained to their relevant target – the target is the step in PRMs and the entire response for ORMs.
+
+Following [9], a binary-labeled PRM is commonly optimized with a per-step cross-entropy loss:
+
+$$
+\mathcal{L}_{\text{PRM}}(\theta) = -\mathbb{E}_{(x,s)\sim\mathcal{D}}\left[\sum_{i=1}^{K}\Big(y_{s_i}\log r_\theta(s_i \mid x, s_{<i}) + (1-y_{s_i})\log\big(1-r_\theta(s_i \mid x, s_{<i})\big)\Big)\right] \qquad (10)
+$$
+
+where $s$ is a sampled chain-of-thought with $K$ annotated steps, $y_{s_i} \in \{0,1\}$ denotes whether the $i$-th step is correct, and $r_\theta(s_i \mid x, s_{< i})$ is the PRM's predicted probability that step $s_i$ is valid conditioned on the original prompt $x$ and all previous steps $s_{< i}$.
+
+Here's an example of how this per-step label can be packaged in a trainer, from Hugging Face's TRL (Transformer Reinforcement Learning) [11]:
+
+```python
+# Get the ID of the separator token and add it to the completions
+separator_ids = tokenizer.encode(step_separator, add_special_tokens=False)
+completions_ids = [completion + separator_ids for completion in completions_ids]
+
+# Create the label 
+labels = [[-100] * (len(completion) - 1) + [label] for completion, label in zip(completions_ids, labels)]
+```
+
+<Checkpoint q="Where does a PRM receive supervision, and how is that packaged in TRL?">
+At the end of each reasoning step. TRL appends the separator token to each step and sets the labels to −100 for every token except the last one of the step, which carries the step's label.
+</Checkpoint>
+
+Traditionally PRMs are trained with a language modeling head that outputs a token only at the end of a reasoning step, e.g. at the token corresponding to a double new line or other special token. These predictions tend to be -1 for incorrect, 0 for neutral, and 1 for correct. These labels do not necessarily tie to whether or not the model is on the right path, but rather to whether the step is correct.
+
+![process reward model provide supervision only at step boundaries](../../../../assets/alignment/image-84.png)
+<p class="fig-cap">process reward model provide supervision only at step boundaries</p>
+
+An example construction of a PRM is shown below.
+
+```python
+import torch.nn as nn
+import torch.nn.functional as F
+
+class ProcessRewardModel(nn.Module):
+    def __init__(self, base_lm, num_classes=3):
+        super().__init__()
+        self.lm = base_lm  # e.g., AutoModelForCausalLM
+        self.head = nn.Linear(self.lm.config.hidden_size, num_classes)
+
+    def forward(self, input_ids, attention_mask=None, labels=None):
+        """
+        The inputs are tokenized prompts and completions, where the end of a
+         "reasoning step" is denoted by a designated separator token such as a
+         newline or other special marker rather than batch padding.
+        labels will be a list of labels, True, False, and Neutral (3 labels) which
+         will be predicted by the model.
+        If labels=None, this is an inference-only forward pass and the loss is
+         returned as None.
+        """
+        outputs = self.lm(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            output_hidden_states=True,
+            return_dict=True,
+        )
+        # Final hidden states: (batch, seq_len, hidden_size)
+        hidden = outputs.hidden_states[-1]
+        # One logit vector per token: (batch, seq_len, num_classes)
+        logits = self.head(hidden)
+
+        # Inference-only forward pass: no loss is computed.
+        if labels is None:
+            return None, logits
+        # Only compute loss at step boundaries (where labels != -100)
+        # Labels map: -1 -> 0, 0 -> 1, 1 -> 2 (class indices)
+        mask = labels != -100
+        loss = None
+        if mask.any():
+            loss = F.cross_entropy(
+                logits[mask], labels[mask]
+            )
+        else:
+            loss = logits.sum() * 0
+        return loss, logits
+```
+
+The core loss function looks very similar to outcome reward models, with the labels being applied at different intervals.
+
+```python
+# Assume model outputs 3-class logits per token
+hidden = model.lm(**inputs, output_hidden_states=True).hidden_states[-1]
+logits = model.head(hidden)  # (batch, seq_len, 3)
+
+# 3-class labels at step boundaries only: 0=-1, 1=0, 2=1 (others masked as -100)
+mask = labels != -100
+loss = F.cross_entropy(logits[mask], labels[mask])
+```
+
+<Checkpoint q="How does the PRM loss differ from the ORM loss?">
+Both are cross-entropy; the PRM's labels are applied only at step boundaries (often 3 classes: −1, 0, 1), while the ORM trains every completion token toward the final outcome label.
+</Checkpoint>

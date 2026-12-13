@@ -4,7 +4,7 @@ description: How different one probability distribution is from another — the 
 tags: [math, probability, alignment]
 level: intermediate
 prerequisites: [foundations/losses/cross-entropy]
-related: [alignment/methods/ppo-rlhf, alignment/methods/dpo, alignment/methods/grpo, fine-tuning/sft/knowledge-distillation, alignment/rewards/reward-hacking]
+related: [alignment/methods/ppo, alignment/methods/dpo, alignment/methods/grpo, fine-tuning/sft/knowledge-distillation, alignment/rewards/reward-hacking]
 created: 2026-12-01
 last_reviewed: 2026-12-01
 review_interval_days: 7
@@ -397,7 +397,7 @@ Expected output: `KL(pol||ref) = 1.536  KL(ref||pol) = 1.063`, then `k1 mean 1.5
 | Finite when supports differ? | No, if $Q=0$ where $P>0$ | No, if $P=0$ where $Q>0$ | Always, at most $\log 2$ |
 | Typical use | Maximum likelihood, cross-entropy, classic distillation | Variational inference, VAEs, RLHF penalty | Original GAN objective |
 
-For how the penalty plays out in each algorithm, see [PPO for RLHF](/alignment/methods/ppo-rlhf/), [DPO](/alignment/methods/dpo/) and [GRPO](/alignment/methods/grpo/).
+For how the penalty plays out in each algorithm, see [PPO](/alignment/methods/ppo/), [DPO](/alignment/methods/dpo/) and [GRPO](/alignment/methods/grpo/).
 
 ## Gotchas and failure modes
 

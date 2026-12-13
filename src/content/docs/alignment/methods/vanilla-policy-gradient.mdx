@@ -1,0 +1,209 @@
+---
+title: 'Policy Gradient Algorithms'
+description: 'The structure of the policy gradient (∇ log π times a per-action score ψ_t), the derivation of the Vanilla Policy Gradient with the log-derivative trick, a PyTorch implementation as a loss, and why VPG needs variance reduction and a trust region.'
+tags: [alignment, rl, policy-gradient, vpg, methods]
+format: learn
+sidebar:
+  order: 1
+level: intermediate
+prerequisites: [alignment/foundations/rl-fundamentals, alignment/foundations/rl-for-llms]
+related: [alignment/methods/reinforce-and-rloo, alignment/methods/ppo, alignment/methods/policy-gradient-map]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: General policy gradient
+    tex: '\nabla_\theta J(\theta)=\mathbb{E}\Big[\sum_t \nabla_\theta\log\pi_\theta(a_t\mid s_t)\,\psi_t\Big]'
+    symbols:
+      - { s: '\nabla_\theta\log\pi_\theta(a_t\mid s_t)', m: 'direction in parameter space that makes a_t more likely' }
+      - { s: '\psi_t', m: 'per-action score: magnitude and sign of the update' }
+  - label: Log-derivative trick
+    tex: '\nabla_\theta p_\theta(x)=p_\theta(x)\,\nabla_\theta\log p_\theta(x)'
+    symbols:
+      - { s: 'p_\theta(x)', m: 'any distribution that depends on θ' }
+  - label: Vanilla policy gradient
+    tex: '\nabla_\theta J(\theta)=\mathbb{E}_{\tau\sim\pi_\theta}\Big[\sum_t \nabla_\theta\log\pi_\theta(a_t\mid s_t)\,R(\tau)\Big]'
+    symbols:
+      - { s: 'R(\tau)', m: 'return of the whole trajectory' }
+recall:
+  answer: |
+    Policy gradient algorithms compute the gradient of the RL objective with respect to the policy parameters and optimize by gradient ascent. Every one has the same structure: ∇_θ log π_θ(a_t | s_t), the direction that makes a_t more likely, times a scalar ψ_t that sets the magnitude and direction (ψ_t > 0 makes a_t more likely, ψ_t < 0 less).
+
+    **VPG** comes from the expected-return objective with two identities: the continuous definition of an expectation and the log-derivative trick. Inserting the trajectory probability, the product becomes a sum of logs, and the initial-state and transition terms have zero gradient because they do not depend on the policy. Result: a sum of action log-prob gradients weighted by the return.
+
+    **Implementation:** sum per-token log probs into a sequence log prob, multiply by the completion-level reward, and use loss = −mean(seq_log_probs · rewards); loss.backward() gives the policy gradient. **Issues:** high variance (few rollouts) and no protection against large, unstable updates, fixed by reducing variance or enforcing a trust region.
+  chains:
+    - claim: 'The initial-state and transition terms drop out of the policy gradient.'
+      because: 'Neither depends on the policy parameters, so their gradients are always zero.'
+    - claim: 'Code writes a loss, not a gradient.'
+      because: 'We formulate a loss whose negative gradient equals the policy gradient and let autodiff compute it in loss.backward().'
+  traps:
+    - 'The loss has a minus sign because PyTorch minimizes.'
+    - 'PPO and GRPO are formulated as loss functions, not gradient expressions.'
+  redraw: 'The policy gradient structure: ∇ log π (direction) × ψ_t (how much and which way).'
+practice:
+  recall:
+    - q: 'What are the two parts of the policy gradient and what does each do?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** ∇_θ log π_θ(a_t | s_t) gives the direction in parameter space that increases the likelihood of a_t. ψ_t is a per-action score controlling the magnitude and direction: ψ_t > 0 makes a_t more likely, ψ_t < 0 less likely.
+    - q: 'Which two identities does the VPG derivation use?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** The continuous definition of an expectation, and the log-derivative trick ∇p_θ(x) = p_θ(x)·∇ log p_θ(x).
+    - q: 'What does the last step of the VPG derivation do?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** Inserts the trajectory probability, converts the product into a sum of log probabilities, and drops the initial-state and transition terms, whose gradients are zero.
+    - q: 'What two quantities does the VPG implementation need?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** A completion-level return (a scalar reward for the full completion) and the completion log probability (the sum of per-token log probs, masking prompt and padding).
+  grill:
+    - q: 'Why do we write a loss instead of computing the policy gradient directly?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** We formulate a loss whose negative gradient equals the policy gradient, then autodiff computes it in loss.backward(). Several algorithms (PPO, GRPO) are formulated as a loss for this reason.
+    - q: 'What are the two problems with VPG and the two families of fixes?'
+      type: why
+      level: 2
+      a: |
+        **Problems.** High variance (G_t estimated from few rollouts) and no protection against large, unstable updates.
+        **Fixes.** Reduce the variance of the policy gradient, or enforce a trust region on policy updates.
+  explain:
+    prompt: Explain the vanilla policy gradient in under a minute.
+    script: |
+      A policy gradient multiplies the gradient of the log probability of each action, which says how to make that action more likely, by a score that says how much and in which direction. The vanilla policy gradient uses the return of the trajectory as that score. You derive it with the log-derivative trick; the start-state and transition terms vanish because they don't depend on the policy.
+
+      In code you sum the token log probabilities of each completion, multiply by its reward, and minimize the negative mean; autodiff gives the gradient. It works, but it is high variance and nothing stops a single update from being too large, which is what later methods fix.
+references:
+  - title: 'Cameron R. Wolfe: Reinforcement Learning for LLMs (policy gradients)'
+    url: https://cameronrwolfe.substack.com/p/llm-rl
+  - title: 'Nathan Lambert, RLHF book: Policy Gradients'
+    url: https://rlhfbook.com/c/06-policy-gradients
+changelog: []
+---
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+In RL, we update our policy such that higher probability is assigned to actions that produce better outcomes. In the LLM domain, our policy is a differentiable neural network, making policy gradient algorithms a natural fit for accomplishing this goal. We can compute the policy gradient with respect to the parameters of our LLM and optimize our policy with gradient ascent. Policy gradient algorithms are by far the most widely-used family of methods for RL training with LLMs.
+
+![Structure of the policy gradient](../../../../assets/alignment/image-28.png)
+<p class="fig-cap">Structure of the policy gradient</p>
+
+As we might infer from their name, policy gradient algorithms focus on computing the gradient of the [RL objective outlined above](/alignment/foundations/rl-fundamentals/#the-learning-objective-for-rl) with respect to the parameters of our policy—the policy gradient.
+
+1. The gradient of the log probability for action $a_t$ with respect to our policy parameters $\theta$ tells us the direction in parameter space that will increase the likelihood of action $a_t$.
+2. The scalar $\psi_t$ is a per-action score that allows us to control both the magnitude and direction of this gradient—and the policy update—based on the quality of that action.
+
+> "Some things are simple, such as that $\psi_t > 0$ updates parameters to make $a_t$ more likely, $\psi_t < 0$ updates them to make it less likely. The policy gradient is computing which parameters contribute to an action and if we should make it more or less likely to occur in the future."
+
+<Checkpoint q="What do ∇ log π and ψ_t each contribute to the policy gradient?">
+$\nabla_\theta \log \pi_\theta(a_t \mid s_t)$ gives the direction in parameter space that increases the likelihood of $a_t$. $\psi_t$ is a per-action score that controls the magnitude and direction: $\psi_t > 0$ makes $a_t$ more likely, $\psi_t < 0$ less likely.
+</Checkpoint>
+
+## Vanilla Policy Gradient (VPG)
+
+As mentioned before, the policy gradient computes the gradient of the learning objective for RL with respect to the parameters of our policy. To derive a simple policy gradient expression, we can use the RL objective defined before—expected cumulative return across trajectories—and take the gradient as shown below.
+
+![Vanilla Policy gradient of RL Objective](../../../../assets/alignment/image-29.png)
+<p class="fig-cap">Vanilla Policy gradient of RL Objective</p>
+
+This policy gradient derivation relies on two primary identities:
+
+1. The continuous definition of an expectation.
+2. The log-derivative trick: $\nabla_\theta p_\theta(x) = p_\theta(x) \cdot \nabla_\theta \log p_\theta(x)$.
+
+We can then insert our definition for the probability of a trajectory into the final step of the above derivation; see below. The final result of this derivation is our expression for the Vanilla Policy Gradient (VPG). As we will see, this structure—a sum over action-level log-probability gradients weighted by a return or advantage signal—appears in almost every policy gradient algorithm we will study in this post.
+
+![Final Policy gradient expression](../../../../assets/alignment/image-30.png)
+<p class="fig-cap">Final Policy gradient expression</p>
+
+The most complicated part of this derivation is the last step, which transforms the gradient of the log probability of a trajectory into a sum over the gradients of log probabilities of actions. This step does the following:
+
+1. Inserts our prior expression for the probability of a trajectory.
+2. Converts the product of probabilities into a sum of log probabilities.
+3. Observes that the gradients of the initial state probability and transition function with respect to the policy parameters are always zero (i.e., neither of these components depend on the policy).
+
+![](../../../../assets/alignment/image-31.png)
+
+<Checkpoint q="Why do the initial-state and transition terms disappear from the VPG?">
+After inserting the trajectory probability and converting the product into a sum of logs, the gradients of the initial state probability and the transition function with respect to the policy parameters are always zero: neither depends on the policy.
+</Checkpoint>
+
+## VPG implementation
+
+**VPG implementation.** The VPG expression derived above is actually relatively easy to compute in practice, as shown in the implementation below. We adopt a completion-level ([bandit](/alignment/foundations/rl-for-llms/#bandit-formulation)) formulation where the entire completion is treated as an action that receives a single outcome reward. As shown before, we can compute the probability of the full completion by summing over the log probabilities assigned to each token. We can then multiply this sequence-level log probability by the completion-level return to compute the VPG loss. In other words, this implementation contains two key quantities:
+
+- **Completion-level return:** a scalar reward assigned to the full completion.
+- **Completion log probability:** computed by summing the log probabilities assigned to each token in the completion.
+
+```python
+import torch
+
+# B - batch size
+# L - sequence length
+# V - vocabulary size
+
+# sample completions
+# compute (trajectory-level) rewards
+with torch.no_grad():
+    completions = policy.generate(prompts)
+    rewards = reward_model(prompts, completions) # (B,)
+
+# input_ids contains prompt + completion tokens
+input_ids = torch.cat([prompts, completions], dim=-1)  # (B, L)
+
+# policy forward pass
+logits = policy(input_ids)                       # (B, L, V)
+
+# causal shift (i.e., logits at t predict token at t+1)
+logits = logits[:, :-1, :]                       # (B, L-1, V)
+sampled_ids = input_ids[:, 1:]                   # (B, L-1)
+
+# get log probs of actions taken by the policy
+per_token_logps = torch.log_softmax(logits, dim=-1)
+per_token_logps = per_token_logps.gather(
+    dim=-1,
+    index=sampled_ids.unsqueeze(-1)
+).squeeze(-1)                                    # (B, L-1)
+
+# sum log probabilities across actions in each trajectory
+# completion mask: (B, L-1), masks out prompt and padding tokens
+seq_log_probs = (
+    per_token_logps * completion_mask
+).sum(dim=-1)                                    # (B,)
+
+# make objective negative because PyTorch minimizes the loss
+loss = -(seq_log_probs * rewards).mean()         # scalar
+
+# run single policy gradient update
+optimizer.zero_grad()
+loss.backward()
+optimizer.step()
+```
+
+One key detail that we should notice in the above implementation is that we do not compute the policy gradient directly. Rather, we formulate a loss function for which the negative gradient is equal to the policy gradient then use autodiff in PyTorch to compute the policy gradient—this happens during `loss.backward()`. The exact loss function used to compute the policy gradient is shown below. This detail is important to understand, as several policy gradient algorithms (e.g., [PPO](/alignment/methods/ppo/) and [GRPO](/alignment/methods/grpo/)) are formulated as a loss function instead of a gradient expression.
+
+![Creating a loss function for the policy gradient](../../../../assets/alignment/image-32.png)
+<p class="fig-cap">Creating a loss function for the policy gradient</p>
+
+## Reducing variance
+
+**Reducing variance.** Despite its simplicity, the VPG expression outlined above suffers from a few notable issues:
+
+- The gradients can have high variance because we are estimating the return $G_t$ from a (relatively) small set of rollouts.
+- There is no protection against large, unstable policy updates.
+
+Most policy gradient algorithms aim to solve these problems by reducing the variance of the policy gradient or enforcing a trust region on policy updates (i.e., restricting how much the model can be changed in a single update). By adopting the more generic notation shown below, we can express different variants of the policy gradient algorithm that share a similar structure to the VPG.
+
+![General Policy Gradient Expression](../../../../assets/alignment/image-33.png)
+<p class="fig-cap">General Policy Gradient Expression</p>
+
+<Checkpoint q="What two issues does VPG have, and how do later algorithms address them?">
+High variance (the return is estimated from a small set of rollouts) and no protection against large, unstable policy updates. Later algorithms reduce the variance of the policy gradient ([REINFORCE, RLOO](/alignment/methods/reinforce-and-rloo/), critics) or enforce a trust region (TRPO, [PPO](/alignment/methods/ppo/)).
+</Checkpoint>

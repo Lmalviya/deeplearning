@@ -1,0 +1,411 @@
+---
+title: 'Fundamentals of RL for LLMs'
+description: 'A formal structure for RL (agent, policy, transition function, reward, trajectory), the learning objective (expected return), and the value, action-value and advantage functions with how they are estimated.'
+tags: [alignment, rl, mdp, value-function, advantage, foundations]
+format: learn
+sidebar:
+  order: 1
+level: intermediate
+related: [alignment/foundations/rl-for-llms, alignment/foundations/kl-divergence, alignment/methods/vanilla-policy-gradient, alignment/methods/gae]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: Probability of a trajectory (chain rule)
+    tex: 'P_\theta(\tau)=\rho_0(s_0)\prod_{t=0}^{T-1}\pi_\theta(a_t\mid s_t)\,P(s_{t+1}\mid a_t,s_t)'
+    symbols:
+      - { s: '\rho_0', m: 'distribution over initial states (d_0)' }
+      - { s: '\pi_\theta(a_t\mid s_t)', m: 'probability the policy gives to action a_t in state s_t' }
+      - { s: 'P(s_{t+1}\mid a_t,s_t)', m: 'transition function (part of the environment)' }
+  - label: Return (discounted) and the RL objective
+    tex: 'R(\tau)=\sum_{t=0}^{\infty}\gamma^t r_t,\qquad J(\theta)=\mathbb{E}_{\tau\sim\pi_\theta}[R(\tau)]'
+    symbols:
+      - { s: '\gamma', m: 'discount factor in [0, 1]; LLM post-training often uses γ = 1 with finite T' }
+      - { s: 'J(\theta)', m: 'expected return of the current policy: the quantity we maximize' }
+  - label: Value, action-value, advantage
+    tex: 'V^\pi(s)=\mathbb{E}[G_t\mid s_t=s],\quad Q^\pi(s,a)=\mathbb{E}[G_t\mid s_t=s,a_t=a],\quad A(s,a)=Q(s,a)-V(s)'
+    symbols:
+      - { s: 'G_t', m: 'return from step t onward' }
+      - { s: 'A(s,a)', m: 'how much better action a is than the policy''s usual behaviour in s' }
+recall:
+  answer: |
+    An **agent** takes actions a_t in an **environment** at each time step t. Actions come from a **policy** π_θ (the LLM), which is stochastic: it outputs a distribution over actions and a_t is sampled. The **transition function** P(s_{t+1} | a_t, s_t) updates the state, and the environment gives a **reward** r_t. Starting from s_0 ∼ d_0, the loop sample action → transition → reward repeats until s_T; the sequence is a **trajectory**.
+
+    The trajectory's probability is a chain-rule product of policy and transition probabilities. Its **return** is the (discounted or non-discounted) sum of rewards; for LLMs usually finite T and γ = 1. The **RL objective** J(θ) is the expected return, estimated by Monte Carlo from sampled trajectories, and maximized by gradient ascent using the **policy gradient**.
+
+    **V(s)** is the expected return from state s under the policy, **Q(s, a)** the expected return after taking a first, and **A = Q − V** how much better a is than usual. J(θ) = E_{s_0∼d_0}[V(s_0)]. G_t is a noisy Monte Carlo estimate of Q; V is estimated either by a simple baseline (average reward, GRPO/RLOO) or a learned critic (PPO).
+  chains:
+    - claim: 'Advantage gives a small signal to a likely good token and a large signal to a surprising mistake.'
+      because: 'V is the policy-weighted average of Q, so an action that was already expected has Q close to V.'
+    - claim: 'A critic can give a value for every token in one forward pass.'
+      because: 'In a decoder-only (causal) LLM, the representation at position t depends only on preceding tokens.'
+    - claim: 'The average baseline must be taken per prompt.'
+      because: 'A score of 5 is bad on an easy prompt (average 9) but great on a hard prompt (average 2).'
+  numbers:
+    - { value: '0.887', meaning: 'V in the 17×24 example (0.9·0.98 + 0.1·0.05); A("68") = +0.09, A("78") = −0.84' }
+    - { value: '0.5', meaning: 'J when V(A) = 0.8 and V(B) = 0.2 with equal prompt probability' }
+    - { value: 'γ = 1', meaning: 'typical for LLM post-training (finite T, completion-level reward)' }
+  traps:
+    - 'Advantage compares one chosen action with the usual behaviour, not an expected outcome with what actually happened.'
+    - 'V does not add rewards earned before step t: it uses the past only as its input.'
+    - 'J and V are both expected returns; they differ only in whether the start state is fixed or random.'
+  redraw: 'The agent–environment loop (policy → action → transition → reward) and the trajectory s_0, a_0, r_0, s_1, … s_T.'
+practice:
+  recall:
+    - q: 'What is the difference between a deterministic and a stochastic policy? Which one is an LLM?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** A deterministic policy maps each state to a single action (π: S → A). A stochastic policy maps each state to a probability distribution over actions (π: S × A → [0, 1]), and the action is sampled.
+        **Example.** An LLM is a stochastic policy: it outputs a distribution over next tokens and a token is sampled.
+    - q: 'Write the probability of a trajectory.'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** By the chain rule: the initial-state probability times, for every step, π_θ(a_t | s_t) · P(s_{t+1} | a_t, s_t).
+        **Why.** Each step is sampled from two distributions: the policy's action distribution and the transition function's next-state distribution.
+    - q: 'Discounted vs non-discounted return: which is used for LLM post-training and why?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** Often a finite T and γ = 1 (non-discounted).
+        **Why.** Rewards are primarily earned at the trajectory (completion) level rather than at individual states. The discount factor exponentially decreases the value of future rewards, encouraging rewards sooner; it is usually written with an infinite horizon.
+    - q: 'How are J(θ) and V(s) related?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** J(θ) = E_{s_0∼d_0}[V^{π_θ}(s_0)]: the objective is the value function averaged over starting states.
+        **Example.** V(A) = 0.8, V(B) = 0.2, equally likely prompts → J = 0.5.
+        **Catch.** With only one start state, J = V(s_0).
+    - q: 'Define V, Q and A, and the relation between V and Q.'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** V(s): expected return from s acting by π. Q(s, a): expected return from s, taking a first, then π. A(s, a) = Q(s, a) − V(s).
+        **Relation.** V(s) = Σ_a π(a|s) · Q(s, a): V is the policy-weighted average of Q.
+    - q: 'Why do we use a Monte Carlo estimate of the RL objective?'
+      type: why
+      level: 1
+      a: |
+        **Answer.** Computing the expected return as a sum over all possible trajectories is not feasible: there are far too many to enumerate. So we average the returns of randomly sampled trajectories.
+  grill:
+    - q: 'In the 17×24 example, why does the likely correct token "68" get only +0.09 while "78" gets −0.84?'
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** V = 0.9·0.98 + 0.1·0.05 = 0.887. A("68") = 0.98 − 0.887 = +0.09; A("78") = 0.05 − 0.887 = −0.84.
+        **Why.** The correct token was already expected, so it carries little news. The surprising mistake gets the large signal.
+    - q: 'Two ways to estimate V for policy gradients. Compare them.'
+      type: compare
+      level: 3
+      a: |
+        **Way 1 (no extra model):** sample k answers to the same prompt, average their rewards to estimate V(prompt); advantage = reward − average. One number per completion, so every token gets the same advantage. GRPO, RLOO.
+        **Way 2 (critic):** a learned LLM + scalar value head predicts V at every token; A_t ≈ r_t + V(s_{t+1}) − V(s_t) pinpoints the mistake. Cost: a second large model to train. PPO.
+    - q: 'The tea stall earned ₹650 after opening early on a rainy Monday; V(Monday) = ₹700. What is the advantage estimate, and why is it not +200?'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** 650 − 700 = −50, a noisy estimate of the true +200.
+        **Why.** We never know the true Q; one day's outcome is a single noisy sample. This noise is why GRPO averages several samples and PPO uses a critic.
+    - q: 'Critic vs reward model: what is the same and what differs?'
+      type: compare
+      level: 2
+      a: |
+        **Same:** both are an LLM backbone plus a scalar head, so PPO often initializes the critic from the reward model.
+        **Differs:** the RM scores a finished answer, is trained on preference pairs before RL and is frozen; the critic predicts a value at every token, is trained by regression on returns during RL, and depends on the policy.
+  runit:
+    - prompt: 'Next-token options at "340 + ": "68" with π = 0.9 and Q = 0.98, "78" with π = 0.1 and Q = 0.05. What is the advantage of "78"?'
+      code: |
+        import numpy as np
+        pi = np.array([0.9, 0.1])
+        Q = np.array([0.98, 0.05])
+        V = (pi * Q).sum()
+        A = Q - V
+        print("V =", round(V, 3), " A =", np.round(A, 3))
+        print(round(A[1], 3))
+      answer: -0.837
+      tolerance: 0.01
+      explain: 'V = 0.9·0.98 + 0.1·0.05 = 0.887. A("78") = 0.05 − 0.887 = −0.837 (≈ −0.84); A("68") = +0.093.'
+  explain:
+    prompt: Explain the basic RL setup and the value and advantage functions, in under a minute.
+    script: |
+      In RL an agent, here the LLM as a stochastic policy, takes actions in an environment. Each action changes the state through a transition function and earns a reward; the full sequence from the initial state to the final state is a trajectory. The return is the sum of rewards, and the RL objective is the expected return of the policy, which we estimate by sampling trajectories and maximize by gradient ascent using the policy gradient.
+
+      The value function V(s) is the expected return from a state under the policy; Q(s, a) is the expected return if we take action a first; the advantage A = Q − V says how much better that action is than usual. In practice we estimate them: the observed return G_t is a noisy sample of Q, and V comes either from averaging the rewards of several samples for the same prompt, as in GRPO and RLOO, or from a learned critic, as in PPO.
+references:
+  - title: 'Cameron R. Wolfe: Reinforcement Learning for LLMs'
+    url: https://cameronrwolfe.substack.com/p/llm-rl
+  - title: 'Markov decision process (Wikipedia)'
+    url: https://en.wikipedia.org/wiki/Markov_decision_process
+  - title: 'Deterministic vs stochastic policies (Baeldung)'
+    url: https://www.baeldung.com/cs/rl-deterministic-vs-stochastic-policies
+changelog: []
+---
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Added from '../../../../components/Added.astro';
+
+To understand RL for LLMs, we must start by building the necessary background knowledge on general concepts in RL. This section will focus on explaining fundamental concepts upon which the RL algorithms we will see later in the post are based. Specifically, we will provide a formal structure for RL, as well as outline the learning objective used for RL training. Then, we will extend these ideas by covering how RL is formulated in the context of [LLM training](/alignment/foundations/rl-for-llms/).
+
+## A General Framework for RL
+
+When running RL training, we have an agent that iteratively takes actions within some environment; see below. Each step in this iterative process is denoted with a time step $t$, and we denote the action at time $t$ as $a_t$.
+
+![Basic problem setup for RL](../../../../assets/alignment/image.png)
+<p class="fig-cap">Basic problem setup for RL</p>
+
+These actions are predicted by a policy—we can think of this as the agent's brain—with parameters $\theta$ (e.g., the policy is the LLM itself in the context of training an LLM). Our policy can either be deterministic or stochastic, but for LLMs we will assume the policy is stochastic. Our stochastic policy $\pi_\theta$ outputs a probability distribution over the set of possible actions, and an action $a_t$ is sampled from this distribution. We denote the probability of an action as $\pi_\theta(a_t \mid s_t)$.
+
+> **Deterministic Policy:** A deterministic policy is a policy that maps each state to a single action with certainty. In other words, the agent will always take the same action given a state. This policy is represented by a function $\pi: S \rightarrow A$, where $S$ is the state space, and $A$ is the action space. The deterministic policy function maps each state $s \in S$ to a single action $a \in A$.
+>
+> **Stochastic Policy:** A stochastic policy is a policy that maps each state to a probability distribution over actions. In other words, given a state, the agent will choose an action randomly based on the probability distribution. We represent this policy by a function $\pi: S \times A \rightarrow [0,1]$, where $S$ is the state space, $A$ is the action space, and $\pi(s, a)$ is the probability of taking action $a$ in a state $s$.
+
+When the policy outputs an action, the state of the environment will be updated according to a transition function, which is part of the environment. The state at time $t$ is denoted as $s_t$. Our transition function is written as $P(s_{t+1} \mid a_t, s_t)$. However, we will soon see that transition functions are less relevant in the context of LLMs, though they do still play a role in specific settings (e.g., agents).
+
+After an action is taken, the environment provides a reward, which characterizes the desirability of a given state or action. The reward may be positive, negative, or zero, and the reward granted at time step $t$ is typically denoted as $r_t$. Intuitively, we can conceptualize RL as a trial and error process. As our agent acts in its environment, the training process reinforces—either positively or negatively—observed behavior via the reward. Hence, the name "reinforcement" learning.
+
+Beginning from an initial state $s_0$ that is sampled from a distribution $d_0$ over the set of initial states, the agent will repeatedly:
+
+1. Sample actions ($a_t$).
+2. Transition to a new state ($s_{t+1}$).
+3. Receive a reward ($r_t$).
+
+This process will continue until the final state $s_T$ is reached—either because this is a terminal state or a pre-defined maximum number of steps has been reached. Together, the sequence of steps in this process form a trajectory; see below.
+
+![Trajectory Expantion](../../../../assets/alignment/image-1.png)
+<p class="fig-cap">Trajectory Expantion</p>
+
+The RL training process repeatedly samples trajectories from the agent in this manner. In this way, the agent is allowed to explore the space of possible states and actions, ultimately discovering behavioral patterns yielding high reward.
+
+<Checkpoint q="Name the loop the agent repeats from s_0, and what ends it.">
+Sample actions ($a_t$), transition to a new state ($s_{t+1}$), receive a reward ($r_t$). It continues until the final state $s_T$ is reached: a terminal state or a pre-defined maximum number of steps. The sequence of steps forms a trajectory.
+</Checkpoint>
+
+## The Learning Objective for RL
+
+As discussed before, each step of a trajectory is sampled according to two probability distributions:
+
+1. The action distribution $\pi_\theta(a_t \mid s_t)$ predicted by our policy given the current state at time $t$.
+2. The next state distribution $P(s_{t+1} \mid a_t, s_t)$ given by our transition function for the current state $s_t$ and sampled action $a_t$ at time $t$.
+
+<Added why="your note asked for the car example here">
+
+**Example: a racing car.** A car can be in one of three states: **cool**, **warm** or **heat** (overheated, the race ends). In each state it chooses one of two actions: **slow** or **fast**. The transition function is part of the environment (the engine), and the policy is the driver.
+
+| State | Action | Next state (transition probability) | Reward |
+|---|---|---|---|
+| cool | slow | cool (1.0) | +1 |
+| cool | fast | cool (0.5), warm (0.5) | +2 |
+| warm | slow | cool (0.5), warm (0.5) | +1 |
+| warm | fast | heat (1.0) | −10 |
+
+Suppose the driver's stochastic policy is $\pi(\text{fast} \mid \text{cool}) = 0.6$, $\pi(\text{slow} \mid \text{cool}) = 0.4$, $\pi(\text{slow} \mid \text{warm}) = 0.8$, $\pi(\text{fast} \mid \text{warm}) = 0.2$, and every race starts cool ($d_0(\text{cool}) = 1$). Take the trajectory cool →fast→ warm →slow→ cool. Each step multiplies one policy probability (the driver's choice) by one transition probability (the engine's response):
+
+$$
+\begin{aligned}
+P(\tau) &= \underbrace{1}_{d_0(\text{cool})} \times \underbrace{0.6}_{\pi(\text{fast}\mid\text{cool})} \times \underbrace{0.5}_{P(\text{warm}\mid\text{cool},\text{fast})} \\
+&\quad \times \underbrace{0.8}_{\pi(\text{slow}\mid\text{warm})} \times \underbrace{0.5}_{P(\text{cool}\mid\text{warm},\text{slow})} = 0.12
+\end{aligned}
+$$
+
+Its return is $2 + 1 = 3$. The trajectory cool →fast→ warm →fast→ heat has probability $1 \times 0.6 \times 0.5 \times 0.2 \times 1.0 = 0.06$ and return $2 - 10 = -8$. Training changes only the driver's probabilities (θ); it can never change the engine's transition probabilities. For an LLM, the transition is deterministic (the chosen token is appended), so only the policy terms remain.
+
+</Added>
+
+By using the chain rule of probabilities, we can use these two distributions to calculate the probability of an entire trajectory as shown below.
+
+![The Probability of trajectory](../../../../assets/alignment/image-2.png)
+<p class="fig-cap">The Probability of trajectory</p>
+
+The cumulative reward of a trajectory is simply the sum of $r_t$ values for all time steps $t$ in the trajectory. The cumulative reward is also commonly referred to as the return of a trajectory. There are two common ways to express the return: discounted or non-discounted; see below. The discounted return incorporates a discount factor $\gamma \in [0, 1]$, raised to the power of $t$, in the sum over rewards. Practically, the discount factor (exponentially) decreases the value of future rewards, encouraging the model to achieve rewards sooner rather than later
+
+![Variation of Return of trajectory ](../../../../assets/alignment/image-3.png)
+<p class="fig-cap">Variation of Return of trajectory</p>
+
+Usually, the non-discounted return is expressed using a finite horizon, meaning that the total length of the trajectory $T$ is finite. In contrast, the discounted return is typically expressed with an infinite horizon (i.e., $T = \infty$), as shown above. For LLM post-training, we often have a finite $T$ and $\gamma = 1$ because we primarily use rewards earned at the trajectory (or completion) level rather than at individual states.
+
+![Recursive form of Return](../../../../assets/alignment/image-8.png)
+<p class="fig-cap">Recursive form of Return</p>
+
+Instead of expressing the return over an entire trajectory $R(\tau)$, we can also formulate the return $G_t$ beginning at state $s_t$; see above. Such notation is common in the literature2 and also allows us to express the return recursively.
+
+The objective function for RL is to maximize the expected return of the current policy. We can directly express this objective as an expectation taken over sampled trajectories, which can be written either as an integral or a discrete probability-weighted sum over possible trajectories;
+
+![RL Objective function form for continuous and discrete](../../../../assets/alignment/image-9.png)
+<p class="fig-cap">RL Objective function form for continuous and discrete</p>
+
+> In practice, computing the expected return as a discrete sum over all possible trajectories is not feasible (i.e., there are far too many possible trajectories to enumerate them explicitly). Instead, we take a Monte Carlo estimate3 of this objective using the returns of randomly-sampled trajectories;
+
+![Monte Carlo Estimate form of Objective function](../../../../assets/alignment/image-10.png)
+<p class="fig-cap">Monte Carlo Estimate form of Objective function</p>
+
+> Means we generate the multiple completion for the same query and rather then considering all the possible we restric our salf to generate k completion for the one query
+
+<Added why="your note asked for an example or analogy for the Monte Carlo approximation">
+
+**Analogy: an exit poll.** To know how a whole city voted you would have to ask every voter. An exit poll asks a random sample of 1,000 voters and uses their average as the estimate. It is not exact, but it is unbiased (on average it is right), and asking more voters makes it more precise.
+
+**For an LLM.** Take the prompt "What is 17×24?" with reward 1 if the answer is correct and 0 if wrong. The exact expected return would sum over every possible completion, weighted by its probability: an astronomically large number of token sequences. Instead we sample $k = 4$ completions and get rewards $1, 1, 0, 1$. The Monte Carlo estimate is $\tfrac{1}{4}(1 + 1 + 0 + 1) = 0.75$. With $k = 4$ the estimate can only be $0, 0.25, 0.5, 0.75$ or $1$, so it is noisy; with $k = 64$ it is much closer to the true value. Over a batch of prompts we average these per-prompt estimates, which approximates the outer expectation over $s_0 \sim d_0$.
+
+</Added>
+
+<Checkpoint q="Why do we use a Monte Carlo estimate of the RL objective, and what is it?">
+Computing the expected return as a discrete sum over all possible trajectories is not feasible: there are far too many possible trajectories to enumerate them explicitly. Instead we take a Monte Carlo estimate using the returns of randomly-sampled trajectories: generate $k$ completions for the same query and average.
+</Checkpoint>
+
+---
+
+## Value and advantage functions
+
+**Value and advantage functions.** The RL objective considers the expected cumulative reward of a policy. Related to this objective, we have the following set of functions (shown below) that are commonly referenced in RL:
+
+- **Value Function $V(s)$:** the expected cumulative reward when you start in state $s$ and act according to your current policy $\pi_\theta$.
+
+<Callout variant="insight" title="Past vs future">
+In an LLM, the state is the whole prefix: $s_t = (\text{prompt}, y_1, \ldots, y_{t-1})$. $V$ **uses the past as its input** (the prefix) and **predicts the future**: the total reward still to come, from step $t$ to the end. Rewards earned before step $t$ are not added in. This is the same pattern as next-token prediction, $P(y_t \mid \text{prefix})$: condition on the past, predict what comes next. Because the state holds the entire prefix, nothing from the past is left out, so the process is Markov by construction.
+</Callout>
+
+- **Action-Value / Q Function $Q(s, a)$:** the expected cumulative reward when you start in state $s$, take action $a$, then act according to your policy $\pi_\theta$.
+- **Advantage Function $A(s, a)$:** the difference between the action-value and value function; i.e., $A(s, a) = Q(s, a) - V(s)$.
+
+The value function $V(s)$ is highly related to our objective for RL. **The value function also considers the expected return, but—unlike the RL objective—it conditions this expectation on the current state $s$**; see below. In contrast, the RL objective takes an expectation across all trajectories that can be generated by the current policy under a given initial state distribution.
+
+![Value Function as epectation orver return](../../../../assets/alignment/image-11.png)
+<p class="fig-cap">Value Function as epectation orver return</p>
+
+<Callout variant="insight" title="Note: Objective J(θ) vs Value function V(s): same idea, different scope">
+Both are an expected return. The difference is the starting state.
+
+- **$V^\pi(s) = \mathbb{E}[G_t \mid s_t = s]$**: the start state is *fixed*. It gives one number **per state**. It answers "how good is it to be in state $s$ under this policy?"
+- **$J(\theta) = \mathbb{E}_{\tau\sim\pi_\theta}[R(\tau)]$**: the start state is *random* ($s_0 \sim d_0$). It gives **one number for the whole policy**. It answers "how good is this policy overall?"
+
+They connect through: **$J(\theta) = \mathbb{E}_{s_0 \sim d_0}[V^{\pi_\theta}(s_0)]$**. The objective is the value function averaged over starting states.
+
+**LLM example:** $s_0$ = prompt, $d_0$ = prompt dataset, reward = 1 if correct and 0 if wrong. Prompt A (easy) is solved 80% of the time, so $V(A) = 0.8$. Prompt B (hard) is solved 20% of the time, so $V(B) = 0.2$. If both prompts are equally likely, $J = 0.5 \cdot 0.8 + 0.5 \cdot 0.2 =$ **0.5**. $V$ shows how good the policy is on each prompt. $J$ is the single score we maximize.
+
+**Other differences:**
+- $V$ can be evaluated at any step, including in the middle of a completion: $V(\text{prompt} + \text{tokens so far})$. $J$ looks only from the start.
+- $J$ is the training **goal**. $V$ is a **tool**: it serves as the baseline in $A(s, a) = Q(s, a) - V(s)$. [PPO](/alignment/methods/ppo/) learns $V$ with a critic network. [GRPO](/alignment/methods/grpo/) estimates $V(\text{prompt})$ by averaging the rewards of the $k$ sampled completions for that prompt.
+- If there is only one start state, $J = V(s_0)$ and the two are the same number.
+</Callout>
+
+We can even formulate our RL objective in terms of the value function as shown in the figure below. This expression is equivalent to the prior trajectory-based return formulation of the RL objective. We are expressing the objective as the expected value starting from a state sampled from our initial state distribution.
+
+![RL objective expressed via the value function](../../../../assets/alignment/image-12.png)
+<p class="fig-cap">RL objective expressed via the value function</p>
+
+The action-value function is similar to the value function in that it conditions upon the state $s$. However, the action-value function also conditions upon the action $a$ taken in that state. Therefore, both of these functions measure expected return, but the expectation is taken under different conditioning.
+
+![Action value function expactation form](../../../../assets/alignment/image-13.png)
+<p class="fig-cap">Action value function expactation form</p>
+
+<Callout variant="insight" title="Q is still a total score. The gain is A.">
+$Q(s, a)$ = the expected score from $s$ to the end **if you take action $a$ first** and then follow the policy. $V(s)$ = the same expected score, but with the policy picking the action as it normally would. So **$V$ is the policy-weighted average of $Q$**: $V(s) = \sum_a \pi(a \mid s) \cdot Q(s, a)$.
+
+**Example:** $s$ = "17×24 → 17×20 + 17×4 = 340 + ". Next-token options: "68" with $\pi = 0.9$ and $Q = 0.98$; "78" with $\pi = 0.1$ and $Q = 0.05$.
+$V = 0.9 \cdot 0.98 + 0.1 \cdot 0.05 =$ **0.887** → $A(\text{"68"}) =$ **+0.09**, $A(\text{"78"}) =$ **−0.84**.
+The likely correct token gets only a small advantage because it was already expected. The surprising mistake gets the large signal.
+</Callout>
+
+The advantage function captures the relative utility of action $a$. Intuitively, $V(s)$ captures the expected return when acting according to the policy from state $s$, while $Q(s, a)$ represents the expected return when:
+
+1. Starting from state $s$.
+2. Specifically taking action $a$.
+3. Acting according to our policy afterward.
+
+The difference of these quantities, $A(s, a) = Q(s, a) - V(s)$, measures the difference between the expected return from state $s$ and the expected return from state $s$ specifically after taking action $a$. By taking this difference, the advantage function intuitively captures how much better or worse the action $a$ is relative to the policy's expected performance from state $s$. The advantage is positive when the expected return after taking action $a$ is higher than expected for state $s$ and vice versa. As we will learn, advantage functions play a huge role in RL research.
+
+![Advantage Function](../../../../assets/alignment/image-14.png)
+<p class="fig-cap">Advantage Function</p>
+
+> "Sometimes in RL, we don't need to describe how good an action is in an absolute sense, but only how much better it is than others on average. That is to say, we want to know the relative advantage of that action. We make this concept precise with the advantage function."
+
+<Callout variant="insight" title="Analogy: a tea stall.">
+Each morning you decide when to open. Usually you mix early and late days.
+
+- **V(Monday) = ₹700**: what you earn on an average Monday, given how you usually behave
+- **Q(Monday, open early) = ₹900** → **A = +₹200**: better than usual, so open early more often
+- **Q(Monday, open late) = ₹500** → **A = −₹200**: worse than usual, so open late less often
+
+Advantage compares **one chosen action** with **your usual behaviour**. It does not compare an expected outcome with what actually happened.
+**In practice** we never know the true Q. We only see one day's outcome, for example ₹650 after opening early on a rainy Monday. That gives the estimate 650 − 700 = −50: a **noisy estimate** of the true +200. This noise is why GRPO averages several samples and PPO uses a critic.
+</Callout>
+
+<Checkpoint q="Define V, Q and A, and say how V relates to Q and how J relates to V.">
+$V(s)$: expected return from $s$ acting by the policy. $Q(s, a)$: expected return from $s$ taking $a$ first, then the policy. $A = Q - V$. $V(s) = \sum_a \pi(a \mid s)\, Q(s, a)$ and $J(\theta) = \mathbb{E}_{s_0 \sim d_0}[V^{\pi_\theta}(s_0)]$.
+</Checkpoint>
+
+---
+
+## Value and advantage estimation
+
+**Value and advantage estimation.** We have formulated the value, action-value, and advantage functions above as expectations. However, these expectations cannot usually be computed exactly in practice—we need some way to estimate them. A natural approach is to use information from actual trajectories sampled from the current policy. In particular, the observed return $G_t$ after taking action $a_t$ provides a Monte Carlo estimate of the action-value function $Q(s_t, a_t)$
+
+Intuitively, $G_t$ captures what actually happened after taking a particular action $a_t$ in state $s_t$. A single sampled return is a noisy estimate of $Q(s_t, a_t)$. To reduce the variance of this estimate, we can also take an average of the return across multiple samples.
+On the other hand, the value function $V(s_t)$ captures the expected return from a state $s_t$ before committing to any particular action $a_t$. When working with policy-gradient methods, there are two approaches that we will encounter for estimating the value function:
+
+- We can avoid explicitly estimating the value function and instead estimate the advantage function by subtracting a simple baseline—such as the average return across a batch—from the action-value function.
+
+<Callout variant="insight" title="Way 1: the average reward as V (no extra model).">
+"Expected" means the average over many tries. So sample $k$ answers to the **same prompt** and average their rewards to estimate $V(\text{prompt})$. This is like rolling a die a few times to estimate its expected value of 3.5. Then advantage = reward − average.
+
+**Example:** rewards from a reward model on a 0–10 scale: 6, 7, 9, 6 → average **7**.
+- Without a baseline, every reward is positive, so all four answers get pushed up, even the mediocre ones.
+- With the baseline, the advantages are −1, 0, **+2**, −1. Only the answer that was better than usual gets reinforced.
+
+The average must be taken **per prompt**. A score of 5 on an easy prompt (average 9) gives advantage −4: bad. A score of 5 on a hard prompt (average 2) gives +3: great.
+**Limitation:** there is one number per completion, so every token gets the same advantage, and you can't tell which token caused the mistake. Used by GRPO and [RLOO](/alignment/methods/reinforce-and-rloo/).
+</Callout>
+
+- We can directly approximate the value function using a learned value model, also referred to as a critic.
+
+<Callout variant="insight" title="Way 2: a learned critic predicts V at every token.">
+Like a chess engine's evaluation bar, it updates after every move.
+
+| Prefix | V |
+|---|---|
+| "17×24?" | 0.75 |
+| "… 17×20 + 17×4" | 0.85 |
+| "… = 340 + 68" | 0.92 |
+| "… = 340 + **78**" | **0.10** |
+
+Choosing a token fixes the next state, so $Q(s_t, a_t) \approx r_t + V(s_{t+1})$ and **$A_t \approx r_t + V(s_{t+1}) - V(s_t)$**. The token "78" made $V$ drop from 0.92 to 0.10, so the critic **pinpoints the mistake** instead of blaming the whole answer. The cost is a second large model to train. Used by PPO.
+</Callout>
+
+In the LLM domain, a critic is typically implemented using an LLM backbone with an additional scalar value head—this is very similar to the architecture of a [reward model](/alignment/rewards/reward-models/).
+Unlike reward models, however, the critic predicts the expected future return for each token position—or state—within the sequence, rather than a single reward for the entire sequence. Because we are using an LLM with a decoder-only (causal) architecture, the LLM's representation at each position $t$ only depends upon preceding tokens.
+
+**Therefore, a single forward pass can predict value estimates for every token within the trajectory;** see below. Although we will learn more details later in the post, the critic is trained alongside the policy via a regression loss between its predictions and the actual observed returns.
+
+![Value Model versus reward model](../../../../assets/alignment/image-15.png)
+<p class="fig-cap">Value Model versus reward model</p>
+
+<Callout variant="insight" title="Critic ≠ reward model, but built the same way.">
+Both are an LLM backbone plus a scalar head, so PPO often **initializes the critic from the reward model's weights**.
+
+| | Reward model | Critic |
+|---|---|---|
+| Question | "How good is this **finished** answer?" | "From **here**, what will *this policy* end up scoring?" |
+| Outputs | One score, at the end of the sequence | A value at **every token** |
+| Trained | On preference pairs, **before** RL, then frozen | By regression on returns, **during** RL |
+| Depends on the policy? | No | Yes. It must keep up as the policy improves. |
+
+The flow: reward model → reward → return $G_t$ → regression target for the critic. **Analogy:** the reward model is the examiner who marks the finished paper. The critic is a coach who predicts your mark while you are still writing.
+</Callout>
+
+From here, we can construct a simple estimate of the advantage function; see below. Given that $A(s_t, a_t) = Q(s_t, a_t) - V(s_t)$, we can estimate the advantage by taking the difference between $G_t$—a sample estimate of $Q(s_t, a_t)$—and our value model outputs—an approximation of $V(s_t)$.
+
+Intuitively, $G_t$ tells us what actually happened after taking action $a_t$, while the value model predicts what we expected to happen from state $s_t$. Therefore, their difference estimates whether the sampled action produced an outcome that was better or worse than expected. As we will see, RL algorithms differ in how they estimate returns, values, and advantages, but these estimates build upon the same underlying quantities defined above.
+
+<Checkpoint q="What are the two ways to estimate V for policy gradients, and what does each cost?">
+(1) Subtract a simple baseline, such as the average reward of $k$ samples for the same prompt: no extra model, but one number per completion, so every token gets the same advantage (GRPO, RLOO). (2) A learned critic (LLM + scalar value head) predicts $V$ at every token in one forward pass and pinpoints the mistaken token, at the cost of a second large model to train (PPO).
+</Checkpoint>
+
+## Optimizing the objective
+
+**Optimizing the objective.** We want to maximize the RL objective during training—our policy should output trajectories with high returns. Just like any other learning objective, the expected return can be maximized with gradient ascent;
+
+![solving the RL objective with gradient ascent](../../../../assets/alignment/image-16.png)
+<p class="fig-cap">solving the RL objective with gradient ascent</p>
+
+To perform gradient ascent, however, we must be able to compute the gradient of this objective with respect to the parameters of our policy. We call this a [policy gradient](/alignment/methods/vanilla-policy-gradient/) in RL research, and there are many ways the policy gradient can be estimated. In fact, nearly all of the algorithms we will study in this overview are policy gradient algorithms: they propose some technique for computing the policy gradient then optimize the policy via gradient ascent. In the LLM domain, policy gradient algorithms are by far the most common choice for RL training.

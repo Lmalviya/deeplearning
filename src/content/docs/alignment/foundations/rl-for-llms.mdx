@@ -1,443 +1,240 @@
 ---
-title: 'RL for LLMs: Setting Up Reinforcement Learning on a Language Model'
-description: "How reinforcement learning maps onto a language model: the policy, states, actions, episodes and rewards; the whole-answer (bandit) view vs the token-level view; what is different from classic RL; the KL-regularized objective every RLHF method uses (per-token penalty, adaptive β, typical values), its closed-form optimal policy π_ref·exp(r/β)/Z and why that is still hard to sample from; and the training loop with the models it needs (policy, reference, reward model or verifier, value model)."
-tags: [alignment, rl, rlhf, foundations]
+title: 'Formulating RL for LLMs'
+description: 'How RL terms map onto an LLM (policy, state, action, trajectory), the MDP vs bandit formulations, outcome vs process rewards, RLHF vs RLVR rewards, and the rollout / policy-update loop.'
+tags: [alignment, rl, mdp, bandit, rlhf, rlvr, foundations]
 format: learn
 sidebar:
   order: 2
 level: intermediate
-prerequisites: [fine-tuning/foundations/sft-vs-preference-and-rl, foundations/math/kl-divergence]
-related: [alignment/foundations/policy-gradients, alignment/methods/ppo-rlhf, alignment/methods/dpo, alignment/methods/grpo]
-created: 2026-12-10
-last_reviewed: 2026-12-10
+prerequisites: [alignment/foundations/rl-fundamentals]
+related: [alignment/foundations/kl-divergence, alignment/rewards/reward-models, alignment/rewards/process-reward-models, alignment/rewards/reward-hacking, alignment/methods/reinforce-and-rloo, alignment/methods/ppo]
+created: 2026-12-13
+last_reviewed: 2026-12-13
 review_interval_days: 7
 key_formulas:
-  - label: The KL-regularized objective
-    tex: '\max_{\pi_\theta}\ \mathbb{E}_{x\sim\mathcal{D},\;y\sim\pi_\theta(\cdot\mid x)}\big[r(x,y)\big]-\beta\,\mathrm{KL}\big(\pi_\theta(\cdot\mid x)\,\Vert\,\pi_{\text{ref}}(\cdot\mid x)\big)'
+  - label: Completion probability from token probabilities
+    tex: '\log\pi(y\mid x)=\sum_t \log\pi(y_t\mid x,y_{<t})'
     symbols:
-      - { s: '\pi_\theta', m: 'the policy: the LLM being trained' }
-      - { s: '\pi_{\text{ref}}', m: 'the frozen starting model (usually the SFT model)' }
-      - { s: 'r(x,y)', m: 'the reward for the whole answer: a reward model''s score or a verifier''s check' }
-  - label: The reward the optimizer actually sees (KL folded in, per answer)
-    tex: 'R(x,y)=r(x,y)-\beta\sum_{t}\Big[\log\pi_\theta(y_t\mid x,y_{<t})-\log\pi_{\text{ref}}(y_t\mid x,y_{<t})\Big]'
-    symbols:
-      - { s: 't', m: 'token position in the answer; the penalty is applied at every token, the reward only at the end' }
-  - label: The optimal policy of that objective
-    tex: '\pi^{*}(y\mid x)=\frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\,\exp\!\Big(\frac{r(x,y)}{\beta}\Big),\qquad Z(x)=\sum_{y}\pi_{\text{ref}}(y\mid x)\exp\!\Big(\frac{r(x,y)}{\beta}\Big)'
-    symbols:
-      - { s: 'Z(x)', m: 'normaliser: a sum over every possible answer, so it can''t be computed' }
-  - label: Adaptive KL controller (Ziegler et al., 2019)
-    tex: 'e_t=\operatorname{clip}\!\Big(\frac{\mathrm{KL}_t-\mathrm{KL}_{\text{target}}}{\mathrm{KL}_{\text{target}}},\,-0.2,\,0.2\Big),\qquad \beta_{t+1}=\beta_t\,(1+K_\beta\,e_t)'
-    symbols:
-      - { s: 'K_\beta', m: 'how fast β adapts (0.1 in the paper)' }
+      - { s: 'x', m: 'the prompt (initial state)' }
+      - { s: 'y', m: 'the completion; y_t is its t-th token' }
 recall:
   answer: |
-    **The mapping:** the LLM is the **policy**; the **state** is the prompt plus the tokens so far; an **action** is the next token (or, in the bandit view, the whole answer); the **transition** is known and deterministic (append the token); an **episode** is one answer; the **reward** comes once, at the end, from a reward model or a verifier.
+    **Mapping:** the policy is the LLM, the initial state is the prompt, the state is the prompt plus tokens generated so far, an action is a token or the entire completion, and the whole completion is the trajectory. This is just next-token prediction, and the transition function is deterministic: the new token is concatenated to the state.
 
-    **What's different from classic RL:** no simulator to learn, a huge action space (the whole vocabulary at every step), a strong pretrained starting policy that can only reinforce what it already sometimes says, a learned reward that can be hacked, and generation as the main cost.
+    **Two formulations.** MDP: each token is an action. Bandit: the whole completion is one action with one outcome reward (prompt x, response y). The same forward pass gives both probabilities; generation is identical; the real difference is the advantage: per-token A_t (PPO, critic) vs one A per completion (GRPO, RLOO). REINFORCE and RLOO are usually bandit; PPO is usually MDP.
 
-    **The objective:** maximize reward minus β·KL to the starting model. The KL keeps the policy "from moving too far from the range where r is valid" (Ziegler et al.) and prevents "distribution collapse" (Korbak et al.). In practice it's a per-token penalty folded into the reward, with β fixed (InstructGPT 0.02; Tülu 3 RLVR 0.05 for 8B) or adapted toward a target KL.
-
-    **Its exact solution** is π* ∝ π_ref·exp(r/β): reweight the starting model by the exponentiated reward. The normaliser Z(x) sums over all answers, so you can't sample from π* directly; RL (PPO, GRPO, RLOO) approximates it with samples, and DPO uses the formula to skip RL.
-
-    **The loop:** sample answers → score them → compute the KL-penalised reward and advantages → update. Models in memory: policy, reference, reward model (or verifier), and for PPO a value model.
+    **Rewards.** Granularity: outcome rewards (whole completion; common, but sparse) vs process rewards (intermediate steps; better credit assignment). Source: RLHF (a reward model trained on human preference pairs) vs RLVR (rules-based or deterministic verifiers, much lower risk of reward hacking). Training alternates **rollouts** (sample completions and compute rewards) and **policy updates**.
   chains:
-    - claim: 'Every RLHF method keeps the policy close to the starting model.'
-      because: 'the reward model is only accurate on answers like those it was trained on; without the KL penalty the policy drifts to answers that score high but are bad (reward hacking), and naive reward maximization collapses to a single answer.'
-    - claim: 'You can''t just sample from the optimal policy, even though it has a closed form.'
-      because: 'π* = π_ref·exp(r/β)/Z(x), and Z(x) sums over every possible answer, which is astronomically many; RL approximates it from samples instead.'
-    - claim: 'RL on an LLM can only improve behaviours the model already sometimes produces.'
-      because: 'the policy explores by sampling from itself; an answer it never samples never gets rewarded, which is why RL starts from an SFT model, not from scratch.'
-    - claim: 'Small β means more reward and more risk.'
-      because: 'as β → 0 the optimal policy puts all its mass on the highest-reward answers (π* ∝ exp(r/β) sharpens), which is where a learned reward is most likely wrong; large β keeps π close to π_ref.'
-    - claim: 'The whole answer can be treated as one action.'
-      because: 'the reward comes only at the end; Ahmadian et al. found "modeling partial completions is not necessary" for RLHF, which is why REINFORCE-style methods (RLOO, GRPO) work without a per-token value model.'
-  numbers:
-    - { meaning: 'KL coefficient β: InstructGPT PPO · Tülu 3 RLVR 8B', value: '0.02 · 0.05' }
-    - { meaning: 'Pretraining-loss coefficient γ in InstructGPT''s PPO-ptx', value: '27.8' }
-    - { meaning: 'InstructGPT PPO: unique prompts · episodes · batch size', value: '~31k · 256k · 512' }
-    - { meaning: 'Adaptive KL targets in Ziegler et al. (descriptiveness · sentiment)', value: '6 · 10 nats' }
-    - { meaning: 'Tülu 3 RLVR reward for a verified-correct answer · for no end-of-sequence token', value: '10 · −10' }
+    - claim: 'An LLM generating tokens is Markov automatically.'
+      because: 'The state holds the whole prefix, so nothing from the past is left out.'
+    - claim: 'Verifiable rewards enable stable RL training at massive scale.'
+      because: 'They come from deterministic functions rather than reward models, so the risk of reward hacking is much lower.'
+    - claim: 'The bandit view is natural with outcome rewards.'
+      because: 'No reward is granted at the token level, so the whole response can be one action with one reward.'
   traps:
-    - 'Thinking the KL penalty is optional regularization: without it the policy exploits the reward model.'
-    - 'Computing the KL on the reference model''s samples instead of the policy''s own samples.'
-    - 'Expecting RL to teach behaviour the model never produces: it reinforces what it samples.'
-    - 'Mixing up the reward model''s score r and the reward the optimizer sees R = r − β·KL.'
-    - 'Reading a rising reward curve as progress without watching the KL.'
-  redraw: 'Loop: prompt x → policy samples answer y token by token (state = x + prefix, action = token) → reward model / verifier gives r at the end → subtract β·(log π − log π_ref) at each token → advantage → update π. Beside it: π* = π_ref·exp(r/β)/Z — reweight the start by the reward; Z sums over all answers, so approximate with RL (or use the formula, as DPO does).'
-references:
-  - title: Ziegler et al. (2019). Fine-Tuning Language Models from Human Preferences
-    url: https://arxiv.org/abs/1909.08593
-  - title: Ouyang et al. (2022). Training language models to follow instructions with human feedback (InstructGPT)
-    url: https://arxiv.org/abs/2203.02155
-  - title: Korbak, Perez & Buckley (2022). RL with KL penalties is better viewed as Bayesian inference
-    url: https://arxiv.org/abs/2205.11275
-  - title: Rafailov et al. (2023). Direct Preference Optimization — Your Language Model is Secretly a Reward Model
-    url: https://arxiv.org/abs/2305.18290
-  - title: Ahmadian et al. (2024). Back to Basics — Revisiting REINFORCE Style Optimization for Learning from Human Feedback in LLMs
-    url: https://arxiv.org/abs/2402.14740
-  - title: Lambert et al. (2024). Tülu 3 — Pushing Frontiers in Open Language Model Post-Training
-    url: https://arxiv.org/abs/2411.15124
+    - 'MDP vs bandit (what is one action) and outcome vs process (when the reward arrives) are two separate questions.'
+    - 'Generation is identical in MDP and bandit; only how we label the action in the training math differs.'
+    - 'A fixed policy turns an MDP into a Markov chain: a frozen LLM sampling tokens is a Markov chain.'
+  redraw: 'The table mapping RL terms to LLM terms, and the RLHF vs RLVR reward pipelines.'
 practice:
   recall:
-    - q: How do you frame RLHF as a reinforcement learning problem? What are the state, action, policy and reward?
+    - q: 'Map policy, initial state, state, action and trajectory onto an LLM.'
       type: concept
       level: 1
       a: |
-        - **Policy:** the language model $\pi_\theta$.
-        - **State:** the prompt plus the tokens generated so far.
-        - **Action:** the next token (token-level view), or the whole answer (bandit view).
-        - **Transition:** append the token: known and deterministic, no environment to learn.
-        - **Episode:** one answer, ending at the end-of-sequence token.
-        - **Reward:** one number at the end, from a reward model or a verifier, minus a per-token KL penalty to the starting model.
-    - q: Why does RLHF add a KL penalty to the reference model?
+        **Answer.** Policy = the LLM. Initial state = the prompt. State = the prompt plus the tokens generated so far. Action = a single token or the entire completion (depending on the formulation). Trajectory = the entire completion.
+    - q: 'Why is the transition function deterministic for an LLM?'
       type: why
+      level: 1
+      a: |
+        **Answer.** The state is updated by concatenating each newly generated token: from prompt x, predicting t_1 and t_2 gives s_2 = {x, t_1, t_2}.
+    - q: 'Markov chain vs MDP?'
+      type: compare
       level: 2
       a: |
-        1. **The reward model is only valid near its training data.** Ziegler et al.: the penalty "prevents the policy from moving too far from the range where r is valid". Without it, the policy finds answers the reward model over-scores (reward hacking).
-        2. **Pure reward maximization collapses** onto a single high-scoring answer; Korbak et al. showed it "unavoidably leads to distribution collapse".
-        3. **It keeps what the model could already do:** fluent, coherent, general (less forgetting).
-
-        In practice the penalty is $\beta(\log\pi_\theta - \log\pi_{\text{ref}})$ at every generated token, with β fixed (InstructGPT used 0.02) or adapted toward a target KL.
-    - q: What is the optimal policy of the KL-regularized objective, and why can't you use it directly?
+        **Answer.** In a Markov chain you only watch; in an MDP you steer.
+        **Example.** Snakes & Ladders = Markov chain (no choices). Ludo = MDP (choose which piece to move).
+        **Link.** Fix the policy and an MDP becomes a Markov chain.
+    - q: 'Outcome rewards vs process rewards?'
+      type: compare
+      level: 1
+      a: |
+        **Answer.** Outcome rewards are awarded to the entire completion; process rewards are granted at intermediate steps.
+        **Trade-off.** Outcome rewards are most common (reward correctness) but sparse; process rewards enable granular credit assignment.
+    - q: 'RLHF vs RLVR: where does the reward come from?'
+      type: compare
+      level: 1
+      a: |
+        **RLHF:** a reward model (LLM + regression head) trained on preference data (prompt, chosen, rejected).
+        **RLVR:** rules-based or deterministic verifiers, e.g. exact or symbolic matching of a math answer, or running test cases for code.
+    - q: 'What two steps does RL training alternate between?'
       type: concept
-      level: 3
+      level: 1
       a: |
-        $$\pi^{*}(y\mid x)=\frac{1}{Z(x)}\pi_{\text{ref}}(y\mid x)\exp\!\big(r(x,y)/\beta\big)$$
-
-        **Meaning:** start from the reference model and reweight each answer by $\exp(r/\beta)$: better answers get exponentially more probability; β sets how sharp.
-
-        **Why not directly:** $Z(x)$ sums over every possible answer to $x$, which is intractable, so you can't sample from or evaluate $\pi^*$. RL (PPO, GRPO, RLOO) approximates it by sampling and updating. DPO rearranges the same formula so that $Z(x)$ cancels in pairwise comparisons, which removes the RL step.
-    - q: How is RL on an LLM different from classic RL, like Atari or robotics?
-      type: compare
-      level: 2
-      a: |
-        - **Known, deterministic transitions:** the next state is just the text with the token appended; no simulator.
-        - **Huge action space:** the whole vocabulary at every step, for hundreds or thousands of steps.
-        - **A strong starting policy:** it starts from a pretrained, SFT'd model, and can only reinforce what it samples, so exploration is limited.
-        - **The reward is usually learned** (hackable) or a sparse verifier, and arrives only at the end.
-        - **Sampling is the bottleneck:** generating answers costs more than the update.
+        **Rollouts:** sample completions for each prompt with the current LLM and compute rewards. **Policy updates:** compute a weight update from the rollouts and the objective.
   grill:
-    - q: During RLHF, the reward-model score keeps rising but human ratings of the model have started to fall. What's happening, and what do you change?
-      type: scenario
-      level: 3
+    - q: 'Your colleague says "GRPO uses the bandit formulation, so it generates the whole answer as one action instead of token by token." What is wrong?'
+      type: trap
+      level: 2
       a: |
-        **Reward hacking:** the policy has moved far enough from the start that it's exploiting the reward model's errors (long answers, flattery, a particular phrasing).
-
-        **Check the KL** to the reference model: it will have grown with the reward.
-
-        **Fixes:** raise β or use an adaptive controller with a lower KL target; stop at the checkpoint where held-out human or gold-model ratings peaked; improve the reward model on the failure cases (or use an ensemble). Don't select checkpoints by the reward the policy was trained on.
-    - q: Your RL run uses β = 0. Training reward goes up fast, then every answer becomes nearly the same. Why?
+        **Answer.** Generation is identical in both. MDP vs bandit is only how we label the action in the training math. The real difference is the advantage: one A for the whole completion (GRPO, RLOO) vs a per-token A_t (PPO with a critic).
+    - q: 'Why did DeepSeek-R1-Zero not use a neural reward model?'
       type: why
       level: 2
       a: |
-        **With no KL term, the optimum is to put all probability on the highest-reward answers.** As β → 0, $\pi^* \propto \pi_{\text{ref}}\exp(r/\beta)$ becomes a spike on the argmax: the model collapses to one style or one answer. Korbak et al. call this "distribution collapse"; it's also where reward-model errors are most exploited.
-
-        **Fix:** a positive β (fixed, e.g. 0.01–0.1, or adaptive toward a target KL), and monitor entropy and diversity of samples.
-    - q: Why does RL start from an SFT model instead of the base model or a random one?
-      type: why
+        **Answer.** The neural reward model may suffer from reward hacking in large-scale RL, and retraining it needs extra resources and complicates the pipeline. Verifiable rewards have much lower hacking risk.
+    - q: 'Is the LLM bandit a plain multi-armed bandit?'
+      type: trap
       level: 2
       a: |
-        **Because RL only reinforces what the policy samples.** A random model never produces a good answer, so it never gets reward. A base model rarely answers as an assistant. An SFT model already produces reasonable answers some of the time, so RL has something to make more likely.
-
-        (DeepSeek-R1-Zero did run RL from a base model on math, which works when the base model sometimes reaches correct, checkable answers; the general point holds: no reward without samples that earn it.)
-    - q: Treat the whole answer as one action, or each token as an action? What changes?
-      type: compare
-      level: 3
-      a: |
-        **Whole answer (bandit view):** one reward, one advantage for the whole sequence; the gradient pushes up or down every token of a good or bad answer together. Simple and needs no per-token value model; used by REINFORCE, RLOO and GRPO. Ahmadian et al.: "modeling partial completions is not necessary" for RLHF.
-
-        **Per token (MDP view):** a value model estimates expected future reward at each token, so each token gets its own advantage (GAE). More precise credit assignment, but needs another model as big as the policy; used by PPO (InstructGPT).
-
-        **Either way** the per-token KL penalty is added at every position.
-  runit:
-    - prompt: 'An answer has 4 tokens. Their log-probabilities under the policy are [-0.5, -1.0, -0.2, -0.8] and under the reference model [-0.7, -1.1, -0.9, -0.8]. The reward model gives 2.0 and β = 0.1. What total reward does the optimizer see?'
-      code: |
-        import numpy as np
-
-        logp_pi  = np.array([-0.5, -1.0, -0.2, -0.8])
-        logp_ref = np.array([-0.7, -1.1, -0.9, -0.8])
-        r, beta = 2.0, 0.1
-
-        kl_tokens = logp_pi - logp_ref          # per-token KL estimate on the policy's own sample
-        per_token_reward = -beta * kl_tokens
-        per_token_reward[-1] += r               # the reward model's score arrives at the last token
-        print("KL per token:", kl_tokens, " sum:", kl_tokens.sum())
-        print(round(per_token_reward.sum(), 3))
-      answer: 1.9
-      tolerance: 0.001
-      explain: 'Per-token log-ratios: 0.2, 0.1, 0.7, 0.0, summing to 1.0 nat. The penalty is 0.1 × 1.0 = 0.1, so the total is 2.0 − 0.1 = 1.9. The third token, which the policy made much more likely than the reference (−0.2 vs −0.9), carries most of the penalty.'
-    - prompt: 'The reference model gives three answers probabilities [0.5, 0.3, 0.2]; their rewards are [0, 1, 2]. What probability does the optimal policy π* ∝ π_ref·exp(r/β) give the best answer when β = 0.5? (3 decimals)'
-      code: |
-        import numpy as np
-
-        p_ref = np.array([0.5, 0.3, 0.2])
-        r = np.array([0.0, 1.0, 2.0])
-
-        def optimal(beta):
-            w = p_ref * np.exp(r / beta)
-            return w / w.sum()
-
-        for beta in [2.0, 0.5, 0.1]:
-            print(beta, np.round(optimal(beta), 3))
-        print(round(optimal(0.5)[2], 3))
-      answer: 0.801
-      tolerance: 0.001
-      explain: 'Weights: 0.5·e⁰ = 0.5, 0.3·e² = 2.217, 0.2·e⁴ = 10.920; the best answer gets 10.920 / 13.636 = 0.801. At β = 2 it gets only 0.353 (close to the reference''s 0.2); at β = 0.1 it is essentially 1.0. Small β trusts the reward completely, which is exactly where a learned reward''s mistakes get exploited.'
-    - prompt: 'Adaptive KL control (Ziegler et al.): β = 0.1, target KL = 6 nats, K_β = 0.1. This batch the KL was 9 nats. What is the next β? (3 decimals)'
-      code: |
-        import numpy as np
-
-        beta, kl, target, k_beta = 0.1, 9.0, 6.0, 0.1
-        e = np.clip((kl - target) / target, -0.2, 0.2)
-        beta_next = beta * (1 + k_beta * e)
-        print(f"error {e:.2f} (clipped from {(kl - target) / target:.2f})")
-        print(round(beta_next, 3))
-      answer: 0.102
-      tolerance: 0.001
-      explain: 'The relative error (9 − 6) / 6 = 0.5 is clipped to 0.2, so β grows by 0.1 × 0.2 = 2%: 0.1 → 0.102. The controller nudges β up while the policy is drifting too far and down while it is too close, slowly, so one noisy batch can''t swing it.'
-  breakit:
-    - title: The policy that found the reward model's favourite answer
-      symptoms: 'A team ran PPO against a reward model with a very small KL coefficient. Reward climbed steadily for thousands of steps. Human raters, checking late checkpoints, found long, repetitive answers that all started the same way, and preferred the SFT model.'
-      postmortem: 'With β near zero, the objective''s optimum is a spike on whatever the reward model scores highest (π* ∝ π_ref·exp(r/β)), and a learned reward model is wrong far from its training data. The policy drifted there: KL to the reference grew with the reward. Ziegler et al. added the KL penalty for exactly this reason, to keep the policy "from moving too far from the range where r is valid", and Gao et al. measured the result: true quality rises, then falls, as KL grows. Fix: a larger β or an adaptive controller with a KL target, and pick checkpoints by held-out human or gold-model ratings, never by the training reward.'
+        **Answer.** Strictly it is a contextual bandit: the action depends on the prompt (the context). The whole completion is one arm pull with one outcome reward.
   explain:
-    prompt: Explain how reinforcement learning is set up on a language model, and why the KL penalty is there, in under a minute.
+    prompt: Explain how RL maps onto LLM training, in under a minute.
     script: |
-      The language model is the policy. The state is the prompt plus the tokens so far, an action is the next token, and an episode is one answer. The transition is trivial, you just append the token, and the reward comes once at the end, from a reward model or a program that checks the answer. Training is a loop: sample answers from the current model, score them, and update the model to make high-scoring answers more likely.
+      For an LLM, the policy is the model, the prompt is the initial state, the state is the prompt plus the tokens generated so far, and the full completion is the trajectory. The transition is deterministic: each token is appended. We can treat each token as an action, the MDP view, or the whole completion as one action with one reward, the bandit view. Both use the same forward pass; they differ in whether each token gets its own advantage.
 
-      The objective is reward minus beta times the KL to the starting model, applied as a penalty on every token. It's there because the reward model is only right near the answers it was trained on, and pure reward maximization collapses onto whatever it over-scores. The exact solution is the starting model reweighted by exp of reward over beta, but its normaliser sums over every possible answer, so we approximate it with RL, like PPO or GRPO, or use the formula directly, which is what DPO does.
+      Rewards can come at the end, outcome rewards, or at intermediate steps, process rewards. They come from a reward model trained on human preferences in RLHF, or from deterministic verifiers in RLVR, which are much harder to hack. Training alternates rollouts, sampling and scoring completions, with policy updates.
+references:
+  - title: 'Cameron R. Wolfe: Reinforcement Learning for LLMs'
+    url: https://cameronrwolfe.substack.com/p/llm-rl
+  - title: 'Cameron R. Wolfe: Demystifying Reasoning Models (RLVR)'
+    url: https://cameronrwolfe.substack.com/p/demystifying-reasoning-models
+  - title: 'DeepSeek-AI (2025). DeepSeek-R1'
+    url: https://arxiv.org/abs/2501.12948
 changelog: []
 ---
-
 import Callout from '../../../../components/Callout.astro';
 import Checkpoint from '../../../../components/learn/Checkpoint.astro';
-import Refresher from '../../../../components/learn/Refresher.astro';
-import Redraw from '../../../../components/learn/Redraw.astro';
-import Mermaid from '../../../../components/viz/Mermaid';
-import DecisionTree from '../../../../components/DecisionTree.astro';
 
-## Before you start
+![Mapping RL terminology to the LLM domain](../../../../assets/alignment/image-17.png)
+<p class="fig-cap">Mapping RL terminology to the LLM domain</p>
 
-<Refresher title="Why learn from feedback">
-We can't write "be helpful, honest and harmless" as a loss, so we learn a reward from judgements (or compute one with a program) and optimize the model against it.
-</Refresher>
+Now that we understand [RL basics](/alignment/foundations/rl-fundamentals/), we need to map the concepts that we have learned onto LLM training in particular. Even in the LLM domain, RL follows the same basic setup that we saw before. Starting from an initial state, our policy acts in a loop until a terminal state is reached, thus yielding the final trajectory. As shown above, these terms map onto the LLM domain as follows:
 
-<Refresher title="KL divergence">
-$\mathrm{KL}(p\Vert q)=\sum_y p(y)\log\frac{p(y)}{q(y)}$ measures how different $q$ is from $p$: 0 when they match. Estimated from samples of $p$, it's the average of $\log p(y) - \log q(y)$. See [KL divergence](/foundations/math/kl-divergence/).
-</Refresher>
+- Our policy is the LLM itself.
+- Our initial state is the prompt.
+- Depending on the formulation, an action can correspond to either a single token or the entire completion.
+- Our state is the combination of our prompt with tokens generated so far.
+- The entire completion from the LLM forms a trajectory.
 
-<Refresher title="Generating text">
-An LLM writes one token at a time: it computes a probability for every token in the vocabulary given the text so far, samples one, appends it, and repeats until an end-of-sequence token. The probability of a whole answer is the product of those token probabilities.
-</Refresher>
+This setup is just next token prediction. Given an initial prompt, our policy—the LLM being trained—takes actions by autoregressively generating tokens in a loop; see below. Eventually, a terminal state is reached (e.g., an end of sequence token), leading the generation process to complete. The trajectory produced by this process includes the prompt along with the full sequence generated by the LLM.
 
-## The problem
+![Next Token Prediction setup for RL](../../../../assets/alignment/image-18.png)
+<p class="fig-cap">Next Token Prediction setup for RL</p>
 
-You have a reward: a reward model that scores answers, or a program that checks them. You want the LLM to produce answers with higher reward. **How do you train it?**
+Notably, the transition function in this setup is deterministic. Starting with a prompt $x$, if our LLM predicts tokens $t_1$ and $t_2$ given $x$ as input, our updated state simply becomes $s_2 = \{x, t_1, t_2\}$. Our state begins with the prompt $x$ and is updated by concatenating each new token generated by the LLM to the state.
 
-- **You can't backpropagate through the reward.** The answer is a sequence of *sampled* tokens: discrete choices with no gradient through them. And a verifier ("do the tests pass?") has no gradient at all.
-- **The reward is for the whole answer.** It doesn't say which tokens were good.
-- **The reward model is imperfect.** Push the model to maximize it, and it will find answers the reward model over-scores.
+---
 
-Supervised learning doesn't fit: there's no target answer to copy. This is a **reinforcement learning** problem: an agent acts, gets a reward, and learns to act better. This page sets it up for a language model; the [next page](/alignment/foundations/policy-gradients/) derives the gradient.
+## MDP formulation
 
-## The idea
+**MDP formulation.** For LLMs, there are two primary ways in which RL can be formulated that differ in how they model actions.
+As mentioned above, we can model each token in the next token prediction process as an individual action, which is referred to as a Markov Decision Process (MDP) formulation. An MDP is simply a probabilistic framework for modeling decision-making that includes states, actions, transition probabilities and rewards—this is exactly the setup we have discussed so far for RL! The MDP formulation used for RL is shown below.
 
-1. **The LLM is a policy:** it picks actions (tokens) given a state (the text so far).
-2. **Sample, score, update:** generate answers, get their rewards, make higher-reward answers more likely.
-3. **Stay on a leash:** subtract β × KL to the starting model, so the policy stays where the reward is trustworthy.
-4. **Know the target:** the best possible policy is the starting model reweighted by $\exp(r/\beta)$; every method approximates it.
+![MDP formulation for RL](../../../../assets/alignment/image-19.png)
+<p class="fig-cap">MDP formulation for RL</p>
 
-<Redraw>
-<Mermaid
-	client:visible
-	caption="One step of RL on a language model: the policy samples, the reward (minus a KL penalty to the starting model) scores, and the update makes high-reward answers more likely."
-	chart={`flowchart LR
-    X["prompts x"] --> P["policy π_θ<br/>samples answers y<br/>token by token"]
-    P --> R["reward r(x,y)<br/>reward model or verifier"]
-    P --> K["KL penalty per token<br/>β(log π_θ − log π_ref)"]
-    REF["reference π_ref<br/>(frozen SFT model)"] --> K
-    R --> A["R = r − β·KL<br/>→ advantages"]
-    K --> A
-    A --> U["update π_θ:<br/>high-advantage answers<br/>more likely"]
-    U --> P`}
-/>
-</Redraw>
+<Callout variant="insight" title="MDP in simple terms:">
+a model of **making decisions one after another** when **you choose the action but chance helps decide the result**. The **current situation is all you need** to decide what to do next. This last part is the *Markov property*: the future depends only on the present state, not on how you got there.
 
-## The mapping: RL terms for a language model
+**Markov chain vs MDP:** in a Markov chain you only **watch**; in an MDP you **steer**.
+- **Snakes & Ladders = Markov chain:** you roll and move. There are no choices and no goal to optimize.
+- **Ludo = MDP:** you roll, then **choose which piece to move**, aiming to win. "What's the best move?" is the policy.
+- **Link:** fix the policy and an MDP becomes a Markov chain. A frozen LLM sampling tokens is a Markov chain. RL treats it as an MDP so the choices can be improved.
 
-| RL term | For an LLM | Notes |
-|---|---|---|
-| **Policy** $\pi_\theta$ | the language model | gives a probability to every next token |
-| **State** $s_t$ | prompt $x$ + tokens generated so far $y_{<t}$ | grows by one token each step |
-| **Action** $a_t$ | the next token $y_t$ | ~100k+ choices at every step |
-| **Transition** | append the token | known and deterministic: no environment to model |
-| **Episode** | one complete answer | ends at the end-of-sequence token or a length limit |
-| **Reward** | one number at the end: $r(x,y)$ | plus a KL penalty at every token |
-| **Return** | the answer's total reward | usually no discounting within an answer (InstructGPT used GAE "with no discount") |
+**Everyday example: a farmer.** Each season the farmer chooses what to plant (the **decision**). The harvest also depends on the rain (an **uncertain outcome**). This season's choice affects next season's soil (**sequential**). To decide next season, the farmer only needs the current soil and weather, not the full history (**Markov**). The goal is the best total harvest over many seasons.
 
-### Two views: the whole answer as one action, or each token
-
-- **Bandit view (the whole answer is one action).** One prompt, one answer, one reward. The update raises or lowers the probability of the *entire* answer. REINFORCE, RLOO and GRPO work this way. Ahmadian et al. (2024) argued it's enough for RLHF: "Modeling partial completions is not necessary."
-- **Token-level view (each token is an action).** A **value model** estimates, at each token, how much reward to expect from here on, so each token gets its own credit. PPO in InstructGPT works this way. More precise credit assignment, at the cost of a second large model.
-
-Both are correct descriptions; they differ in how they assign credit. [Policy gradients](/alignment/foundations/policy-gradients/) covers both.
-
-### What's different from classic RL
-
-| Classic RL (Atari, robotics) | RL on an LLM |
-|---|---|
-| unknown dynamics: the environment must be explored or modelled | the "environment" is appending a token |
-| small action spaces | the vocabulary, at every one of hundreds of steps |
-| often starts from a random policy | starts from a strong pretrained + SFT model |
-| reward from the environment, often dense | one reward at the end, from a **learned** model (hackable) or a sparse verifier |
-| cheap simulation steps | sampling answers is the main cost |
-
-**The most important difference: the policy can only reinforce what it samples.** An answer the model never produces never gets rewarded. That's why RL starts from an SFT model that already answers reasonably some of the time, and why RL refines behaviour rather than creating it from nothing.
-
-<Checkpoint q="In RL on a language model, what are the state, the action, the transition and the reward, and which of them is trivial?">
-The state is the prompt plus the tokens generated so far; the action is the next token (or the whole answer, in the bandit view); the transition appends the token, which is known and deterministic, so it's the trivial part; the reward is one number for the finished answer, from a reward model or a verifier, minus a KL penalty applied at every token.
-</Checkpoint>
-
-## The objective: reward minus a KL leash
-
-### Why not just maximize the reward?
-
-**Because the reward is a model, and models are wrong away from their training data.** Push the policy far enough and it finds answers the reward model over-scores. Two papers put the reason for the leash clearly:
-
-- Ziegler et al. (2019), who set up RLHF for language models: "To keep π from moving too far from ρ, we add a penalty with expectation βKL(π,ρ)". It "prevents the policy from moving too far from the range where r is valid".
-- Korbak et al. (2022): "naïve maximisation of the standard RL objective unavoidably leads to distribution collapse": the model ends up producing one answer.
-
-So every RLHF method optimizes:
-
-$$
-\max_{\pi_\theta}\ \mathbb{E}_{x\sim\mathcal{D},\;y\sim\pi_\theta(\cdot\mid x)}\big[r(x,y)\big]-\beta\,\mathrm{KL}\big(\pi_\theta(\cdot\mid x)\,\Vert\,\pi_{\text{ref}}(\cdot\mid x)\big)
-$$
-
-This is exactly DPO's Eq. 3 and Tülu 3's RLVR objective; the only difference between methods is where $r$ comes from and how the maximization is done.
-
-### How it's applied in practice: a per-token penalty
-
-The KL can't be computed exactly (it's an expectation over all answers), so it's **estimated on the policy's own samples**, one token at a time, and folded into the reward:
-
-$$
-R(x,y)=r(x,y)-\beta\sum_{t}\Big[\log\pi_\theta(y_t\mid x,y_{<t})-\log\pi_{\text{ref}}(y_t\mid x,y_{<t})\Big]
-$$
-
-Each token pays for how much more likely the policy made it than the reference did; the reward model's score arrives at the last token. (Ziegler et al. wrote the same thing per answer: $R(x,y) = r(x,y) - \beta\log\frac{\pi(y\mid x)}{\rho(y\mid x)}$.)
-
-### Choosing β
-
-| Setting | β | Source |
-|---|---|---|
-| InstructGPT PPO | 0.02 | Ouyang et al., Appendix C.4 |
-| Tülu 3 RLVR, 8B (swept 0.01–0.1) | 0.05 | Lambert et al., Table 21 |
-| **Adaptive:** steer β so KL stays near a target | targets of 6 and 10 nats | Ziegler et al. |
-
-The adaptive controller nudges β up when the KL is above target and down when below, by at most 2% per step ($K_\beta = 0.1$, error clipped to ±0.2):
-
-$$
-e_t=\operatorname{clip}\!\Big(\frac{\mathrm{KL}_t-\mathrm{KL}_{\text{target}}}{\mathrm{KL}_{\text{target}}},\,-0.2,\,0.2\Big),\qquad \beta_{t+1}=\beta_t\,(1+K_\beta\,e_t)
-$$
-
-InstructGPT also mixed in pretraining updates (PPO-ptx, coefficient γ = 27.8) to limit the [alignment tax](/post-training/failure-modes/catastrophic-forgetting/): a second leash, toward the pretraining distribution.
-
-<Checkpoint q="What two problems does the KL penalty prevent, and how is it computed during training?">
-It keeps the policy where the reward model is accurate, so the policy can't exploit its errors (reward hacking), and it prevents collapse onto a single highest-scoring answer. It's estimated on the policy's own sampled answers as β times the sum over tokens of log π_θ − log π_ref, subtracted from the reward; β is fixed (InstructGPT 0.02) or adapted toward a target KL.
-</Checkpoint>
-
-### The exact answer, and why we still need RL
-
-**The KL-regularized objective has a closed-form solution** (DPO's Eq. 4; Korbak et al.'s Eq. 5):
-
-$$
-\pi^{*}(y\mid x)=\frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\,\exp\!\Big(\frac{r(x,y)}{\beta}\Big)
-$$
-
-**Read it as: take the starting model and reweight every answer by $\exp(r/\beta)$.**
-
-- **Large β:** weights are close to 1; $\pi^*$ stays near the reference.
-- **Small β:** weights explode for high-reward answers; $\pi^*$ concentrates on them. As β → 0 it becomes a spike on the best answer: the collapse described above.
-
-Korbak et al. give it a Bayesian reading: KL-regularized RL "is equivalent to variational inference": the reference is a prior, the reward is evidence, and $\pi^*$ is the posterior.
-
-**Why not just use it?** $Z(x)=\sum_y \pi_{\text{ref}}(y\mid x)\exp(r(x,y)/\beta)$ sums over *every possible answer*. DPO's authors: "it is still expensive to estimate the partition function Z(x)". So there are two routes:
-
-- **RL** (PPO, GRPO, RLOO): approximate $\pi^*$ by sampling from the policy and moving toward higher reward. That's the [policy-gradient](/alignment/foundations/policy-gradients/) family.
-- **DPO**: rearrange the formula so $Z(x)$ cancels when comparing two answers to the same prompt, and train on preference pairs directly. See [DPO](/alignment/methods/dpo/).
-
-<Checkpoint q="The optimal policy is π_ref·exp(r/β)/Z(x). What happens as β gets small, and why can't you sample from π* directly?">
-As β shrinks, exp(r/β) grows fastest for the highest-reward answers, so π* concentrates on them and, at the limit, collapses to the single best-scoring answer: exactly where a learned reward's errors get exploited. You can't sample from π* because Z(x) sums over every possible answer, which is intractable; RL approximates π* from samples, and DPO rearranges the formula so Z(x) cancels.
-</Checkpoint>
-
-## The training loop and what's in memory
-
-**Every online RL method for LLMs runs the same loop:**
-
-1. **Sample:** take a batch of prompts; the policy generates one or more answers each.
-2. **Score:** the reward model or verifier gives $r(x,y)$.
-3. **Penalise:** compute per-token log-probabilities under the policy and the reference; subtract $\beta \times$ their difference.
-4. **Assign credit:** turn rewards into advantages (with a baseline or a value model).
-5. **Update:** a gradient step that makes high-advantage answers more likely.
-
-InstructGPT's PPO run, for scale: "about 31k unique prompts", 256k episodes, batch size 512.
-
-| Model | Role | Trained? | Needed by |
-|---|---|---|---|
-| **Policy** | generates answers, gets updated | yes | all |
-| **Reference** | the KL anchor (frozen copy of the start) | no | all (unless β = 0) |
-| **Reward model** | scores answers | no (trained beforehand) | RLHF; replaced by a program in RLVR |
-| **Value model** | expected future reward per token | yes | PPO; dropped by REINFORCE, RLOO, GRPO |
-
-**The reward can also be a program.** Tülu 3's RLVR "replaces the reward model with a verification function": a verified-correct answer gets $\alpha = 10$, anything else 0, and an answer without an end-of-sequence token gets −10.
-
-```python
-import torch
-
-@torch.no_grad()
-def kl_penalized_rewards(policy, ref, reward_fn, prompts, answers, beta=0.05):
-    """Per-token rewards for a batch: -beta * (log pi - log pi_ref) at every token, + r at the last one."""
-    out = []
-    for x, y in zip(prompts, answers):                    # x, y: 1-D token-id tensors
-        seq = torch.cat([x, y]).unsqueeze(0)
-        def token_logps(model):
-            logits = model(seq).logits[0, len(x) - 1:-1]  # positions that predict the answer tokens
-            return logits.log_softmax(-1).gather(-1, y[:, None]).squeeze(-1)
-        kl = token_logps(policy) - token_logps(ref)       # per-token estimate on the policy's own sample
-        rewards = -beta * kl
-        rewards[-1] += reward_fn(x, y)                    # reward model score or verifier check
-        out.append(rewards)
-    return out                                            # turned into advantages, then a gradient step
-```
-
-<Callout variant="trap" title="Watch the KL, not just the reward">
-A reward curve that keeps rising can mean progress or reward hacking. Log the KL to the reference (and answer length, and sample diversity) next to it, and select checkpoints with held-out human or gold-model judgements, never with the training reward.
+**For an LLM:** state = prompt + tokens so far, decision = the next token, reward = the score of the finished answer. Since the state holds the whole prefix, the process is Markov automatically.
 </Callout>
 
-## Decide: how to set up the RL step
+When modeling RL with LLMs as an MDP, our initial state is the prompt and our policy acts by predicting individual tokens. Our LLM is a stochastic policy that predicts a probability distribution over tokens.
 
-<DecisionTree
-	title="You're setting up RL on your SFT model. What do you need?"
-	start="reward"
-	nodes={[
-		{ id: 'reward', q: 'Can a program check whether an answer is correct?', options: [{ label: 'Yes', next: 'memory_v' }, { label: 'No, quality is a judgement', next: 'online' }] },
-		{ id: 'online', q: 'Do you want to sample from the policy during training (online RL), or train on fixed preference pairs?', options: [{ label: 'Online RL', next: 'memory_rm' }, { label: 'Fixed pairs', result: 'dpo' }] },
-		{ id: 'memory_rm', q: 'Can you afford a value model as large as the policy in memory?', options: [{ label: 'Yes', result: 'ppo' }, { label: 'No', result: 'rloo' }] },
-		{ id: 'memory_v', q: 'Can you afford a value model as large as the policy in memory?', options: [{ label: 'Yes', result: 'ppo_v' }, { label: 'No', result: 'grpo' }] },
-	]}
-	results={[
-		{ id: 'dpo', title: 'Skip RL: DPO-style training', body: 'Use the closed-form optimum to learn directly from preference pairs. Cheaper; no sampling during training.' },
-		{ id: 'ppo', title: 'PPO with a reward model', body: 'Policy, reference, reward model and value model. Per-token credit; the InstructGPT setup. Set β (≈0.01–0.05) or an adaptive KL target.' },
-		{ id: 'rloo', title: 'RLOO with a reward model', body: 'Sample several answers per prompt and use the others as the baseline; no value model. Ahmadian et al. found it beat PPO on all three of their RLHF setups.' },
-		{ id: 'ppo_v', title: 'PPO with a verifier', body: 'Tülu 3 style RLVR: the verifier replaces the reward model; keep the KL penalty and a length/EOS penalty.' },
-		{ id: 'grpo', title: 'GRPO with a verifier', body: 'Several answers per prompt, advantage = reward relative to the group; no value model. The DeepSeek-R1 setup.' },
-	]}
-/>
+When modeling RL with LLMs as an MDP, our initial state is the prompt and our policy acts by predicting individual tokens. Our LLM is a stochastic policy that predicts a probability distribution over tokens. During generation, an action is taken at each step by selecting a token from this distribution. After a token is predicted, it is added to the state and used by the LLM to predict the next action or token! Eventually, the LLM predicts a stop token (e.g., `<|end_of_text|>` or `<eos>`) to complete the generation process, thus yielding a complete trajectory.
 
-## The whole idea in six lines
+<Checkpoint q="In the MDP formulation for an LLM, what is an action, and why is the process Markov?">
+Each token is an individual action, selected from the LLM's distribution over tokens; it is added to the state and used to predict the next token, until a stop token. The state holds the whole prefix (prompt + tokens so far), so the process is Markov automatically.
+</Checkpoint>
 
-1. **The LLM is a policy:** state = prompt + tokens so far, action = next token, episode = one answer, reward = one number at the end.
-2. **The transition is trivial and the policy starts strong,** so RL on an LLM is about credit assignment and not over-exploiting the reward, and it can only reinforce what it samples.
-3. **The objective is reward minus β·KL to the starting model,** applied as a per-token penalty, with β fixed (0.02–0.05 in InstructGPT and Tülu 3) or adapted to a target KL.
-4. **The KL keeps the policy where the reward is valid** and prevents collapse onto one answer.
-5. **The exact optimum is π_ref·exp(r/β)/Z,** but Z sums over every answer, so we approximate it with RL (PPO, RLOO, GRPO) or cancel it in pairs (DPO).
-6. **The loop is sample → score → penalise → assign credit → update,** with policy, reference, reward model or verifier, and (for PPO) a value model in memory.
+---
+
+## Reward Granularity
+
+**Reward granularity.** So far, our formulations have depicted a reward $r_t$ being assigned to every step of the generation process
+When training LLMs with RL, however, there are two granularities at which rewards are usually granted for the LLM's completion:
+
+1. Outcome rewards are awarded to the entire completion.
+2. Process rewards are granted at intermediate steps in the completion.
+
+These two types of rewards are depicted below. Outcome rewards are the most common in recent LLM training setups, as we can provide a reward based upon the correctness of a completion. However, outcome rewards are sparse—they tell us whether the entire completion is good or bad—which can make learning difficult. In contrast, [process rewards](/alignment/rewards/process-reward-models/) can improve learning efficiency by enabling granular credit assignment at several intermediate stages within the full completion.
+
+![Process and Outcome rewards](../../../../assets/alignment/image-20.png)
+<p class="fig-cap">Process and Outcome rewards</p>
+
+### Bandit formulation
+
+**Bandit formulation.** Given that outcome rewards are a common setup for RL with LLMs, we may wonder: Does it really make sense to model each token as its own action? A reward is assigned only after the LLM generates a complete response, meaning that no rewards would be granted on a token level. Instead, we could model the entire response as a single action that receives an outcome reward. This is the key idea behind the bandit formulation for RL training; see below.
+
+![Bandit formulation pipeline](../../../../assets/alignment/image-21.png)
+<p class="fig-cap">Bandit formulation pipeline</p>
+
+<Callout variant="insight" title="Multi-armed bandit in simple terms:">
+a gambler faces a row of slot machines ("one-armed bandits"). Each machine pays out differently, and the gambler doesn't know which is best. Every round they **pick one arm, get a reward, and learn a little**.
+- **Explore vs exploit:** try other machines to learn more, or keep playing the one that looks best so far?
+- **Goal:** collect the most total reward. Equivalently, minimize **regret**, the reward lost by not always playing the best arm.
+- **Key difference from an MDP:** there are **no states and no sequence**. Pulling an arm doesn't change the arms or the situation. It's a single decision with a single reward, repeated.
+
+**Link to LLMs:** the whole completion is **one arm pull**: one action, one outcome reward, no per-token rewards. Since the action also depends on the prompt, this is strictly a *contextual* bandit (the prompt is the context).
+</Callout>
+
+This name comes from the idea of a contextual bandit(Multi-armed bandit) in probability theory. The bandit setup is simple: our agent chooses an action, receives a reward and the episode ends. Our complete trajectory is a single action and reward! For LLMs, our action is the full completion generated for a prompt, which receives an outcome reward. In the bandit formulation, it is also common to use the notation $x$ and $y$ for the prompt and response, respectively (i.e., instead of $s$ and $a$ in the figure above).
+
+In the context of LLMs, we already know how to compute the probability of both individual tokens and the full completion for a prompt. Therefore, we have the ability to model RL using either an MDP or bandit formulation. As we will learn, both formulations are commonly used in practice. For example, [REINFORCE and RLOO](/alignment/methods/reinforce-and-rloo/) are commonly formulated with a bandit formulation, while algorithms like [PPO](/alignment/methods/ppo/) are typically formulated as an MDP.
+
+<Callout variant="insight" title="Two separate questions. Don't mix them up:">
+1. **What is one action?** → MDP (each token) or bandit (the whole completion)
+2. **When does the reward arrive?** → outcome (one reward at the end) or process (rewards at intermediate steps)
+
+**"Compute probability" means just the normal sequence computation.** One forward pass gives both:
+- token probability (MDP): $\pi(y_t \mid x, y_{<t})$, the softmax at each position
+- completion probability (bandit): $\log \pi(y \mid x) = \sum_t \log \pi(y_t \mid x, y_{<t})$, the same numbers summed
+
+**Generation is identical in both.** MDP vs bandit is only how we label the action in the training math. The one real difference is the **advantage**: the MDP can give each token its own $A_t$ (PPO, using a critic), while the bandit gives one $A$ to the whole completion ([GRPO](/alignment/methods/grpo/), RLOO).
+</Callout>
+
+<Checkpoint q="MDP vs bandit: what is one action in each, and what is the one real difference in training?">
+MDP: each token is an action. Bandit: the whole completion is one action with one outcome reward. Generation and the forward pass are identical; the real difference is the advantage: a per-token $A_t$ (PPO with a critic) vs one $A$ for the whole completion (GRPO, RLOO).
+</Checkpoint>
+
+---
+
+## Computing Reward
+
+**Computing Reward:** There is one final question that we have yet to answer: How do we derive the reward during LLM training? The answer depends on the type of RL training being used. Two broad categories of training are used today:
+
+- **Reinforcement Learning from Human Feedback (RLHF)** trains the LLM using RL with rewards derived from a human preference reward model.
+- **Reinforcement Learning with Verifiable Rewards (RLVR)** trains the LLM using RL with rewards derived from rules-based or deterministic verifiers.
+
+These two frameworks are depicted below. In RLHF, we collect a large amount of preference data—composed of a prompt with a chosen and rejected completion—to train a [reward model](/alignment/rewards/reward-models/), or an LLM with an added regression head that has been trained to output a preference score given a prompt and completion as input. The reward is directly computed using this reward model during training with RLHF.
+
+![Comparision of RLHF and RLVR](../../../../assets/alignment/image-22.png)
+<p class="fig-cap">Comparision of RLHF and RLVR</p>
+
+In contrast, RLVR derives rewards by checking the correctness of a completion with deterministic verification functions. For example, we can check whether an LLM's answer to a math question is correct by extracting the generated answer and performing exact string matching—or a symbolic matching approach—against a ground truth. Similarly, we can verify coding tasks by executing a known set of test cases and checking whether an LLM's generated code passes all of the tests.
+
+> "We do not apply neural reward model in developing DeepSeek-R1-Zero, because we find that the neural reward model may suffer from reward hacking in the large-scale RL process, and retraining the reward model needs additional training resources and it complicates the whole training pipeline."
+
+Because RLVR derives rewards from deterministic functions rather than reward models, the risk of [reward hacking](/alignment/rewards/reward-hacking/) during training is much lower. For this reason, verifiable rewards enable stable RL training at massive scale, which has led to significant advancements in the capabilities of reasoning models and agents.
+
+![Compunent of RL training](../../../../assets/alignment/image-23.png)
+<p class="fig-cap">Compunent of RL training</p>
+
+### Components of RL training
+
+**Components of RL training.** We will see many variations of RL training in this overview, but they all follow a similar high-level structure; see above. Namely, the RL training process alternates between two key steps:
+
+1. **Rollouts:** given a set of prompts, sample completions for each prompt using the current LLM (and compute the reward for each completion).
+2. **Policy updates:** compute a weight update for the LLM using the sampled rollouts and the given objective function.
+
+<Checkpoint q="RLHF vs RLVR: where does each reward come from, and why can RLVR train at a larger scale?">
+RLHF: a reward model trained on preference data (prompt + chosen + rejected). RLVR: deterministic verifiers (answer matching, test cases). Deterministic rewards carry a much lower risk of reward hacking, so RLVR enables stable RL training at massive scale.
+</Checkpoint>

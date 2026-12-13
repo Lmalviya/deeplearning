@@ -602,18 +602,90 @@ concepts:
     level: intermediate
     definition: Why fine-tuning a safety-aligned model, even on benign data, makes it comply with harmful requests (shallow alignment in the first tokens, one refusal direction, a few percent of weights), how to measure it with harmful and over-refusal sets and a real judge, and the fixes from training without the safety prompt and mixing in safety data to Safe LoRA, a constrained objective and provider-side defences.
     aliases: [safety erosion, fine-tuning jailbreak, harmful fine-tuning, shallow safety alignment, refusal direction, prefilling attack, over-refusal, exaggerated safety, XSTest, StrongREJECT, Llama Guard, Pure Tuning Safe Testing, PTST, Safe LoRA, safety data mixing, tamper-resistant safeguards]
+  - id: rl-fundamentals
+    title: 'Fundamentals of RL for LLMs'
+    path: alignment/foundations/rl-fundamentals
+    level: intermediate
+    definition: The formal RL setup (agent, stochastic policy, transition function, reward, trajectory), the expected-return objective with its Monte Carlo estimate, and the value, action-value and advantage functions with how they are estimated (average baseline or a learned critic).
+    aliases: [reinforcement learning, RL objective, expected return, discount factor, trajectory, stochastic policy, deterministic policy, value function, action-value function, Q function, advantage function, critic, value model]
   - id: rl-for-llms
-    title: 'RL for LLMs: Setting Up Reinforcement Learning on a Language Model'
+    title: 'Formulating RL for LLMs'
     path: alignment/foundations/rl-for-llms
     level: intermediate
-    definition: How reinforcement learning maps onto a language model (policy, state, action, episode, reward), the KL-regularized objective with its per-token penalty and adaptive beta, its closed-form optimal policy, and the training loop with policy, reference, reward model and value model.
-    aliases: [RL for LLMs, RLHF, reinforcement learning from human feedback, KL-regularized RL, KL-regularized objective, KL coefficient, adaptive KL controller, reference model, reference policy, optimal policy, partition function, distribution collapse, token-level MDP, bandit formulation]
-  - id: policy-gradients
-    title: 'Policy Gradients: From REINFORCE to Advantages'
-    path: alignment/foundations/policy-gradients
+    definition: How RL maps onto an LLM (policy, state, action, trajectory), the MDP vs bandit formulations, outcome vs process rewards, RLHF vs RLVR rewards, and the rollout / policy-update loop.
+    aliases: [RL for LLMs, Markov decision process, MDP, bandit formulation, contextual bandit, multi-armed bandit, outcome rewards, process rewards, RLHF, reinforcement learning from human feedback, verifiable rewards]
+  - id: kl-divergence-rl
+    title: 'Kullback-Leibler (KL) Divergence in RL for LLMs'
+    path: alignment/foundations/kl-divergence
     level: intermediate
-    definition: The log-derivative trick and REINFORCE, why policy gradients are noisy, why a baseline keeps them unbiased and lowers variance, and the advantage estimators used for LLMs - moving average, RLOO, GRPO group normalization and a value model with GAE.
-    aliases: [policy gradient, policy gradients, REINFORCE, log-derivative trick, score function estimator, baseline, advantage, advantage function, RLOO, leave-one-out baseline, GAE, generalized advantage estimation, value model, group-relative advantage]
+    definition: How the KL penalty enters the RLHF objective (in the reward or in the loss), what KL compares between two LLMs, and the sampled k1 and k3 estimators.
+    aliases: [KL-regularized objective, KL estimator, k1 estimator, k3 estimator, sampled KL]
+  - id: reward-models
+    title: 'Reward Model'
+    path: alignment/rewards/reward-models
+    level: intermediate
+    definition: Reward models from the Bradley-Terry model of preference - preference data, an LLM with a linear head, the pairwise ranking loss, normalization, other RM types, reward hacking and RewardBench.
+    aliases: [reward model, reward models, Bradley-Terry, Bradley-Terry model, preference data, preference dataset, pairwise ranking loss, LLM-as-a-judge, LLM as a judge, RLAIF, RewardBench, ArmoRM]
+  - id: outcome-reward-models
+    title: 'Outcome Reward Models'
+    path: alignment/rewards/outcome-reward-models
+    level: intermediate
+    definition: Outcome reward models - a per-token head trained with cross-entropy toward whether the completion's final answer is correct.
+    aliases: [ORM, ORMs, outcome reward model, outcome reward models]
+  - id: process-reward-models
+    title: 'Process Reward Models'
+    path: alignment/rewards/process-reward-models
+    level: intermediate
+    definition: Process reward models - scores at the end of every reasoning step, trained with a per-step cross-entropy loss on step labels.
+    aliases: [PRM, PRMs, process reward model, process reward models, process-supervised reward model, PRM800K]
+  - id: reward-hacking
+    title: 'Reward hacking'
+    path: alignment/rewards/reward-hacking
+    level: advanced
+    definition: Why optimizing a proxy reward finds its flaws, the overoptimization curve, what hacking looks like in RLHF, RLVR and LLM judges, the defenses, how to detect it, and why it is a safety problem.
+    aliases: [reward hacking, reward overoptimization, specification gaming, reward tampering, optimizer's curse, WARM, ODIN, obfuscated reward hacking, inoculation prompting]
+  - id: vanilla-policy-gradient
+    title: 'Policy Gradient Algorithms'
+    path: alignment/methods/vanilla-policy-gradient
+    level: intermediate
+    definition: The policy gradient structure (grad log pi times a per-action score), the vanilla policy gradient derived with the log-derivative trick, its PyTorch loss, and why it needs variance reduction and a trust region.
+    aliases: [policy gradient, policy gradients, vanilla policy gradient, VPG, log-derivative trick]
+  - id: reinforce-and-rloo
+    title: 'REINFORCE and RLOO'
+    path: alignment/methods/reinforce-and-rloo
+    level: intermediate
+    definition: REINFORCE as the Monte Carlo vanilla policy gradient with a baseline and a KL-adjusted reward, and RLOO's leave-one-out per-prompt baseline.
+    aliases: [REINFORCE, RLOO, REINFORCE leave-one-out, leave-one-out baseline]
+  - id: ppo
+    title: 'Proximal Policy Optimization (PPO)'
+    path: alignment/methods/ppo
+    level: advanced
+    definition: The actor-critic framework, TRPO's surrogate objective and KL trust region, and PPO's clipped objective with its four cases, the old vs reference policy, and a token-level implementation with a critic.
+    aliases: [PPO, proximal policy optimization, PPO clip, clipped objective, clipped surrogate objective, surrogate objective, importance ratio, policy ratio, TRPO, trust region policy optimization, trust region, actor-critic, RLHF-PPO]
+  - id: gae
+    title: 'Generalized Advantage Estimation (GAE)'
+    path: alignment/methods/gae
+    level: advanced
+    definition: Per-token advantage estimation for PPO - Monte Carlo vs the TD residual, N-step estimators, and GAE's lambda-weighted mix with its bias-variance trade-off.
+    aliases: [GAE, generalized advantage estimation, TD residual, N-step estimator]
+  - id: grpo
+    title: 'Group Relative Policy Optimzation (GRPO)'
+    path: alignment/methods/grpo
+    level: advanced
+    definition: GRPO's group-relative advantage with PPO's clipped loss and the KL in the loss, then GSPO, DAPO, Dr. GRPO, truncated importance sampling and CISPO.
+    aliases: [GRPO, group relative policy optimization, group baseline, Dr. GRPO, DAPO, dynamic sampling, clip-higher, GSPO, group sequence policy optimization, CISPO, truncated importance sampling, TIS]
+  - id: dpo
+    title: 'Direct Preference Optimization (DPO)'
+    path: alignment/methods/dpo
+    level: advanced
+    definition: DPO solves the KL-regularized RLHF objective without a reward model or RL - the optimal policy, implicit reward, Bradley-Terry with the partition function cancelling, and the ranking loss on policy log ratios.
+    aliases: [DPO, direct preference optimization, implicit reward, partition function]
+  - id: policy-gradient-map
+    title: 'Policy Gradient Map: VPG → PPO → GRPO'
+    path: alignment/methods/policy-gradient-map
+    level: advanced
+    definition: A revision map of the policy-gradient chain from VPG through REINFORCE, RLOO, actor-critic, TRPO, PPO, GAE and GRPO, with interview questions and a summary table.
+    aliases: [policy gradient map]
   - id: overfitting-and-memorization
     title: 'Overfitting and Memorization: When the Model Learns the Examples, Not the Skill'
     path: post-training/failure-modes/overfitting-and-memorization

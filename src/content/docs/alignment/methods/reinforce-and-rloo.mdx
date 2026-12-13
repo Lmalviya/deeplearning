@@ -1,0 +1,334 @@
+---
+title: 'REINFORCE and RLOO'
+description: 'REINFORCE as the Monte Carlo implementation of the vanilla policy gradient: baselines, on-policy updates, bandit vs token-level formulations, the acronym, the k1 KL penalty in the reward and PyTorch code; then RLOO''s leave-one-out baseline and its efficiency vs PPO.'
+tags: [alignment, rl, policy-gradient, reinforce, rloo, methods]
+format: learn
+sidebar:
+  order: 2
+level: intermediate
+prerequisites: [alignment/methods/vanilla-policy-gradient, alignment/foundations/kl-divergence]
+related: [alignment/methods/ppo, alignment/methods/grpo, alignment/methods/policy-gradient-map]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: REINFORCE with a baseline (bandit form)
+    tex: '\nabla_\theta J\approx\frac{1}{N}\sum_{i=1}^{N}\nabla_\theta\log\pi_\theta(y_i\mid x_i)\,\big(R_i-b\big)'
+    symbols:
+      - { s: 'b', m: 'any action-independent baseline, e.g. the batch average or a moving average of rewards' }
+  - label: RLOO advantage
+    tex: 'A_i=R_i-\frac{1}{K-1}\sum_{j\ne i}R_j=\frac{K}{K-1}\big(R_i-\bar R\big)'
+    symbols:
+      - { s: 'K', m: 'completions sampled per prompt' }
+      - { s: '\bar R', m: 'average reward of the K completions for that prompt' }
+recall:
+  answer: |
+    **REINFORCE** is the concrete Monte Carlo implementation of the VPG: it estimates the expectation with a finite batch of sampled completions. It is usually implemented with a baseline (any action-independent quantity, commonly the batch or moving average reward) to reduce variance. It is strictly on-policy, so it needs no importance ratio. It is usually bandit (one return per completion), but a token-level form with reward-to-go also exists and supports process rewards. Only the policy is trained; the reference and reward model are inference-only.
+
+    The acronym: **RE**ward **I**ncrement = **N**on-negative **F**actor (learning rate) × **O**ffset **R**einforcement (reward − baseline) × **C**haracteristic **E**ligibility (∇ log π, the credit assignment). Implementations often add a per-token k1 KL to π_ref, summed and subtracted from the reward, with the policy log probs detached.
+
+    **RLOO** samples K completions per prompt and uses as each completion's baseline the average reward of the other K−1: A_i = K/(K−1)·(R_i − R̄). Lower variance than REINFORCE, no value model, 50–70% less memory than PPO and 2–3× faster, competitive with PPO and better than DPO.
+  chains:
+    - claim: 'REINFORCE needs no importance ratio.'
+      because: 'It samples completions from the same policy being optimized (strictly on-policy).'
+    - claim: 'The KL term is detached when it is added to the reward.'
+      because: 'The reward must be treated as a fixed constant when computing the policy gradient.'
+    - claim: 'RLOO leaves the completion''s own reward out of its baseline.'
+      because: 'The baseline must not depend on the sample itself.'
+  numbers:
+    - { value: '50–70%', meaning: 'less memory for RLOO than PPO' }
+    - { value: '2–3×', meaning: 'faster for RLOO than PPO' }
+  traps:
+    - 'Bandit vs token level is a question of credit assignment: one return for all tokens vs a return per token.'
+    - 'REINFORCE can also be written without any baseline, with the return inserted directly.'
+  redraw: 'The REINFORCE and RLOO pipelines: generate → score → (KL-adjusted) return → baseline → advantage → loss.'
+practice:
+  recall:
+    - q: 'How does REINFORCE relate to the vanilla policy gradient?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** It is a concrete Monte Carlo implementation of VPG: it approximates the expectation over trajectories with a finite batch of sampled trajectories.
+    - q: 'What can be used as a baseline in REINFORCE?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Any action-independent quantity. A common lightweight choice is an average over observed rewards: a batch average or a moving average throughout training.
+    - q: 'Spell out the REINFORCE acronym and map it to the policy gradient.'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** Reward Increment (the parameter update) = Non-negative factor (the learning rate) × Offset Reinforcement (reward minus baseline) × Characteristic Eligibility (∇ log π, which handles credit assignment).
+    - q: 'Why does REINFORCE not need an importance ratio while PPO does?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** REINFORCE is strictly on-policy: the rollout policy is the policy being optimized. PPO performs multiple updates per batch, so its data is mildly stale and needs the ratio.
+    - q: 'Bandit vs token-level REINFORCE?'
+      type: compare
+      level: 2
+      a: |
+        **Bandit:** a single completion-level return or advantage is applied to all tokens (KL summed into one return).
+        **Token level:** per-token rewards (KL at each token, outcome reward at the last token), reward-to-go per token; supports process rewards.
+    - q: 'How does RLOO compute its baseline and advantage?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Sample K completions per prompt. Baseline for y_i = average reward of the other K−1. A_i = R_i − b_i = K/(K−1)·(R_i − R̄), so the average is computed once.
+  grill:
+    - q: 'Why are the policy log probs detached when computing the KL-adjusted reward?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** The KL is added directly to the reward instead of the loss, so the reward must be a fixed constant when computing the policy gradient.
+    - q: 'Compare RLOO with PPO in practice.'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** RLOO uses 50–70% less memory and runs 2–3× faster, with savings growing with model size; it performs competitively with PPO and outperforms offline methods like DPO. No value model is trained.
+    - q: 'Rewards for one prompt with K = 4: 1, 0, 0, 1. What are the RLOO advantages?'
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** R̄ = 0.5, K/(K−1) = 4/3, so A = 4/3·(±0.5) = +0.667 for the correct answers and −0.667 for the wrong ones. Check: a correct one's baseline is the mean of (0, 0, 1) = 0.333, so 1 − 0.333 = 0.667.
+  runit:
+    - prompt: 'RLOO with K = 4 and rewards [1, 0, 0, 1]. What is the advantage of the first completion?'
+      code: |
+        import numpy as np
+        r = np.array([1.0, 0.0, 0.0, 1.0])
+        K = len(r)
+        loo = (r.sum() - r) / (K - 1)          # average of the other K-1
+        A = r - loo
+        print("leave-one-out:", np.round(A, 3), " K/(K-1)*(r-mean):", np.round(K / (K - 1) * (r - r.mean()), 3))
+        print(round(A[0], 3))
+      answer: 0.667
+      tolerance: 0.01
+      explain: 'Leave-one-out baseline for the first completion is (0 + 0 + 1)/3 = 0.333, so A = 0.667. The shortcut K/(K−1)·(R − R̄) = 4/3·0.5 gives the same.'
+  explain:
+    prompt: Explain REINFORCE and RLOO in under a minute.
+    script: |
+      REINFORCE is the vanilla policy gradient estimated from a batch of samples: generate completions, score them, and weight each completion's log probability by its reward minus a baseline, usually an average reward. It is strictly on-policy, so no importance ratio, and it trains only the policy. LLM versions usually subtract a per-token KL to the reference from the reward.
+
+      RLOO samples several completions per prompt and uses, for each, the average reward of the other completions of the same prompt as the baseline. That gives a per-prompt baseline and lower variance, with no critic: it uses much less memory than PPO, runs faster, and performs competitively.
+references:
+  - title: 'Williams (1992). Simple statistical gradient-following algorithms for connectionist reinforcement learning (REINFORCE)'
+    url: https://link.springer.com/article/10.1007/BF00992696
+  - title: 'Ahmadian et al. (2024). Back to Basics: Revisiting REINFORCE Style Optimization for Learning from Human Feedback in LLMs (RLOO)'
+    url: https://arxiv.org/abs/2402.14740
+  - title: 'Cameron R. Wolfe: Reinforcement Learning for LLMs'
+    url: https://cameronrwolfe.substack.com/p/llm-rl
+changelog: []
+---
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+## REINFORCE
+
+One of the simplest policy gradient algorithms that can be used for online RL training is REward Increment = Nonnegative Factor x Offset Reinforcement x Characteristic Eligibility (REINFORCE). [VPG](/alignment/methods/vanilla-policy-gradient/) provides a basic structure for computing the policy gradient. To compute this gradient in practice, however, we must estimate the expectation in the VPG by sampling trajectories from our current policy. REINFORCE does exactly this—it is a concrete Monte Carlo implementation of the VPG. Recall from the prior section that the VPG is written as an expectation over trajectories sampled from the current policy. REINFORCE simply approximates this expectation using a finite batch of sampled trajectories, making it a direct Monte Carlo estimator of the policy gradient; see below.
+
+![Policy gradient formulation for REINFORCE](../../../../assets/alignment/image-34.png)
+<p class="fig-cap">Policy gradient formulation for REINFORCE</p>
+
+![Basic REINFORCE architecture for language models](../../../../assets/alignment/image-42.png)
+<p class="fig-cap">Basic REINFORCE architecture for language models</p>
+
+There are several possible instantiations of REINFORCE (we will learn about a few more below) that appear in practice, but we commonly see REINFORCE implemented in a way that matches the baselined VPG. Similar to VPG, REINFORCE can suffer from high variance in its policy gradient—thus leading to training instability or inefficiency—because it forms a Monte Carlo estimate from a finite number of completions. As we already know, we can incorporate a lightweight baseline into this estimate in order to reduce the variance. Any action-independent quantity can be used as a baseline, but a common lightweight choice of baseline for REINFORCE is an average over observed rewards7, such as a batch average or even a moving average throughout training.
+
+Notably, REINFORCE is a strictly on-policy algorithm—we sample completions from the same policy being optimized. Therefore, we do not require an importance sampling correction within the policy gradient expression, as the rollout policy is identical to the policy being optimized. We will see in future sections that this is not always the case. For example, [PPO](/alignment/methods/ppo/) leverages an importance ratio because it can perform multiple policy updates over each set of sampled rollouts, meaning that the data used to update our policy is mildly stale in some cases.
+
+### Bandit formulation
+
+**Bandit formulation.** The policy gradient expression shown above is formulated at the completion level rather than at the token level. In other words, we consider the entire completion from the LLM to be a single action. [Bandit formulations](/alignment/foundations/rl-for-llms/#bandit-formulation) are a common choice for REINFORCE, but we can also adopt a token-level objective as shown below. The key distinction between these formulations is how credit is assigned: a completion-level formulation applies a single sequence-level return or advantage to all tokens, whereas a token-level formulation computes a potentially different return or advantage for each token. Going further, REINFORCE is also commonly formulated without any baseline—this variant is also shown below, where the return is directly inserted into the policy gradient expression.
+
+![Different formulations of REINFORCE](../../../../assets/alignment/image-35.png)
+<p class="fig-cap">Different formulations of REINFORCE</p>
+
+### Key benefits of REINFORCE
+
+**Key benefits of REINFORCE.** Relative to other policy gradient algorithms, REINFORCE is simple and efficient. The policy gradient in REINFORCE can be computed with a single rollout per prompt. During the training process, only the policy is being trained, while the frozen reference policy and—when applicable—reward model are used for inference. In contrast, actor-critic methods like PPO also train a value function, which requires storing another trainable copy of the model in memory and, in turn, increases memory and compute overhead.
+
+![computing the policy gradient in REINFORCE](../../../../assets/alignment/image-36.png)
+<p class="fig-cap">computing the policy gradient in REINFORCE</p>
+
+<Checkpoint q="What makes REINFORCE a Monte Carlo VPG, and why does it need no importance ratio?">
+It approximates the VPG's expectation over trajectories with a finite batch of sampled completions (usually with a baseline such as the average reward). It is strictly on-policy: completions are sampled from the same policy being optimized, so no importance sampling correction is needed.
+</Checkpoint>
+
+### What does the acronym mean?
+
+**What does the acronym mean?** The REINFORCE acronym is composed of four key components:
+
+1. Reward Increment.
+2. Non-negative factor.
+3. Offset reinforcement.
+4. Characteristic eligibility.
+
+The first component is simply our update—or increment—to the policy's parameters (i.e, using the policy gradient), which is a product of the three other components. The manner in which these components are combined to form the policy update is shown below (top term). To clarify the meaning of each term, we also map the components of REINFORCE to a more familiar policy gradient expression (bottom term). As we can see, this expression is composed of the same terms we have learned about before (i.e., log probabilities, reward, and baseline)!
+
+![Mapping REINFORCE components to a familiar policy gradient expression](../../../../assets/alignment/image-37.png)
+<p class="fig-cap">Mapping REINFORCE components to a familiar policy gradient expression</p>
+
+First, REINFORCE includes the learning rate—or a non-negative factor—in its expression for the policy update. The term "offset reinforcement" is also straightforward to understand. The baseline is directly subtracted from the reward in our policy gradient expression. In other words, the baseline is used to offset the reward, which becomes the reinforcement signal in RL (i.e., the reward determines whether actions are good or bad). The baseline is, therefore, an offset to the reinforcement signal. Finally, "eligibility" is a jargon term in RL related to the credit assignment problem—or the problem of determining which specific actions contributed to the reward received by the policy. In REINFORCE, credit assignment is handled by the gradient of the log probabilities of actions under the policy.
+
+### Incorporating KL divergence
+
+**Incorporating KL divergence.** When working with LLMs, many implementations of REINFORCE apply a [KL penalty](/alignment/foundations/kl-divergence/) between the current policy and a reference policy—usually the initial model checkpoint before RL training—during training. In the figure below, we use the $k_1$ estimate of the KL divergence between the current and reference policies. For each token in the sequence, this quantity—which considers only the token present in the completion—is a $k_1$ estimate of the KL divergence between the current and reference next-token distributions. In contrast, the exact KL divergence would compare distributions over the full vocabulary of tokens. We can obtain a sequence-level KL penalty by summing these token-level, sampled estimates across tokens in the completion.
+
+![K1 KL in REINFORCE](../../../../assets/alignment/image-38.png)
+<p class="fig-cap">K1 KL in REINFORCE</p>
+
+### REINFORCE implementation
+
+**REINFORCE implementation.** To make our discussion of REINFORCE more concrete, an implementation of the algorithm in PyTorch is provided below. We should notice in this implementation that policy log probabilities are detached when computing the KL-adjusted reward, which is necessary because the KL is added directly to the reward instead of into the loss function. For this reason, we must treat the reward as a fixed constant when computing the policy gradient.
+
+```python
+import torch
+
+# B - batch size
+# L - sequence length
+# V - vocabulary size
+
+# scaling factor for KL penalty
+kl_beta = 0.1
+
+# sample completions
+# compute (trajectory-level) rewards
+with torch.no_grad():
+    completions = policy.generate(prompts)
+    rewards = reward_model(prompts, completions) # (B,)
+
+# input_ids contains prompt + completion tokens
+input_ids = torch.cat([prompts, completions], dim=-1)  # (B, L)
+
+# policy forward pass
+logits = policy(input_ids)                       # (B, L, V)
+
+# causal shift (i.e., logits at t predict token at t+1)
+logits = logits[:, :-1, :]                       # (B, L-1, V)
+sampled_ids = input_ids[:, 1:]                   # (B, L-1)
+
+# get log probs of actions taken by the policy
+per_token_logps = torch.log_softmax(logits, dim=-1)
+per_token_logps = per_token_logps.gather(
+    dim=-1,
+    index=sampled_ids.unsqueeze(-1)
+).squeeze(-1)                                    # (B, L-1)
+
+# get log probs of the same actions under the reference policy
+with torch.no_grad():
+    reference_logits = reference_policy(input_ids)
+    reference_logits = reference_logits[:, :-1, :]
+
+    reference_per_token_logps = torch.log_softmax(
+        reference_logits, dim=-1
+    )
+    reference_per_token_logps = reference_per_token_logps.gather(
+        dim=-1,
+        index=sampled_ids.unsqueeze(-1)
+    ).squeeze(-1)                                # (B, L-1)
+
+# compute sampled KL penalty for each action
+per_token_kl = (
+    per_token_logps.detach() - reference_per_token_logps
+) * completion_mask                             # (B, L-1)
+
+# compute return for each trajectory
+# outcome reward + sum of token-level KL penalties
+returns = rewards - kl_beta * per_token_kl.sum(dim=-1)  # (B,)
+
+# compute baseline and advantage
+baseline = returns.mean()
+advantages = returns - baseline                  # (B,)
+
+# sum log probabilities across actions in each trajectory
+seq_log_probs = (
+    per_token_logps * completion_mask
+).sum(dim=-1)                                    # (B,)
+
+# REINFORCE loss
+# negative because PyTorch minimizes the loss
+loss = -(seq_log_probs * advantages.detach()).mean()  # scalar
+
+# run single policy gradient update
+optimizer.zero_grad()
+loss.backward()
+optimizer.step()
+```
+
+This implementation adopts a completion-level (bandit) formulation. Relative to a token-level formulation, the key distinguishing factor is that the full completion is assigned a single scalar return, rather than each token receiving its own return or advantage. More specifically, the KL penalty is initially computed on a per-token basis. However, these per-token KL penalties are summed across the sequence and subtracted from the outcome reward, producing a single (KL-adjusted) return for the entire completion. A completion-level baseline is then subtracted from this return to produce a single advantage, which is applied to the log probabilities of all tokens in the completion.
+
+A corresponding token-level (MDP) formulation would instead retain the per-token rewards, compute a separate return or advantage for each token, and multiply each token's log probability by its corresponding token-level advantage; see below. Notably, such a token-level formulation also naturally supports [process rewards](/alignment/rewards/process-reward-models/). In the code example below, most token-level rewards only include the KL penalty, and an outcome reward is added only to the final completion token. If token-level process rewards are available, however, we can just add these rewards at the corresponding token position before computing the reward-to-go. The return for each token will then capture future process rewards, the outcome reward, and the KL penalties that are already assigned to each token.
+
+```python
+# compute per-token rewards
+# NOTE: this is just the sampled KL penalty for most tokens
+# because we are using an outcome-reward setting
+per_token_kl = (
+    per_token_logps - reference_per_token_logps
+) * completion_mask
+per_token_rewards = -kl_beta * per_token_kl.detach()
+
+# add outcome reward to final completion token
+positions = torch.arange(
+    completion_mask.size(1),
+    device=completion_mask.device
+)
+last_token_idx = (completion_mask * positions).argmax(dim=-1)
+
+per_token_rewards[
+    torch.arange(per_token_rewards.size(0)),
+    last_token_idx
+] += rewards
+
+# compute reward-to-go for each token
+returns = torch.flip(
+    torch.cumsum(
+        torch.flip(per_token_rewards, dims=[-1]),
+        dim=-1,
+    ),
+    dims=[-1],
+)
+
+# token-level policy gradient loss
+loss = -(
+    per_token_logps
+    * returns.detach()
+    * completion_mask
+).sum(dim=-1).mean()
+```
+
+<Checkpoint q="In the bandit REINFORCE code, how is the per-token KL turned into one advantage per completion?">
+The per-token $k_1$ KL (with detached policy log probs) is summed across the sequence and subtracted (× β) from the outcome reward, giving one KL-adjusted return. The batch-mean baseline is subtracted to give one advantage, applied to the log probabilities of all tokens in the completion.
+</Checkpoint>
+
+## REINFORCE variants
+
+### REINFORCE Leave One Out (RLOO)
+
+In REINFORCE, we generate a single on-policy completion per prompt during training and use the rewards from these completions to form our baseline via a moving average or an average of rewards in the batch. REINFORCE leave-one-out (RLOO) changes this approach by:
+
+1. Sampling multiple (K) completions per prompt.
+2. Using these multiple completions to compute the reward average separately for each individual prompt.
+
+Given K completions $\{y_1, y_2, \ldots, y_K\}$ to a prompt $x$, RLOO defines the baseline for completion $y_i$ as shown below, which is simply an average over all rewards for completions to prompt $x$ excluding the completion itself $y_i$. We "leave out" the reward of the completion for which the policy gradient is being computed and average over the rewards of other completions to the same prompt.
+
+![Computing the baseline for RLOO](../../../../assets/alignment/image-40.png)
+<p class="fig-cap">Computing the baseline for RLOO</p>
+
+![REINFORCE Leave-One-Out architecture](../../../../assets/alignment/image-43.png)
+<p class="fig-cap">REINFORCE Leave-One-Out architecture</p>
+
+From here, we can compute the advantage estimate in RLOO by i) computing this baseline for every completion in the batch and ii) subtracting the baseline from the reward received by the completion; see below (first equation). To efficiently compute the baseline for RLOO, we can first compute a fixed average reward over the K completions and reformulate the advantage as in the second equation below. This approach allows us to compute the average reward once and avoid re-computing the leave one out average for all K completions to the prompt $x$.
+
+![RLOO advantage formulation](../../../../assets/alignment/image-39.png)
+<p class="fig-cap">RLOO advantage formulation</p>
+
+This modified advantage estimate can be plugged into the same policy gradient expression used by REINFORCE. Similarly to REINFORCE, RLOO uses a per-completion—as opposed to per-token—loss, and we have no learned value model. However, the leave one out baseline used by RLOO lowers variance relative to the standard REINFORCE algorithm by using multiple samples per prompt to derive the policy gradient estimate. Compared to a single-sample approach, taking multiple samples per prompt benefits training stability, speed, and performance.
+
+![Pratical Comparision of RLOO with PPO](../../../../assets/alignment/image-41.png)
+<p class="fig-cap">Pratical Comparision of RLOO with PPO</p>
+
+As we can see, RLOO uses 50-70% less memory than PPO and runs 2-3× faster. These savings increase with the size of the model. In addition to these gains in efficiency, RLOO performs competitively to PPO and consistently outperforms offline algorithms like [DPO](/alignment/methods/dpo/). These results demonstrate the key value proposition of RLOO (and REINFORCE)—these algorithms maintain the performance benefits of online RL algorithms while being simpler to implement and less costly to run.
+
+<Checkpoint q="How does RLOO change REINFORCE's baseline, and what does it buy?">
+It samples K completions per prompt and uses, for each completion, the average reward of the other K−1 completions to the same prompt: $A_i = \frac{K}{K-1}(R_i - \bar R)$. This lowers variance relative to REINFORCE, with no value model: 50–70% less memory than PPO, 2–3× faster, competitive with PPO and better than offline DPO.
+</Checkpoint>

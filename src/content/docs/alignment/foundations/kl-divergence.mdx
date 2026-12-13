@@ -1,0 +1,188 @@
+---
+title: 'Kullback-Leibler (KL) Divergence in RL for LLMs'
+description: 'How the KL penalty enters the RLHF objective (in the reward or in the loss), what KL measures between two LLMs, and the sampled k1 and k3 estimators used in practice.'
+tags: [alignment, kl-divergence, rlhf, regularization, foundations]
+format: learn
+sidebar:
+  order: 3
+level: intermediate
+prerequisites: [alignment/foundations/rl-for-llms]
+related: [foundations/math/kl-divergence, alignment/methods/reinforce-and-rloo, alignment/methods/ppo, alignment/methods/grpo, alignment/rewards/reward-hacking, alignment/methods/dpo]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: KL-regularized RLHF objective
+    tex: '\max_{\pi_\theta}\ \mathbb{E}_{x,\,y\sim\pi_\theta}\big[r(x,y)\big]-\beta\,\mathbb{D}_{\text{KL}}\big(\pi_\theta(\cdot\mid x)\,\|\,\pi_{\text{ref}}(\cdot\mid x)\big)'
+    symbols:
+      - { s: '\beta', m: 'weight of the KL penalty' }
+      - { s: '\pi_{\text{ref}}', m: 'reference policy (e.g. the SFT model)' }
+  - label: Sampled estimators (per token, y_t sampled from π)
+    tex: 'k_1=\log\frac{\pi_\theta(y_t)}{\pi_{\text{ref}}(y_t)},\qquad k_3=\rho-1-\log\rho,\ \ \rho=\frac{\pi_{\text{ref}}(y_t)}{\pi_\theta(y_t)}'
+    symbols:
+      - { s: 'k_1', m: 'unbiased, high variance, can be negative' }
+      - { s: 'k_3', m: 'matches KL in expectation, non-negative, typically lower variance' }
+recall:
+  answer: |
+    The canonical RLHF objective maximizes reward minus β times the KL divergence to a reference policy, so the policy does not drift too far from it. The penalty is used in two ways: **subtracted from the reward** (initial PPO-based RLHF) or **added into the loss** (original GRPO).
+
+    KL measures how different a distribution is from a reference distribution; it is not symmetric. For LLMs we compare the next-token distributions of the current and reference policies at each position, and sum over positions for a sequence-level KL.
+
+    The exact KL needs the full vocabulary distribution at every position, which is expensive. So we use **sampled** Monte Carlo estimates that need only the log probabilities of the generated tokens: **k1** = log π − log π_ref (unbiased, high variance, can be negative) and **k3** (matches KL in expectation, non-negative for every token, typically lower variance).
+  chains:
+    - claim: 'One sampled token per position gives an unbiased KL estimate.'
+      because: 'KL is an expectation under the current policy, and the generated token is a sample from it.'
+    - claim: 'Top-k is not used for the sampled estimate.'
+      because: 'Top-k is chosen on purpose rather than at random, so it skips rare tokens and is biased.'
+  numbers:
+    - { value: '0.085', meaning: 'exact KL for π = [0.7, 0.2, 0.1] vs π_ref = [0.5, 0.3, 0.2]' }
+    - { value: '+0.34 / −0.41', meaning: 'k1 estimate if token A / token B is sampled in that example' }
+  traps:
+    - 'KL is not symmetric: the order of arguments matters.'
+    - 'k1 can be negative for a single token even though the true KL never is.'
+  redraw: 'The RLHF objective with its KL penalty, and k1 vs k3 side by side.'
+practice:
+  recall:
+    - q: 'What are the two ways the KL penalty is incorporated into RL training? Give an example of each.'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** (1) Subtract it directly from the reward: initial PPO-based RLHF. (2) Add it as a penalty into the loss function: the original GRPO formulation.
+    - q: 'For two LLMs, what exactly does KL compare?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** At a single position t, both LLMs predict a distribution over the full vocabulary; KL compares these two next-token distributions. Sum the terms across positions for a completion.
+    - q: 'Why use a sampled estimate of KL instead of the exact one?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** The exact KL needs the full vocabulary distributions of both policies at every position; with large vocabularies and long sequences this costs significant compute and memory. The sampled estimate needs only 2 numbers per position, both already computed.
+    - q: 'k1 vs k3?'
+      type: compare
+      level: 2
+      a: |
+        **k1** = log π(y_t) − log π_ref(y_t): unbiased but high variance, can be negative.
+        **k3**: matches the KL in expectation, non-negative for every sampled token, typically lower variance. That is why it is attractive for RL training.
+  grill:
+    - q: 'π = [0.7, 0.2, 0.1], π_ref = [0.5, 0.3, 0.2]. Exact KL, and k1 if token A or token B is sampled?'
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** Exact KL = 0.085. Token A: log(0.7/0.5) = +0.34. Token B: log(0.2/0.3) = −0.41.
+        **Why it works.** Each estimate alone is noisy (and can even be negative), but weighted by how often each token is sampled they average to exactly 0.085: that is what unbiased means.
+    - q: 'Why not use the top-k tokens to approximate the KL?'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** Top-k is chosen on purpose rather than at random, so it skips rare tokens and is biased. Use one sample per position: the generated token.
+  runit:
+    - prompt: 'π = [0.7, 0.2, 0.1], π_ref = [0.5, 0.3, 0.2]. What is the exact KL(π‖π_ref), and does the k1 estimate average to it?'
+      code: |
+        import numpy as np
+        p = np.array([0.7, 0.2, 0.1])
+        q = np.array([0.5, 0.3, 0.2])
+        exact = (p * np.log(p / q)).sum()
+        k1 = np.log(p / q)                  # estimate for each possible sampled token
+        print("k1 per token:", np.round(k1, 2), " E_p[k1] =", round((p * k1).sum(), 4))
+        print(round(exact, 4))
+      answer: 0.0851
+      tolerance: 0.01
+      explain: 'Exact KL = 0.7·log(1.4) + 0.2·log(0.667) + 0.1·log(0.5) = 0.085. The k1 estimates are +0.34, −0.41, −0.69; weighted by how often each is sampled they average to the same 0.085.'
+  explain:
+    prompt: Explain the KL penalty in RLHF and how it is estimated, in under a minute.
+    script: |
+      RLHF maximizes reward minus beta times the KL divergence from a reference policy, usually the SFT model, so the policy does not drift too far. The penalty either gets subtracted from the reward, as in PPO-based RLHF, or added to the loss, as in GRPO.
+
+      For LLMs, KL compares the two models' next-token distributions at each position, summed over the sequence. Computing it exactly needs the full vocabulary at every position, so we estimate it from the token that was actually sampled: k1 is the log ratio, unbiased but noisy and sometimes negative; k3 is non-negative and usually lower variance.
+references:
+  - title: 'Cameron R. Wolfe: Reinforcement Learning for LLMs (KL section)'
+    url: https://cameronrwolfe.substack.com/p/llm-rl
+  - title: 'Expectation (probabilitycourse.com)'
+    url: https://www.probabilitycourse.com/chapter3/3_2_2_expectation.php
+  - title: 'John Schulman: Approximating KL Divergence'
+    url: http://joschu.net/blog/kl-approx.html
+  - title: 'Nathan Lambert, RLHF book: Regularization'
+    url: https://rlhfbook.com/c/15-regularization
+changelog: []
+---
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+Throughout LLM post-training, there are many cases where we optimize our model subject to a KL divergence constraint. For example, the canonical optimization objective used within RLHF has the form shown below.
+
+![The Standered RLHF objective with a KL constraint](../../../../assets/alignment/image-4.png)
+<p class="fig-cap">The Standered RLHF objective with a KL constraint</p>
+
+As we can see, we want to maximize rewards while minimizing a penalty term the KL divergence weighted by $\beta$—that is subtracted from these rewards. The goal of the penalty term is to avoid our policy drifting too far away from a reference policy during training. Practically, this KL penalty is incorporated into the RL optimization process in one of two ways:
+
+1. By directly subtracting the KL penalty from the reward.
+2. By adding a KL penalty into the loss function.
+
+![](../../../../assets/alignment/image-7.png)
+
+In this overview, we will see the KL divergence incorporated into RL using both of these approaches. For example, initial [PPO](/alignment/methods/ppo/)-based RLHF implementations incorporate KL with respect to the reference policy into the reward, while the original [GRPO](/alignment/methods/grpo/) formulation adds the KL penalty directly into the objective. The exact usage of the KL divergence differs depending on the exact domain.
+
+## KL divergence
+
+[KL divergence](/foundations/math/kl-divergence/) is a concept from information theory that measures how different a probability distribution is from some reference distribution. The KL divergence is not symmetric—the order of arguments matters. The KL divergence has the form shown below for discrete and continuous probability distributions.
+
+![KL divergence for continuous and discrete probability distribution](../../../../assets/alignment/image-5.png)
+<p class="fig-cap">KL divergence for continuous and discrete probability distribution</p>
+
+In the case of a continuous probability distribution, we can formulate the KL divergence as an expectation; see above. If this concept is not clear, read [this](https://www.probabilitycourse.com/chapter3/3_2_2_expectation.php).
+
+## Relation to LLMs
+
+**Relation to LLMs.** In the LLM domain, KL divergence is commonly used to compare two LLMs or policies. Typically, we will compare the policy that we are currently trying to train to a reference policy.
+
+![](../../../../assets/alignment/image-6.png)
+
+Specifically, we compute the KL divergence between the next token probability distributions output by these LLMs. To better understand this, let's consider a single position $t$ within a sequence. At this position, both LLMs predict a probability distribution over the full vocabulary of possible next tokens. We can then explicitly compute the KL divergence over these two probability distributions as shown below. Notably, this expression is just the discrete formulation for the KL divergence outlined above.
+
+![Explicitly computing KL divergence at a single position](../../../../assets/alignment/image-24.png)
+<p class="fig-cap">Explicitly computing KL divergence at a single position</p>
+
+Intuitively, KL divergence measures how much the current policy's distribution over possible next tokens has shifted relative to the reference policy at state $s_t$.
+To measure divergence across an entire completion, we can sum KL terms across token positions. More generally, the sequence-level KL is obtained by taking an expectation of these terms over states sampled from the current policy.
+
+<Checkpoint q="What does KL compare between two LLMs, and how do you get a sequence-level KL?">
+At each position $t$, the next-token distributions (over the full vocabulary) of the current and reference policies. Sum the per-position KL terms across the completion; more generally, take an expectation over states sampled from the current policy.
+</Checkpoint>
+
+## Estimating KL divergence in practice
+
+**Estimating KL divergence in practice.**
+Computing the exact KL divergence requires comparing the full vocabulary distributions produced by the current and reference policies at every token position. Given that we are often working with large vocabularies and long sequences with LLMs, retaining and handling the full token distribution would produce a significant increase in compute and memory overhead.
+
+In practice, RL algorithms often use cheaper Monte Carlo estimators of the KL divergence that only require the log probabilities of tokens sampled in the completion—we typically refer to this as a "sampled" estimate of the KL divergence.
+
+Because the KL divergence can be written as an expectation under the current policy, sampling actions from $\pi_\theta$, computing their log probability ratios, and averaging across samples yields a Monte Carlo estimate of the true KL divergence.
+
+<Callout variant="insight" title="Applied to KL:">
+$\mathrm{KL}(\pi \,\|\, \pi_{ref}) = \mathbb{E}_{y\sim\pi}[\log \pi(y) - \log \pi_{ref}(y)]$. The exact version sums over the whole vocabulary (100k+ tokens) at every position.
+- **Sampled version:** at each position, the policy already **generated one token** $y_t$. That token *is* the sample, so $\mathrm{KL}_t \approx \log \pi(y_t) - \log \pi_{ref}(y_t)$. It needs only 2 numbers, both already computed.
+- **One sample per position, not top-k.** Top-k is chosen on purpose rather than at random, so it skips rare tokens and is **biased**.
+- **Where the averaging happens:** the KL estimates are **summed over the completion's positions** and **averaged over the batch**. Thousands of single-token estimates make the total accurate.
+
+**Example (3 tokens):** $\pi = [0.7, 0.2, 0.1]$, $\pi_{ref} = [0.5, 0.3, 0.2]$ → exact KL = **0.085**. If token A is sampled, the estimate is +0.34; if token B, it is −0.41. Each estimate alone is noisy (and can even be negative), but weighted by how often each token is sampled, they average to exactly 0.085. That is what **unbiased** means.
+</Callout>
+
+![K1 KL](../../../../assets/alignment/image-25.png)
+<p class="fig-cap">K1 KL</p>
+
+A simple and commonly-used estimator of the KL divergence is the $k_1$ estimator; see above. Again, this estimator only considers the probability of the token sampled by the policy $a_t$, rather than the full vocabulary distribution. In expectation over actions sampled from the current policy, this quantity is equal to the KL divergence. Therefore, the $k_1$ estimator provides an unbiased Monte Carlo estimate of the true KL divergence, but the variance of this estimate can be high. For example, $k_1$ can be negative in value, which is not true of the actual KL divergence. A commonly used alternative is the $k_3$ estimator; see below.
+
+![K3 KL](../../../../assets/alignment/image-26.png)
+<p class="fig-cap">K3 KL</p>
+
+This estimator again only considers the probability of the token actually sampled from the current policy in the completion, rather than the full distribution over the vocabulary. The $k_3$ estimator matches the KL divergence in expectation, is non-negative for every sampled token, and typically provides a lower-variance estimate relative to $k_1$. For this reason, the $k_3$ estimator is an attractive choice for RL training. We will see both of these estimators used in this overview.
+
+As mentioned before, these per-token KL estimates can be incorporated into the reward or as a penalty into the RL objective function and aggregated across the entire completion or sequence.
+
+![Aggregrating per-token KL estimates across a sequence](../../../../assets/alignment/image-27.png)
+<p class="fig-cap">Aggregrating per-token KL estimates across a sequence</p>
+
+<Checkpoint q="k1 vs k3: what does each need, and how do they differ?">
+Both need only the log probabilities of the sampled token under the current and reference policies. $k_1 = \log\pi - \log\pi_{ref}$ is unbiased but high variance and can be negative. $k_3$ matches the KL in expectation, is non-negative for every sampled token and typically has lower variance.
+</Checkpoint>

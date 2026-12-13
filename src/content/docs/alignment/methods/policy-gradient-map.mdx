@@ -1,0 +1,522 @@
+---
+title: 'Policy Gradient Map: VPG → PPO → GRPO'
+description: 'One revision map of the policy-gradient chain: shared foundations, then VPG, REINFORCE, RLOO, actor-critic, TRPO, PPO, GAE and GRPO under the same sub-headings, quick-recall interview questions and a problem → fix → new problem summary table.'
+tags: [alignment, rl, policy-gradient, revision, interview, methods]
+format: learn
+sidebar:
+  order: 7
+level: advanced
+prerequisites: [alignment/methods/vanilla-policy-gradient, alignment/methods/reinforce-and-rloo, alignment/methods/ppo, alignment/methods/gae, alignment/methods/grpo]
+related: [alignment/foundations/rl-fundamentals, alignment/foundations/kl-divergence]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: The spine
+    tex: '\nabla_\theta J=\mathbb{E}\Big[\sum_t\nabla_\theta\log\pi_\theta(a_t\mid s_t)\cdot\psi_t\Big]'
+    symbols:
+      - { s: '\psi_t', m: 'how much, and which way: R(τ), R − b, G_t − V, clipped r_t·A_t, group-normalized A_i' }
+recall:
+  answer: |
+    Every algorithm is the general policy gradient with three choices: **what ψ_t is** (noise and credit assignment), **how far one update can move** (stability), and **how drift from π_ref is controlled** (KL).
+
+    **The chain:** VPG uses R(τ): high variance, no step limit. REINFORCE subtracts a batch baseline. RLOO makes the baseline per prompt (leave-one-out). Actor-critic uses G_t − V(s_t) for per-token credit but has no step limit. TRPO adds a surrogate with a hard KL constraint (second-order). PPO replaces the constraint with clipping, single loss, Adam; its critic is expensive. GAE chooses ψ_t between TD and MC with λ. GRPO drops the critic with a group mean/std baseline and PPO clipping, KL (k3) in the loss; its issues lead to DAPO, Dr. GRPO, GSPO and CISPO.
+
+    **Memory:** VPG/REINFORCE/RLOO/GRPO keep 3 models (1 trained); actor-critic/TRPO/PPO keep 4 (2 trained).
+  chains:
+    - claim: 'A baseline does not bias the gradient.'
+      because: 'E[∇log π · b] = 0 when b does not depend on the action; it only lowers variance.'
+    - claim: 'PPO needs π_old and the ratio, REINFORCE does not.'
+      because: 'PPO reuses one batch for several updates (stale data); REINFORCE does one update per batch.'
+    - claim: 'The KL in the reward is detached.'
+      because: 'The reward must be a constant in the loss; gradients flow only through log π.'
+  numbers:
+    - { value: '64 × 8 = 512', meaning: 'completions per rollout in the vocabulary example (4 minibatches of 128, 2 epochs = 8 steps)' }
+    - { value: 'λ ≈ 0.95–1, γ = 1', meaning: 'typical GAE settings in LLM PPO' }
+  traps:
+    - 'The loss value has no meaning on its own: watch the reward, not the loss.'
+    - 'A PPO epoch is one pass over the same batch, not a dataset epoch.'
+    - 'KL(π_old‖π_θ) is TRPO''s per-update limit, not the KL to π_ref.'
+  redraw: 'The §11 summary table: method → ψ_t → fixes → new problem → granularity → trained → step limit → KL to π_ref.'
+practice:
+  recall:
+    - q: 'Why does subtracting a baseline not bias the gradient?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** E[∇log π · b] = 0 when b doesn't depend on the action. It only lowers variance.
+    - q: 'Why does RLOO leave one out?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** Including the sample's own reward would make the baseline depend on that sample, which biases the gradient.
+    - q: 'Critic vs reward model?'
+      type: compare
+      level: 1
+      a: |
+        **Answer.** The RM scores finished answers and is frozen. The critic predicts this policy's future score at every token and is retrained every iteration.
+    - q: 'Why does PPO need π_old and the ratio, but REINFORCE doesn''t?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** PPO reuses one batch for several updates, so the data becomes stale. REINFORCE does one update per batch (strictly on-policy).
+    - q: 'Why clip instead of TRPO''s KL constraint?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** Clipping is first-order, a single loss, and works with Adam. The constraint needs second-order math.
+    - q: 'What happens to the gradient of a clipped token?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** It becomes 0. The token stops being pushed in that direction for this batch.
+    - q: 'Why the min in PPO''s objective?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** Pessimistic: it removes the incentive to over-improve, but changes that make the objective worse still count fully.
+    - q: 'What does λ control in GAE?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Bias vs variance: λ = 0 is TD (trust the critic), λ = 1 is MC (trust the outcome).
+  grill:
+    - q: 'KL to π_ref vs KL to π_old?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** π_ref stops drift from the SFT model over the whole run (a penalty). π_old limits each single update (TRPO's constraint; PPO's clipping does this job).
+    - q: 'Why is the KL detached when it''s put in the reward?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** The reward must be a constant in the loss. Gradients flow only through log π.
+    - q: 'Why is PPO memory-heavy?'
+      type: why
+      level: 1
+      a: |
+        **Answer.** 4 models (policy, critic, reference, RM), 2 of them trained.
+    - q: 'Token level vs completion level: when?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** Completion level (bandit) with an outcome reward and no critic. Token level (MDP) with a critic, process rewards, or per-token KL.
+    - q: 'How does GRPO get a baseline without a critic?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** It samples G answers per prompt and uses the group mean (÷ std) as the baseline.
+    - q: 'What''s wrong with GRPO''s std and ÷|o_i|? (Dr. GRPO)'
+      type: trap
+      level: 3
+      a: |
+        **Answer.** The std over-weights easy and hard prompts. ÷|o_i| penalizes long wrong answers less per token, so answers get longer. Fix: drop the std and divide by a constant.
+    - q: 'What happens when every answer in a group gets the same reward?'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** A = 0 for all of them, so the group adds no gradient (DAPO refills the batch with other prompts).
+  explain:
+    prompt: Walk through the policy-gradient chain from VPG to GRPO in under a minute.
+    script: |
+      Every method is the same policy gradient, grad log pi times a score psi, and differs in what psi is, how far one update can move, and how drift from the reference is controlled. VPG uses the whole return: unbiased but noisy, with no step limit. REINFORCE subtracts an average baseline, and RLOO makes that baseline per prompt by leaving each sample out. Actor-critic uses return minus a learned value for per-token credit. TRPO adds a surrogate objective with a hard KL limit on each step, which needs second-order math, so PPO replaces it with ratio clipping in a single loss, and uses GAE to balance bias and variance in the advantage. The critic is expensive, so GRPO drops it and uses the group's mean and standard deviation as the baseline, keeping PPO's clipping and moving the KL into the loss. Its biases led to Dr. GRPO, DAPO, GSPO and CISPO.
+references:
+  - title: 'Cameron R. Wolfe: Reinforcement Learning for LLMs'
+    url: https://cameronrwolfe.substack.com/p/llm-rl
+  - title: 'Cameron R. Wolfe: PPO for LLMs'
+    url: https://cameronrwolfe.substack.com/p/ppo-llm
+  - title: 'Nathan Lambert, RLHF book: Policy Gradients'
+    url: https://rlhfbook.com/c/06-policy-gradients
+changelog: []
+---
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+## 0. How to use this page
+- Read top to bottom: **each section fixes the problem left by the previous one**.
+- Every algorithm uses the same sub-headings, so the same question is always in the same place.
+- **Revision:** cover the table in §11 and explain the chain aloud. Wherever you get stuck, open the linked file.
+- Detailed notes: [VPG](/alignment/methods/vanilla-policy-gradient/) · [REINFORCE / RLOO](/alignment/methods/reinforce-and-rloo/) · [PPO / TRPO](/alignment/methods/ppo/) · [GAE](/alignment/methods/gae/) · [GRPO](/alignment/methods/grpo/) · [KL](/alignment/foundations/kl-divergence/) · [RL basics](/alignment/foundations/rl-fundamentals/) · [RL for LLMs](/alignment/foundations/rl-for-llms/)
+
+---
+
+## 1. Shared foundations
+
+### 1.1 The spine: the general policy gradient
+$$\nabla_\theta J = \mathbb{E}\Big[\sum_t \nabla_\theta \log \pi_\theta(a_t \mid s_t)\cdot \psi_t\Big]$$
+- $\nabla\log\pi$ = **which direction** makes token $a_t$ more likely. $\psi_t$ = **how much, and which way** (+ makes it more likely, − less likely).
+- Every algorithm makes three choices:
+  1. **What is ψ_t?** (noise and credit assignment)
+  2. **How far can one update move?** (stability)
+  3. **How is drift from π_ref controlled?** (KL penalty)
+
+### 1.2 Loss vs gradient
+- Code never writes ∇. It writes **loss = −(log π · ψ.detach()).mean()**, and `loss.backward()` adds the ∇.
+- The minus sign is there because optimizers minimize. **Detach ψ** so only log π is differentiated.
+- **The loss value has no meaning on its own**: watch the reward, not the loss.
+
+### 1.3 Token level vs completion level (MDP vs bandit)
+- **MDP:** each token is an action, with its own ψ_t. **Bandit:** the whole completion is one action, with one ψ for all tokens.
+- **The same forward pass gives both:** $\log \pi(y \mid x) = \sum_t \log \pi(y_t \mid x, y_{<t})$. Only how the advantage is assigned differs.
+- **When each is used:**
+  - Bandit: outcome reward and no critic (REINFORCE, RLOO, GRPO).
+  - MDP: a critic, process rewards, or per-token KL in the reward (PPO).
+
+### 1.4 The three policies
+| Policy | What it is | Changes? | Used for |
+|---|---|---|---|
+| π_ref | The SFT model from before RL | Frozen | KL penalty: don't drift overall |
+| π_old | A snapshot that generated the batch (its log probs are stored) | Every batch | Ratio π_θ/π_old, trust region |
+| π_θ | The model being trained | Every step | — |
+
+### 1.5 KL to π_ref
+- **In the reward:** per-token −β·KL, computed once at rollout and detached (REINFORCE, PPO). **In the loss:** +β·KL as a term in the loss (GRPO).
+- **Sampled estimate:** use only the generated token. k1 = log π − log π_ref is unbiased but noisy, and can be negative. k3 = r − 1 − log r, with r = π_ref/π, is ≥ 0 and less noisy.
+- **Don't confuse it with KL(π_old‖π_θ):** that one is TRPO's per-update limit.
+
+### 1.6 Models in memory
+| Setup | Policy | Reference | Reward model | Critic | Total |
+|---|---|---|---|---|---|
+| VPG / REINFORCE / RLOO | train | frozen | frozen | — | 3 (1 trained) |
+| Actor-critic / TRPO / PPO | train | frozen | frozen | **train** | 4 (2 trained) |
+| GRPO | train | frozen | frozen | — | 3 (1 trained) |
+
+### 1.7 Training vocabulary: rollout, batch, step, epoch
+Example: 10,000 prompts · 64 prompts per batch · 8 answers per prompt · 4 minibatches · 2 PPO epochs.
+```
+ITERATION 1
+│
+├─ 1. ROLLOUT  (generate data; no training)
+│     Take 64 prompts → the model writes 8 answers each → 512 completions
+│     Score them (reward model), save π_old log probs, π_ref log probs
+│     ← PPO computes the KL here, once
+│
+├─ 2. UPDATE on those same 512 completions
+│     Split into 4 MINIBATCHES of 128
+│
+│     PPO epoch 1:  mb1 → step 1 | mb2 → step 2 | mb3 → step 3 | mb4 → step 4
+│     PPO epoch 2:  mb1 → step 5 | mb2 → step 6 | mb3 → step 7 | mb4 → step 8
+│                   ← GRPO recomputes the KL at each of these 8 steps
+│
+└─ 3. Throw the 512 completions away. π_old = the updated model.
+
+ITERATION 2 → the next 64 prompts → new rollout → 8 more steps ...
+```
+| Term | Meaning | In the example |
+|---|---|---|
+| **Rollout** | The current model generates answers and they're scored. Data collection, no learning. | 512 completions |
+| **Batch** | All the data from one rollout | 64 × 8 = 512 |
+| **Minibatch** | A slice of the batch for one update | 128 |
+| **Step** | One `optimizer.step()`: the moment the weights change | 8 per iteration |
+| **PPO epoch** | One full pass over the **same** batch | 2 (= 4 steps each) |
+| **Iteration** | Rollout + all its updates | One loop of the diagram |
+| **Dataset epoch** | One pass over **all** prompts (≠ PPO epoch) | 10,000 / 64 ≈ 156 iterations |
+
+- π_old is fixed for all 8 steps and refreshed at the next iteration. The ratio is 1 at step 1, then drifts, and that's where clipping acts.
+- **Analogy:** students write the exam (rollout). The teacher goes through the stack of answer sheets twice, a pile at a time, adjusting their teaching after each pile. Then a new exam is held.
+
+<Checkpoint q="What three choices does every policy-gradient algorithm make?">
+What $\psi_t$ is (noise and credit assignment); how far one update can move (stability); how drift from $\pi_{ref}$ is controlled (KL penalty).
+</Checkpoint>
+
+---
+
+## 2. VPG: Vanilla Policy Gradient
+
+### 2.1 Why it's needed
+We want to increase expected reward J(θ), but the sampling step isn't differentiable. The log-derivative trick turns ∇J into something we can compute from samples.
+
+### 2.2 Equation
+$$\nabla J = \mathbb{E}_{\tau\sim\pi_\theta}\Big[\sum_t \nabla \log \pi_\theta(a_t \mid s_t)\cdot R(\tau)\Big]$$
+The terms for d₀ and the transitions drop out of the gradient, because they don't depend on θ.
+
+### 2.3 Change from the general policy gradient
+ψ_t = **R(τ)**: the total return of the whole trajectory, for every token. A variant uses the **reward-to-go**, ψ_t = G_t, which counts only future rewards.
+
+### 2.4 Trainable vs frozen
+Policy: trained. Reward model or verifier: frozen.
+
+### 2.5 How to compute
+Generate → score → sum the token log probs → loss = −(seq_logp · R).mean() → backward → step.
+
+### 2.6 Granularity
+Defined at token level. With an outcome reward and ψ = R(τ) it's identical to the **bandit** form, which is how the implementation in the notes does it.
+
+### 2.7 Limitation → next
+The expectation has to be estimated from a few samples, so it's **high variance**. If all rewards are positive, every answer gets pushed up. And there's **no step limit**.
+
+---
+
+## 3. REINFORCE
+
+### 3.1 Why it's needed
+It's the practical **Monte Carlo** version of VPG: estimate the expectation from a batch, and add a **baseline** to cut variance.
+
+### 3.2 Equation
+$$\nabla J \approx \frac{1}{N}\sum_i \nabla \log \pi_\theta(y_i \mid x_i)\,\big(R_i - b\big)$$
+b = the batch average or a moving average of rewards.
+
+### 3.3 Change from the general policy gradient
+ψ = **R − b**. Any b that doesn't depend on the action leaves the gradient unbiased (E[∇log π · b] = 0) and lowers its variance.
+
+### 3.4 Trainable vs frozen
+Policy: trained. Reference and reward model: frozen. **No critic.**
+
+### 3.5 How to compute
+Generate (1 per prompt) → RM score → per-token k1 KL (detached), summed → R_KL = R − β·ΣKL → A = R_KL − mean → loss = −(seq_logp · A).mean().
+
+### 3.6 Granularity
+**Both versions exist.**
+- Bandit (common): one A per completion.
+- Token level: per-token rewards (KL at each token, outcome reward at the last token) → reward-to-go per token. Supports process rewards.
+
+### 3.7 Limitation → next
+One sample per prompt, and the baseline is shared across *different* prompts. An easy prompt and a hard prompt get the same "average", so the signal is still noisy.
+
+### 3.8 Extra
+- **The acronym:** Reward Increment = Non-negative factor (learning rate) × Offset Reinforcement (R − b) × Characteristic Eligibility (∇log π).
+- **Strictly on-policy:** one update per batch, so no importance ratio is needed.
+
+---
+
+## 4. RLOO: REINFORCE Leave-One-Out
+
+### 4.1 Why it's needed
+A baseline from *other* prompts doesn't fit *this* prompt (easy vs hard). We need a baseline **per prompt**.
+
+### 4.2 Equation
+$$b_i = \frac{1}{K-1}\sum_{j\ne i} R_j, \qquad A_i = R_i - b_i = \frac{K}{K-1}\big(R_i - \bar R\big)$$
+
+### 4.3 Change from the general policy gradient
+ψ = R_i − **the average of the other K−1 samples for the same prompt**. Leaving out its own reward keeps the baseline independent of the sample, so the gradient stays unbiased.
+
+### 4.4 Trainable vs frozen
+Same as REINFORCE: only the policy is trained. No critic.
+
+### 4.5 How to compute
+Generate K completions per prompt → score → R̄ per prompt → A_i = K/(K−1)·(R_i − R̄) → same loss as REINFORCE.
+
+### 4.6 Granularity
+**Completion level (bandit).** One A per completion, applied to all its tokens.
+
+### 4.7 Limitation → next
+Still **one score per completion**: it can't tell *which token* helped or hurt. It also needs K samples per prompt.
+
+### 4.8 Extra
+50–70% less memory than PPO and 2–3× faster, with competitive results. This shows that critic-free methods can work well.
+
+---
+
+## 5. Actor-critic: a learned baseline V(s_t)
+
+### 5.1 Why it's needed
+To get **per-token credit** and lower noise, use a better baseline: **V(s_t)**, the expected future reward from this exact prefix.
+
+### 5.2 Equation
+$$\psi_t = G_t - V_\phi(s_t) \approx A(s_t,a_t), \qquad L_V(\phi) = \tfrac{1}{T}\sum_t \big(V_\phi(s_t) - G_t\big)^2$$
+
+### 5.3 Change from the general policy gradient
+ψ_t = **an estimate of the advantage**. G_t is a sample of Q, and V is what we expected, so ψ_t is "better or worse than expected" **at each token**.
+
+### 5.4 Trainable vs frozen
+Policy (actor): trained. **Critic: trained**, and it must keep up as the policy changes. Reward model and reference: frozen.
+
+### 5.5 How to compute
+Rollout → critic predicts V at every token (one forward pass) → A_t = G_t − V(s_t) → update the actor with A_t → update the critic with MSE toward G_t.
+
+### 5.6 Granularity
+**Token level (MDP)**: the critic gives a value at every position.
+
+### 5.7 Limitation → next
+Better ψ, but **nothing limits step size**. One noisy batch can still make a large, harmful update.
+
+### 5.8 Extra
+- **Critic vs reward model:** they have the same architecture (LLM + scalar head), and the critic is often initialized from the RM. But the RM scores a *finished* answer and is frozen. The critic predicts *this policy's future score* at every token and is retrained every iteration.
+
+---
+
+## 6. TRPO: Trust Region Policy Optimization
+
+### 6.1 Why it's needed
+To stop harmful big updates, **only trust the update within a small region** around the policy that collected the data.
+
+### 6.2 Equation
+$$\max_\theta\; \mathbb{E}_{\pi_{old}}\Big[\sum_t r_t(\theta)\,A_t\Big] \quad \text{s.t.}\quad \mathbb{E}\big[\mathrm{KL}(\pi_{old}\,\|\,\pi_\theta)\big] \le \delta, \qquad r_t = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{old}(a_t \mid s_t)}$$
+
+### 6.3 Change from the general policy gradient
+- A **surrogate objective**: reuse the old batch, re-weighted by the ratio r_t, instead of generating new samples. Its gradient = r_t · A_t · ∇log π.
+- Plus a **hard KL constraint**. It sits *beside* the objective, not inside it.
+
+### 6.4 Trainable vs frozen
+Policy and critic: trained. π_old: a stored snapshot (its log probs).
+
+### 6.5 How to compute
+Gradient g → direction F⁻¹g (conjugate gradient with the KL's curvature) → step size from δ → **line search**: halve the step until KL ≤ δ and L improves; otherwise don't move.
+
+### 6.6 Granularity
+**Token level (MDP)**, as in classic RL. Rarely used for LLMs.
+
+### 6.7 Limitation → next
+**Second-order math** (Fisher-vector products, conjugate gradient) is complex and expensive at LLM scale, and it doesn't work with plain Adam.
+
+### 6.8 Extra
+- **Surrogate vs the RL objective:** L estimates the *gain* using old data. It's accurate near θ_old and wrong far away (the map vs the mountain).
+- **Constraint vs penalty:** a penalty (L − β·KL) lets a big step through if the gain is worth it. A constraint never allows one.
+
+---
+
+## 7. PPO: Proximal Policy Optimization
+
+### 7.1 Why it's needed
+Keep TRPO's "don't move too far", but make it **a single loss that plain Adam can optimize**.
+
+### 7.2 Equation
+$$L^{CLIP} = \mathbb{E}\Big[\min\big(r_t A_t,\; \mathrm{clip}(r_t, 1-\epsilon, 1+\epsilon)\,A_t\big)\Big], \qquad \text{loss} = -L^{CLIP} + c\cdot L_V$$
+
+### 7.3 Change from the general policy gradient
+- ψ_t = A_t from **GAE** (§8), scaled by the ratio r_t.
+- The KL constraint is replaced by **clipping**: once the ratio leaves [1−ε, 1+ε] in the helpful direction, the gradient for that token becomes 0.
+
+### 7.4 Trainable vs frozen
+Policy and critic: trained. Reference and reward model: frozen. π_old: stored log probs. **4 models in memory.**
+
+### 7.5 How to compute
+1. Rollout with π_old (no grad): generate, RM score, store the old log probs, the ref log probs, and the critic values.
+2. Per-token reward = −β·KL_t; add the RM score at the last token.
+3. GAE → A_t; returns = A_t + V(s_t).
+4. For 2–4 epochs: forward pass with π_θ → ratio → clipped loss + critic MSE → step.
+5. Refresh π_old; repeat.
+
+### 7.6 Granularity
+**Token level (MDP).** This is the standard for RLHF-style PPO, with the critic and GAE.
+
+### 7.7 Limitation → next
+**The critic is expensive**: a second large trained model (memory, compute), and its values are hard to learn from partial answers. → GRPO removes the critic (§9).
+
+### 7.8 Extra
+- **The 4 clipping cases:**
+  - A > 0 and r > 1+ε → clipped, gradient 0 (don't push a good token further).
+  - A < 0 and r < 1−ε → clipped, gradient 0 (don't push a bad token further down).
+  - Otherwise → a normal update.
+- **min = pessimistic:** clipping only removes the incentive to improve *too much*. Changes that make the objective worse still count fully.
+- **Nearly on-policy:** each batch is reused for 2–4 epochs, so the ratio corrects for slightly stale data.
+- **Step 1 of each batch:** ratio = 1, and the update is a plain policy-gradient step.
+- **Loss aggregation:** how token losses are averaged (per sequence, then per batch, vs over all tokens) changes how long answers are weighted.
+
+---
+
+## 8. GAE: Generalized Advantage Estimation (how PPO computes ψ_t)
+
+### 8.1 Why it's needed
+- **MC** (A = G_t − V): uses the real outcome. Low bias, but **noisy**: the luck of all later tokens.
+- **TD** (one step, then trust the critic): **low noise**, but **biased** if the critic is wrong.
+- GAE lets you choose a point in between.
+
+### 8.2 Equations
+$$\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t), \qquad A_t^{GAE} = \sum_{l\ge0} (\gamma\lambda)^l\, \delta_{t+l}$$
+The N-step estimators sit between TD (N = 1) and MC (N = T). GAE is a λ-weighted average of all of them.
+
+### 8.3 What λ controls
+- λ = 0 → TD (trust the critic: low noise, more bias).
+- λ = 1 → MC (trust the outcome: unbiased, noisy).
+- In LLM PPO, typically λ ≈ 0.95–1 and γ = 1.
+
+### 8.4 How to compute
+Go **backwards** through the sequence: **$A_t = \delta_t + \gamma\lambda \cdot A_{t+1}$** (the `lastgaelam` loop in the notes).
+
+### 8.5 With an outcome reward
+r_t = 0 except at the last token, so δ_t = **the change in V** ($\gamma V(s_{t+1}) - V(s_t)$). Only the last δ contains the real reward.
+
+### 8.6 Worked example (340 + **78**, final reward 0, γ = 1; V: 0.75 → 0.85 → 0.92 → 0.10)
+| Step | δ_t | λ = 0 | λ = 0.5 | λ = 1 |
+|---|---|---|---|---|
+| "17×20 + 17×4" | +0.10 | +0.10 | −0.08 | −0.75 |
+| "= 340 + 68…" | +0.07 | +0.07 | −0.37 | −0.85 |
+| "**78**" ❌ | −0.82 | −0.82 | −0.87 | −0.92 |
+| end (reward 0) | −0.10 | −0.10 | −0.10 | −0.10 |
+
+λ = 0 blames only "78". λ = 1 blames every token. In between, the blame **fades with distance** from the mistake.
+**Analogy:** λ = how much you trust the coach's running prediction (the critic) vs waiting for the examiner's final mark (the reward).
+
+---
+
+## 9. GRPO: Group Relative Policy Optimization
+
+### 9.1 Why it's needed
+PPO's critic is a second large model that has to be trained. It costs memory and compute, and it's hard to learn values from partial answers. GRPO **drops the critic**. For each prompt it samples a **group** of G completions and uses the group's average reward as the baseline.
+
+### 9.2 Equation
+$$A_i = \frac{r_i - \mathrm{mean}(r_1..r_G)}{\mathrm{std}(r_1..r_G)}$$
+$$\text{loss} = -\frac{1}{G}\sum_i \frac{1}{|o_i|}\sum_t \Big[\min\big(r_{i,t} A_i,\; \mathrm{clip}(r_{i,t}, 1-\epsilon, 1+\epsilon)\,A_i\big) - \beta\,\mathrm{KL}_{k3}\Big]$$
+$r_{i,t} = \pi_\theta / \pi_{old}$ for token t of completion i.
+
+### 9.3 Change from the general policy gradient
+- ψ_t = **A_i**, the **same for every token** in completion i, scaled by the ratio and clipped as in PPO.
+- The baseline is **the group mean** (as in RLOO), not V(s_t). It's also **divided by the group std**.
+- The KL to π_ref moves **out of the reward and into the loss** (k3), and it's recomputed at every step with gradient flowing through it.
+
+### 9.4 Trainable vs frozen
+Policy: trained. Reference and reward model: frozen. π_old: stored log probs. **No critic, so 3 models in memory (1 trained).**
+
+### 9.5 How to compute
+1. Rollout (no grad): G completions per prompt → reward for each → store the π_old and π_ref log probs.
+2. Reshape the rewards to (B, G) → A = (r − mean) / (std + 1e-8) → copy A to every token.
+3. For 2–4 epochs: forward pass with π_θ → ratio → clipped loss + β·k3 KL → average over each response's tokens, then over the batch → step.
+4. Refresh π_old; repeat.
+
+### 9.6 Granularity
+**A mix.** The advantage is at the **completion level** (bandit), but the loss is at the **token level** (per-token ratio, clipping and KL).
+- **Process-reward version:** normalize *all* step rewards in the group together, then each token gets the **reward-to-go** (the sum of r̃ over its own step and later steps). This gives per-step credit without a critic.
+
+### 9.7 Limitation → next
+- **Needs G samples per prompt** (more generation cost).
+- **A group with all-equal rewards** (all correct or all wrong) has A = 0, so it gives no learning signal. → DAPO's dynamic sampling.
+- **The std division** over-weights prompts that are too easy or too hard. **÷|o_i|** makes long wrong answers cheap, so answers get longer. → **Dr. GRPO**.
+- **Per-token ratios are noisy** on long sequences and MoE models. → GSPO (a sequence-level ratio).
+- **Clipping kills rare exploratory tokens** (entropy collapse). → DAPO's clip-higher, CISPO.
+
+### 9.8 Extra
+- **RLOO vs GRPO vs Dr. GRPO:**
+  - RLOO: A = K/(K−1)·(r_i − r̄). Plain REINFORCE loss, KL in the reward.
+  - GRPO: (r_i − r̄)/std, with PPO clipping.
+  - Dr. GRPO: r_i − r̄, the sum of token losses ÷ a constant.
+  - Dr. GRPO = RLOO's advantage up to a constant scale.
+- **Including its own reward in the mean is not a bias** here: r_i − r̄ = (K−1)/K × the leave-one-out advantage, which is just a scale factor.
+- **Std example:** with 4 of 8 correct, a correct answer gets ×2 (+0.50 → +1.00). With 1 of 8 correct, it gets ×3 (+0.875 → +2.65).
+- Detailed notes: [grpo.md](/alignment/methods/grpo/).
+
+<Checkpoint q="Trace ψ_t from VPG to GRPO in one line each.">
+VPG: $R(\tau)$. REINFORCE: $R - b$ (batch average). RLOO: $R_i$ − average of the other K−1. Actor-critic: $G_t - V(s_t)$. TRPO: $r_t \cdot A_t$ with a KL constraint. PPO: clipped $r_t \cdot A_t$ with GAE. GRPO: clipped $r_{i,t} \cdot (r_i - \text{mean})/\text{std}$.
+</Checkpoint>
+
+---
+
+## 10. Quick-recall interview questions
+1. **Why does subtracting a baseline not bias the gradient?** → E[∇log π · b] = 0 when b doesn't depend on the action. It only lowers variance.
+2. **Why does RLOO leave one out?** → Including the sample's own reward would make the baseline depend on that sample, which biases the gradient.
+3. **Critic vs reward model?** → The RM scores finished answers and is frozen. The critic predicts this policy's future score at every token and is retrained every iteration.
+4. **Why does PPO need π_old and the ratio, but REINFORCE doesn't?** → PPO reuses one batch for several updates, so the data becomes stale. REINFORCE does one update per batch (strictly on-policy).
+5. **Why clip instead of TRPO's KL constraint?** → Clipping is first-order, a single loss, and works with Adam. The constraint needs second-order math.
+6. **What happens to the gradient of a clipped token?** → It becomes 0. The token stops being pushed in that direction for this batch.
+7. **Why the min in PPO's objective?** → Pessimistic: it removes the incentive to over-improve, but changes that make the objective worse still count fully.
+8. **What does λ control in GAE?** → Bias vs variance: λ = 0 is TD (trust the critic), λ = 1 is MC (trust the outcome).
+9. **KL to π_ref vs KL to π_old?** → π_ref stops drift from the SFT model over the whole run (a penalty). π_old limits each single update (TRPO's constraint; PPO's clipping does this job).
+10. **Why is the KL detached when it's put in the reward?** → The reward must be a constant in the loss. Gradients flow only through log π.
+11. **Why is PPO memory-heavy?** → 4 models (policy, critic, reference, RM), 2 of them trained.
+12. **Token level vs completion level: when?** → Completion level (bandit) with an outcome reward and no critic. Token level (MDP) with a critic, process rewards, or per-token KL.
+13. **How does GRPO get a baseline without a critic?** → It samples G answers per prompt and uses the group mean (÷ std) as the baseline.
+14. **What's wrong with GRPO's std and ÷|o_i|? (Dr. GRPO)** → The std over-weights easy and hard prompts. ÷|o_i| penalizes long wrong answers less per token, so answers get longer. Fix: drop the std and divide by a constant.
+15. **What happens when every answer in a group gets the same reward?** → A = 0 for all of them, so the group adds no gradient (DAPO refills the batch with other prompts).
+
+---
+
+## 11. Summary table: problem → fix → new problem
+| # | Method | ψ_t | Fixes | New problem | Granularity | Trained | Step limit | KL to π_ref |
+|---|---|---|---|---|---|---|---|---|
+| 1 | VPG | R(τ) | The basic idea: a gradient from samples | High variance; no step limit | Token (≡ bandit with an outcome reward) | Policy | None | — |
+| 2 | REINFORCE | R − batch average | Removes the offset | One noisy sample; the baseline mixes prompts | Both (bandit common) | Policy | None (1 update per batch) | In the reward (k1) |
+| 3 | RLOO | R − average of the other K−1 | A per-prompt baseline | One score per completion | Completion (bandit) | Policy | None | In the reward |
+| 4 | Actor-critic | G_t − V(s_t) | Per-token credit, lower noise | Steps can be too big | Token (MDP) | Policy + critic | None | In the reward |
+| 5 | TRPO | r_t · A_t | Safe step size | Second-order math; complex | Token (MDP) | Policy + critic | KL(π_old‖π_θ) ≤ δ | — (classic RL) |
+| 6 | PPO | clip(r_t) · A_t (GAE) | The same safety with simple code | Critic cost (memory, compute) | Token (MDP) | Policy + critic | Clip ratio to [1−ε, 1+ε] | In the reward (per token) |
+| 7 | GAE | $\sum(\gamma\lambda)^l \delta_{t+l}$ | Controls noise vs bias in A_t | — (part of PPO) | Token | (uses the critic) | — | — |
+| 8 | GRPO | clip(r_t) · (r_i − mean)/std | Drops the critic: the group mean is the baseline | Needs G samples; std and length biases (→ Dr. GRPO) | Completion-level A, token-level loss | Policy | Clip ratio (as in PPO) | In the loss (k3), recomputed each step |

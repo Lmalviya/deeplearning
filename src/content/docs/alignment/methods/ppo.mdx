@@ -1,0 +1,561 @@
+---
+title: 'Proximal Policy Optimization (PPO)'
+description: 'From REINFORCE''s variance to the actor-critic framework, TRPO''s surrogate objective and KL trust region (with a numpy toy), and PPO''s clipped objective: its four cases, the old vs reference policy, and a full token-level PyTorch implementation with a critic and the KL in the reward.'
+tags: [alignment, rlhf, ppo, trpo, actor-critic, critic, methods]
+format: learn
+sidebar:
+  order: 3
+level: advanced
+prerequisites: [alignment/methods/reinforce-and-rloo, alignment/foundations/kl-divergence]
+related: [alignment/methods/gae, alignment/methods/grpo, alignment/methods/policy-gradient-map]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: TRPO surrogate objective with a trust region
+    tex: '\max_\theta\ \mathbb{E}_{\pi_{old}}\Big[\frac{\pi_\theta(a_t\mid s_t)}{\pi_{old}(a_t\mid s_t)}A_t\Big]\ \ \text{s.t.}\ \ \mathbb{E}\big[\mathrm{KL}(\pi_{old}\,\|\,\pi_\theta)\big]\le\delta'
+    symbols:
+      - { s: 'r_t(\theta)', m: 'policy (importance) ratio π_θ / π_old' }
+      - { s: '\delta', m: 'trust-region threshold' }
+  - label: PPO clipped surrogate objective
+    tex: 'L^{CLIP}=\mathbb{E}\Big[\min\big(r_t(\theta)A_t,\ \mathrm{clip}(r_t(\theta),1-\epsilon,1+\epsilon)A_t\big)\Big]'
+    symbols:
+      - { s: '\epsilon', m: 'clip range (0.2 in the code)' }
+  - label: Critic loss
+    tex: 'L_V(\phi)=\frac{1}{T}\sum_t\big(V_\phi(s_t)-G_t\big)^2'
+    symbols:
+      - { s: 'G_t', m: 'observed return: the regression target' }
+recall:
+  answer: |
+    REINFORCE's Monte Carlo estimate is high variance: G_t comes from one random run. A better baseline is V(s_t), giving A = G_t − V(s_t). The **actor-critic** framework trains the policy (actor) and a value model (critic: LLM + scalar head) together; the critic is on-policy, retrained every iteration with MSE toward the returns, while the reward model is frozen.
+
+    **TRPO** maximizes a surrogate objective, the importance-ratio-weighted advantage estimated from the old batch, subject to a hard KL(π_old‖π_θ) ≤ δ constraint. The surrogate's gradient equals the true objective's at θ_old and is only trustworthy nearby. TRPO applies the KL when choosing the step (natural-gradient direction, line search), which is second-order and hard to optimize.
+
+    **PPO** drops the constraint and clips the ratio into [1 − ε, 1 + ε], taking the min of clipped and unclipped terms: a pessimistic bound that removes the incentive to move the ratio far from 1 when that would improve the objective. It reuses each batch for 2–4 updates (nearly on-policy). Three policies: π_ref (frozen, KL penalty, usually in the reward), π_old (refreshed each rollout, ratio), π_θ (trained). Four models in memory, two trained.
+  chains:
+    - claim: 'The critic must be retrained every iteration.'
+      because: 'The value function depends on the current policy parameters (it is on-policy by definition).'
+    - claim: 'PPO''s objective is a pessimistic bound.'
+      because: 'It takes the min of clipped and unclipped terms, so the ratio change is ignored only when it would improve the objective.'
+    - claim: 'The first update on a batch is a normal policy-gradient step.'
+      because: 'At step 1 the ratio is 1, so its gradient is just ∇ log π.'
+  numbers:
+    - { value: 'ε = 0.2', meaning: 'clip range in the code' }
+    - { value: '2–4', meaning: 'gradient updates per batch for LLMs' }
+    - { value: '4 (2 trained)', meaning: 'models in PPO: policy, reference, critic, reward model' }
+  traps:
+    - 'PPO''s "remove the KL constraint" is TRPO''s KL to π_old, not the RLHF KL penalty to π_ref, which stays.'
+    - 'The value of the surrogate L is not the reward; it is an estimated gain over π_old (0 at θ_old).'
+    - 'A clipped token gets zero gradient for that batch.'
+  redraw: 'The four PPO clipping cases (A > 0 / A < 0 × ratio inside or outside the clip range) and the actor-critic update loop.'
+practice:
+  recall:
+    - q: 'Why is REINFORCE unstable?'
+      type: why
+      level: 1
+      a: |
+        **Answer.** G_t comes from one random run, so the gradient estimate changes a lot from batch to batch (high variance). The baseline fixes the offset, not the luck. One unlucky batch can make a big wrong update.
+    - q: 'Critic vs reward model during PPO training?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** The reward model is frozen. The critic is retrained every iteration by MSE between V(s_t) and the observed return G_t, because V depends on the current policy.
+    - q: 'RL objective vs surrogate objective?'
+      type: compare
+      level: 2
+      a: |
+        **J(θ):** what reward the new policy gets; measuring it needs new completions from θ.
+        **L(θ):** the estimated gain of θ using only the old batch, re-weighted by π_θ/π_old. At θ_old, ∇L = ∇J; far away L becomes wrong, hence the trust region.
+    - q: 'π_ref vs π_old vs π_θ?'
+      type: compare
+      level: 1
+      a: |
+        **π_ref:** SFT model, frozen for the run, used for the KL penalty. **π_old:** snapshot that generated the batch (its log probs stored), replaced every iteration, used in the ratio. **π_θ:** the policy being updated every step.
+    - q: 'State PPO''s four clipping cases.'
+      type: concept
+      level: 2
+      a: |
+        A > 0, r ≤ 1+ε: normal update. A > 0, r > 1+ε: clipped, zero gradient. A < 0, r ≥ 1−ε: normal update. A < 0, r < 1−ε: clipped, zero gradient.
+    - q: 'Where does the KL in TRPO live?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** Not inside L(θ): it is a separate constraint applied when choosing the step: plan the step to about δ, then line search, halving until KL ≤ δ and L improves; otherwise θ stays at θ_old.
+  grill:
+    - q: 'Constraint vs penalty: what is the difference?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** A penalty (L − β·KL) lets a big step through if the gain is worth it. A constraint is a hard pass/fail limit: a step beyond δ is never accepted.
+    - q: 'Why does PPO clip instead of using TRPO''s constraint?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** TRPO's constrained objective is hard to optimize (second-order). Clipping keeps the goal of preventing excessively large updates inside a single loss that standard gradient ascent (Adam) can optimize.
+    - q: 'Why does the PPO implementation work with log probs and exponentiate them for the ratio?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** It is a numerical stability trick: ratio = exp(logp_new − logp_old).
+    - q: 'In the PPO code, when is the KL penalty computed and does it change across the PPO epochs?'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** Once, when the rollouts are sampled (with the old log probs), subtracted from the per-token reward, and fixed across the multiple policy updates on that batch.
+  explain:
+    prompt: Explain PPO in under a minute.
+    script: |
+      REINFORCE is noisy because each return comes from one random run. PPO is an actor-critic method: alongside the policy it trains a critic that predicts the expected return at every token, and uses return minus value as a per-token advantage. To reuse each expensive batch for several updates, it optimizes a surrogate objective that weights each token's advantage by the ratio of new to old probability.
+
+      TRPO kept that surrogate safe with a hard KL constraint, which needs second-order math. PPO instead clips the ratio to one plus or minus epsilon and takes the minimum with the unclipped term, so there is no incentive to move a token's probability too far in the direction that helps. For LLMs the KL to the reference model is usually subtracted from the per-token reward, the outcome reward sits on the last token, and four models are in memory: policy, critic, reference and reward model.
+references:
+  - title: 'Schulman et al. (2017). Proximal Policy Optimization Algorithms'
+    url: https://arxiv.org/abs/1707.06347
+  - title: 'Schulman et al. (2015). Trust Region Policy Optimization'
+    url: https://arxiv.org/abs/1502.05477
+  - title: 'Cameron R. Wolfe: PPO for LLMs'
+    url: https://cameronrwolfe.substack.com/p/ppo-llm
+changelog: []
+---
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+From [REINFORCE](/alignment/methods/reinforce-and-rloo/), we learned that the variance of the policy gradient can be reduced by subtracting a simple baseline—the average reward—from the sampled return. However, the Monte Carlo approach used to estimate the policy gradient in REINFORCE, despite being simple and practical, can cause training instability due to high variance policy gradient estimates.
+
+<Callout variant="insight" title="Recall: why REINFORCE is unstable">
+- **Variance** = how much the gradient estimate changes from batch to batch. High variance means the model zig-zags.
+- **Source:** $G_t$ comes from **one random run**. The same good step can end with G = 1 or G = 0 depending on later unlucky tokens. (Tea stall: you judge "open early" from one rainy day.)
+- **Baseline fixes the offset, not the luck:** 6, 7, 9, 6 → −1, 0, +2, −1 are centred, but each value is still one noisy draw, and every token gets the same score.
+- **Result:** steps in partly random directions. One unlucky batch can make a big wrong update. The workarounds are more samples (expensive) or a tiny learning rate (slow).
+- **Fixes ahead:** a critic (a learned V instead of a single G) → [GAE](/alignment/methods/gae/) (balances noise against bias) → PPO clipping (limits how far one update can move the policy).
+</Callout>
+
+To further reduce variance, we can consider a more informative choice for the baseline: the value function $V(s_t)$. As we learned before, the [value function](/alignment/foundations/rl-fundamentals/#value-and-advantage-functions)—because it is action-agnostic—is a valid baseline that measures the expected return $G_t$ given a current state $s_t$. If we subtract this value function from the observed return, we are actually forming an estimate of the advantage function: $A(s_t, a_t) = G_t - V(s_t)$.
+
+## Actor-critic framework
+
+**Actor-critic framework.** Using an estimate of the advantage function as a learning signal provides one of the lowest-variance estimates of the policy gradient. Specifically, recall that $G_t$ provides a sampled estimate of $Q(s_t, a_t)$. If we can estimate the value function $V(s_t)$, then we can construct the advantage estimate as $G_t - V(s_t)$, but the value function is unknown.
+
+In REINFORCE, we avoided explicitly estimating the value function and instead used a lightweight, critic-free baseline to compute the policy gradient. However, this approach can lead to high variance. This problem naturally motivates the use of an actor-critic framework, where we simultaneously train both the policy—or actor—and a value model—or critic—during RL. The critic can then be used to obtain a lower-variance advantage estimate relative to a Monte Carlo approach.
+
+![High-level depiction of an actor-critic setup](../../../../assets/alignment/image-44.png)
+<p class="fig-cap">High-level depiction of an actor-critic setup</p>
+
+![PPO framework](../../../../assets/alignment/image-45.png)
+<p class="fig-cap">PPO framework</p>
+
+As discussed before, the critic is typically implemented using an LLM backbone with a scalar value head. This can be a separate model initialized from our policy or a value head that shares the policy's parameters. The critic predicts expected future returns at each token position within a sequence. Whereas [reward models](/alignment/rewards/reward-models/) are fixed during RL training, the value function is on-policy by definition. In other words, the value function depends upon the current parameters of our policy and, therefore, must be continually updated throughout training. The critic is usually trained with a regression loss (mean square error) between its predictions and observed rewards.
+
+<Callout variant="insight" title="Recall: how the critic is updated during training">
+```
+        ┌──────────── repeat every iteration ────────────┐
+        ▼                                                │
+ 1. Actor π_θ generates completions                      │
+        ▼                                                │
+ 2. Reward model scores them → rewards → returns G_t     │
+        ▼                                                │
+ 3. Critic V_φ predicts V(s_t) at every token            │
+        ▼                                                │
+ 4. Advantage A_t = G_t − V(s_t)                         │
+        ├──► update actor θ  (policy loss with A_t)      │
+        └──► update critic φ (MSE: (V(s_t) − G_t)²) ─────┘
+```
+**Critic loss:** $L_V(\phi) = \frac{1}{T} \sum_t (V_\phi(s_t) - G_t)^2$. The regression target is the observed return $G_t$.
+The reward model is **frozen**. The critic is **retrained every iteration**, because V depends on the current $\pi_\theta$.
+</Callout>
+
+<Checkpoint q="Why train a critic, and why must it be retrained every iteration while the reward model is frozen?">
+Subtracting $V(s_t)$ from the observed return gives a lower-variance advantage estimate $G_t - V(s_t)$ than a critic-free baseline. The value function is on-policy: it depends on the current policy parameters, so it is retrained (MSE toward $G_t$) every iteration. The reward model scores finished answers and stays fixed.
+</Checkpoint>
+
+## Trust Region Policy Optimization (TRPO)
+
+TRPO is an actor-critic method that is the predecessor to PPO and lays many of the foundations for how PPO works. Put simply, TRPO aims to create an algorithm that is data efficient and does not require too much hyperparameter tuning. To do this, authors in TRPO propose the constrained objective below that—under certain theoretical assumptions—can be shown to monotonically improve the policy. This objective enforces a trust region on the policy update that restricts how far the new policy can move from the old policy, thus avoiding destructive policy updates that destabilize training.
+
+![surrogate objective for TRPO](../../../../assets/alignment/image-46.png)
+<p class="fig-cap">surrogate objective for TRPO</p>
+
+Notably, the expression above is formulated as a loss function (or objective function), rather than as a direct policy gradient expression—this is called the surrogate objective in TRPO. This naming stems from the fact that the surrogate objective is different from the standard RL training objective. In RL, we aim to maximize expected cumulative reward. However, directly maximizing the "true" objective of RL can lead to training instability. Instead, TRPO formulates the surrogate objective to maximize in place of the true objective, which improves training stability by placing a strict constraint on the size of the policy update.
+
+<Callout variant="insight" title="Recall: RL objective vs surrogate objective">
+- **RL objective $J(\theta) = \mathbb{E}_{\tau\sim\pi_\theta}[R]$:** "what reward does the **new** policy get?" To measure it for a candidate θ, you must **generate new completions with θ**. That's too expensive to do for every candidate step.
+- **Surrogate $L(\theta) = \mathbb{E}_{\pi_{old}}[ (\pi_\theta/\pi_{old}) \cdot A ]$:** "how much **better** would θ be?", estimated using **only the old batch**. No new samples: it re-weights the old ones. Answers that θ makes more likely count more; answers it makes less likely count less.
+- **Why it works:** at $\theta = \theta_{old}$, **$\nabla L = \nabla J$**: same direction. Nearby, L is a good estimate of the improvement.
+- **Why it needs a limit:** far from $\theta_{old}$, the old data no longer represents what θ would generate, so L becomes wrong. Hence the trust region (KL ≤ δ).
+- **The value of L is not the reward.** It is an estimated *gain* over $\pi_{old}$ (0 at $\theta_{old}$).
+
+**Analogy:** J = the real mountain; to know your height at a new spot you must walk there. L = a map drawn from where you stand: accurate nearby, wrong far away. So you only trust it within a small radius.
+</Callout>
+
+![Policy ratio](../../../../assets/alignment/image-47.png)
+<p class="fig-cap">Policy ratio</p>
+
+There are a few new concepts that appear with the proposal of TRPO:
+
+1. The surrogate objective includes both our current policy θ and an "old" policy $\theta_{old}$. The old policy refers to the policy that was used to actually sample the rollouts, and these rollouts are then used to optimize the new candidate policy $\pi_\theta$.
+2. Action probabilities in the current policy are normalized by the probability of that action in the old policy—this forms the policy (or importance) ratio. The policy ratio, denoted as $r_t(\theta)$, is the centerpiece of the TRPO objective.
+3. There is a constraint placed on the objective to ensure that the expected [KL divergence](/alignment/foundations/kl-divergence/) between the new and old policies8 is less than a threshold δ. This is a hard constraint that ensures the policy update will not be too large.
+
+To understand the purpose of the policy ratio, we can compute the gradient of the TRPO objective; see below. A full derivation of the gradient is provided below for reference. As shown in the last step of the derivation, the TRPO policy gradient expression is composed of i) the same policy gradient structure we have seen before and ii) an importance ratio between the current and old policies.
+
+![Deriving the policy gradient from TRPO](../../../../assets/alignment/image-48.png)
+<p class="fig-cap">Deriving the policy gradient from TRPO</p>
+
+<Callout variant="insight" title="Recall: where is the KL in TRPO?">
+It is **not inside L(θ)**. It is a separate rule: *maximize L* **subject to** *KL(π_old‖π_θ) ≤ δ*. That's why the derivation above has no KL: ∇L only gives the **direction**.
+The KL is applied **when choosing the step**:
+1. **Plan the step:** move in the direction that improves L, as far as the KL is expected to allow (about δ).
+2. **Line search:** if KL > δ or L doesn't improve, **halve the step** and check again. If no step passes, θ stays at $\theta_{old}$. Nothing is recomputed; the next iteration simply uses a new batch.
+
+**Constraint ≠ penalty.** A penalty (L − β·KL) lets a big step through if the gain is worth it. A constraint is a **hard pass/fail limit**: a step beyond δ is never accepted.
+</Callout>
+
+The rollouts used in the TRPO objective are sampled from the old policy $\pi_{old}$, and our goal is to optimize the new candidate policy $\pi_\theta$. Notably, these policies may assign different probabilities to sampled actions. To account for differences in action probabilities between these policies, TRPO uses an importance ratio to reweight the sampled actions.
+
+<Callout variant="insight" title="Recall: old vs current vs reference policy (three different things)">
+| Policy | What it is | Changes? | Used for |
+|---|---|---|---|
+| **π_ref** | The SFT model from before RL | ❌ Frozen for the whole run | KL penalty: don't drift from the original model overall |
+| **π_old** | A snapshot at the start of this iteration; it generated the batch | ✅ Replaced every iteration | Ratio π_θ/π_old and the trust region: don't move too far in one update |
+| **π_θ** | The policy being updated right now | ✅ Every gradient step | The model being trained |
+
+**In the pipeline:** π_old is not a second model. Its log probabilities are **saved as numbers** during the rollout. Each gradient step runs a forward pass with the current θ, then computes ratio = exp(logp_new − logp_old). On step 1 the ratio is 1, so its gradient is just ∇log π: a normal policy-gradient step. Then the ratio grows as θ moves away from θ_old.
+**Recipe analogy:** π_ref = grandma's original recipe, π_old = yesterday's version (the one guests gave feedback on), π_θ = today's version that you're adjusting.
+</Callout>
+
+**TRPO code (toy LLM-style bandit, numpy only):** 3 prompts × 4 answers, a softmax policy, and a reward of 1 or 0. Each TRPO step: gradient g → Fisher-vector product → conjugate gradient (F⁻¹g) → step size from δ → line search until the real KL ≤ δ.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+S, A = 3, 4
+TRUE_R = np.array([[0.1, 0.9, 0.2, 0.0],    # prompt 0: answer 1 is best
+                   [0.5, 0.1, 0.8, 0.3],    # prompt 1: answer 2 is best
+                   [0.0, 0.2, 0.1, 0.7]])   # prompt 2: answer 3 is best
+
+def policy(theta):
+    z = theta - theta.max(1, keepdims=True)
+    p = np.exp(z)
+    return p / p.sum(1, keepdims=True)
+
+# ---- 1. Rollout with pi_old: sample G answers per prompt, score, compute advantages
+def rollout(theta, G=8):
+    p = policy(theta)
+    s = np.repeat(np.arange(S), G)
+    a = np.array([rng.choice(A, p=p[si]) for si in s])
+    r = rng.binomial(1, TRUE_R[s, a]).astype(float)
+    adv = r.copy()
+    for si in range(S):                       # per-prompt average as the baseline
+        m = s == si
+        adv[m] = r[m] - r[m].mean()
+    return s, a, adv
+
+# ---- 2. The objective and the constraint
+def surrogate(theta, theta_old, s, a, adv):
+    """L(theta) = mean[ pi_theta(a|s) / pi_old(a|s) * A ]"""
+    ratio = policy(theta)[s, a] / policy(theta_old)[s, a]
+    return (ratio * adv).mean()
+
+def kl(theta_old, theta, s):
+    """mean over sampled prompts of KL(pi_old || pi_theta)"""
+    po, pn = policy(theta_old)[s], policy(theta)[s]
+    return (po * (np.log(po) - np.log(pn))).sum(1).mean()
+
+# ---- 3. The pieces TRPO needs: gradient g and Fisher-vector product F v
+def grad_surrogate(theta, s, a, adv):
+    """g = mean[ grad log pi(a|s) * A ];  softmax: grad log pi = onehot(a) - p"""
+    p = policy(theta)
+    g = np.zeros_like(theta)
+    for si, ai, Ai in zip(s, a, adv):
+        e = -p[si].copy(); e[ai] += 1.0
+        g[si] += e * Ai
+    return g / len(s)
+
+def fisher_vp(theta, s, v, damping=1e-2):
+    """F v, where F = curvature of the KL.  Softmax: F_s v = p*v - p*(p.v)"""
+    p = policy(theta)
+    out = np.zeros_like(v)
+    for si in s:
+        ps, vs = p[si], v[si]
+        out[si] += ps * vs - ps * (ps @ vs)
+    return out / len(s) + damping * v
+
+def conjugate_gradient(Fvp, g, iters=10):
+    """Solve F x = g  ->  x ~ F^-1 g, using only F-vector products"""
+    x = np.zeros_like(g); r, d = g.copy(), g.copy(); rr = (r * r).sum()
+    for _ in range(iters):
+        Fd = Fvp(d)
+        alpha = rr / (d * Fd).sum()
+        x += alpha * d; r -= alpha * Fd
+        rr_new = (r * r).sum()
+        if rr_new < 1e-10: break
+        d = r + (rr_new / rr) * d; rr = rr_new
+    return x
+
+# ---- 4. One TRPO update
+def trpo_step(theta, s, a, adv, delta=0.01):
+    g = grad_surrogate(theta, s, a, adv)
+    if np.allclose(g, 0):                     # all answers got the same reward -> no signal
+        return theta, 0.0
+    Fvp = lambda v: fisher_vp(theta, s, v)
+    x = conjugate_gradient(Fvp, g)            # direction: F^-1 g
+    step_size = np.sqrt(2 * delta / (x * Fvp(x)).sum())   # largest step with KL ~ delta
+    full_step = step_size * x
+
+    L_old = surrogate(theta, theta, s, a, adv)
+    for frac in 0.5 ** np.arange(10):         # backtracking line search
+        new = theta + frac * full_step
+        if kl(theta, new, s) <= delta and surrogate(new, theta, s, a, adv) > L_old:
+            return new, kl(theta, new, s)     # accepted: obeys the hard constraint
+    return theta, 0.0                         # no safe step -> don't move
+
+# ---- 5. Training loop
+theta = np.zeros((S, A))
+for it in range(41):
+    s, a, adv = rollout(theta)                # pi_old = theta at this moment
+    theta, step_kl = trpo_step(theta, s, a, adv)
+    if it % 10 == 0:
+        p = policy(theta)
+        print(f"iter {it:2d} | expected reward {(p * TRUE_R).sum(1).mean():.3f} "
+              f"| KL this step {step_kl:.4f} | P(best answer) {p[np.arange(S), TRUE_R.argmax(1)].round(2)}")
+
+# Output:
+# iter  0 | expected reward 0.340 | KL this step 0.0088 | P(best answer) [0.27 0.29 0.25]
+# iter 10 | expected reward 0.592 | KL this step 0.0083 | P(best answer) [0.75 0.38 0.69]
+# iter 20 | expected reward 0.740 | KL this step 0.0029 | P(best answer) [0.98 0.68 0.93]
+# iter 30 | expected reward 0.785 | KL this step 0.0000 | P(best answer) [0.98 0.94 0.98]
+# iter 40 | expected reward 0.795 | KL this step 0.0000 | P(best answer) [0.99 0.98 0.99]
+```
+
+<Checkpoint q="What is TRPO's surrogate objective, and how is its KL constraint enforced?">
+$L(\theta) = \mathbb{E}_{\pi_{old}}[(\pi_\theta/\pi_{old}) \cdot A]$: the estimated gain of θ using only the old batch, re-weighted by the policy ratio. The KL(π_old‖π_θ) ≤ δ constraint is separate from L: TRPO plans a step of about δ in the improving direction, then line-searches (halving) until KL ≤ δ and L improves, otherwise it does not move.
+</Checkpoint>
+
+## Proximal Policy Optimization (PPO)
+
+**Proximal Policy Optimization (PPO)** Although TRPO produces stable policy updates, its constrained objective is hard to optimize in practice
+To solve this issue, PPO was proposed as a simpler alternative that:
+
+- Retains TRPO's goal of preventing excessively large policy updates.
+- Is possible to optimize with standard gradient ascent.
+
+Similarly to TRPO, PPO focuses on optimizing a surrogate objective and can perform multiple policy updates over sampled rollouts. To obtain the objective for PPO, we take the surrogate objective being maximized by TRPO but remove the KL constraint; see below. We will refer to this as the unclipped objective.
+
+<Callout variant="insight" title='"Remove the KL constraint"'>
+= keep L and drop the *subject to KL(π_old‖π_θ) ≤ δ* line. With no limit, the policy could move too far, so PPO puts a limit back **inside the loss** through clipping, and plain Adam can optimize it.
+This is **not** the RLHF KL to **π_ref** (a penalty β·KL subtracted from the reward). That one stays in RLHF-style PPO.
+</Callout>
+
+![Unclipped objective for PPO](../../../../assets/alignment/image-49.png)
+<p class="fig-cap">Unclipped objective for PPO</p>
+
+Because this objective has no hard constraint on the KL divergence, we can optimize it normally (i.e., by computing the objective above and performing gradient ascent). However, maximizing this unconstrained objective could lead to large and destructive policy updates that make the training process unstable. To solve this issue, PPO introduces a clipping mechanism into its objective that discourages large policy updates without requiring an explicit KL constraint.
+
+![PPO surrogate objective](../../../../assets/alignment/image-50.png)
+<p class="fig-cap">PPO surrogate objective</p>
+
+The main term in the objective is unchanged, but there is an added term that clips the policy ratio to fall within the range $[1 - \epsilon, 1 + \epsilon]$. Such clipping disincentivizes the RL training process from moving the policy ratio away from a value of one, thus controlling the gap between θ and $\theta_{old}$. The PPO surrogate objective takes a minimum of clipped and unclipped objectives. For this reason, the PPO objective is a pessimistic (lower) bound of the original (unclipped) objective.
+
+### More on clipping
+
+**More on clipping.** PPO commonly performs multiple sequential policy updates using the same set of rollouts; see below. These rollouts are sampled using the old policy $\pi_{old}$. After the first update in this sequence, we are using data sampled from the old policy to update the parameters of our current policy θ. Therefore, the rollouts being used are slightly off-policy relative to the current policy. The importance ratio accounts for potential differences in action probabilities under these two policies. Nonetheless, PPO is still a nearly-on-policy method: rollouts are reused only a limited number of times before being refreshed.
+
+![Multiple policy updates in PPO](../../../../assets/alignment/image-51.png)
+<p class="fig-cap">Multiple policy updates in PPO</p>
+
+Intuitively, an importance ratio above one means that the current policy assigns greater probability to the sampled action than the old policy, while a ratio below one means that it assigns less probability. The clipping mechanism in PPO connects directly to our prior discussion of importance sampling. The unclipped policy ratio provides a standard importance-weighting correction in the surrogate objective. PPO then clips changes in the ratio only when they would improve the objective too aggressively. Such clipping introduces bias into the objective in exchange for more conservative and stable policy updates.
+
+![In PPO advantage function behaviour](../../../../assets/alignment/image-52.png)
+<p class="fig-cap">In PPO advantage function behaviour</p>
+
+Depending upon whether the advantage is positive or negative, the behavior of clipping is slightly different; see above. The use of a minimum in the surrogate objective causes clipping to be applied in only one direction. In particular, we can arbitrarily decrease surrogate objective by moving the policy ratio far away from a value of one, but clipping prevents arbitrarily increasing the objective via the policy ratio. In this way, PPO removes the incentive for moving the policy ratio far away from a value of one when doing so would improve the objective value, thus encouraging policy updates that are more conservative.
+
+> "With this scheme, we only ignore the change in probability ratio when it would make the objective improve, and we include it when it makes the objective worse."
+
+To more deeply understand the clipping logic of PPO, we can consider each of the four possible cases that can arise when optimizing the surrogate objective:
+
+1. **Case #1 [A > 0, $r_t(\theta) \le 1 + \epsilon$]:** advantage is positive—this is an action that we want to reinforce. Our policy ratio is below 1 + ε, so we perform a normal policy gradient update to increase the probability of this action.
+2. **Case #2 [A > 0, $r_t(\theta) > 1 + \epsilon$]:** advantage is positive again, but our policy ratio is greater than 1 + ε. This means that this action is already more likely in the new policy relative to the old policy. The objective gets clipped, and the gradient with respect to further increases in the policy ratio is zero. This prevents the policy from making the action even more likely.
+3. **Case #3 [A < 0, $r_t(\theta) \ge 1 - \epsilon$]:** advantage is negative—this is an action we want to negatively reinforce (i.e., decrease probability). Our policy ratio is above 1 - ε, so we perform a normal policy gradient update to decrease the probability of this action.
+4. **Case #4 [A < 0, $r_t(\theta) < 1 - \epsilon$]:** advantage is negative again, but our policy ratio is less than 1 - ε. This means that this action is already less likely in the new policy relative to the old policy. The objective gets clipped, and the gradient with respect to further decreases in the policy ratio is zero. This prevents the policy from making the action even less likely.
+
+The policy ratio is computed between the current and old policies. The old policy is updated to match the current policy each time new data is sampled in PPO. In the context of LLMs, we perform 2-4 gradient updates (or sometimes more) for each batch of data, so the old model is updated frequently. The clipping operation in PPO, therefore, encourages conservative updates for a particular batch of data.
+
+<Checkpoint q="When does PPO's clip zero out a token's gradient, and why take the min?">
+When $A > 0$ and $r_t > 1 + \epsilon$ (already more likely), or $A < 0$ and $r_t < 1 - \epsilon$ (already less likely). The min makes the objective a pessimistic bound: the ratio change is ignored only when it would make the objective improve, and included when it makes it worse.
+</Checkpoint>
+
+### Policies in PPO
+
+**Policies in PPO.** Importantly, there are multiple different policies present in the PPO objective. The old policy $\pi_{old}$ refers to the policy used to generate the rollouts being used in the current batch, and it appears in the importance ratio for PPO. This old policy is frequently refreshed each time we sample new rollouts. In contrast, the reference policy $\pi_{ref}$ is frozen throughout RL training and is usually equal to the policy prior to the beginning of the RL training process. The reference policy is used for KL regularization. Both old and reference policies work in tandem to control the RL optimization process:
+
+- The importance ratio $\pi_\theta / \pi_{old}$ is used to correct mismatches between old rollouts and the current policy.
+- The KL divergence with respect to $\pi_{ref}$ is used to discourage excessive drift away from the reference policy.
+
+### PPO implementation
+
+**PPO implementation.** To make each of these ideas more concrete, we have implemented PPO in PyTorch pseudocode below. Unlike the completion-level REINFORCE implementation shown before, this PPO implementation adopts a token-level MDP formulation—we compute a separate return and advantage for every token. This implementation also includes several other key components:
+
+- Computing a sampled KL penalty between the rollout policy and a reference model, then directly subtracting this penalty from the per-token reward. By default, most implementations of PPO incorporate the KL penalty into the reward rather than adding it into the surrogate objective. Notably, the KL-adjusted reward is computed once when the rollouts are sampled and remains fixed across the multiple policy updates performed by PPO.
+- Using a learned critic to compute the advantage and training this critic via an MSE loss alongside the policy itself.
+- Computing the policy ratio with respect to the old model and performing multiple policy updates—controlled by `num_ppo_epochs`—over the same rollouts sampled from the old model before the first update.
+- Computing the clipped PPO loss. Notably, we take the negative of this loss because PyTorch performs gradient descent (not ascent) by default.
+- Aggregating or averaging the token-level PPO loss across a batch of sequences. As we will see in future sections, there are many ways to aggregate the loss in a batch, and the exact approach that we use can have a non-negligible impact on model performance.
+
+One interesting detail we see here is that—despite the PPO loss using token probabilities and not log probabilities—we choose to work with token log probabilities and exponentiate them instead of using raw probabilities when computing the policy ratio. This is a commonly-used numerical stability trick.
+
+```python
+import torch
+
+# B - batch size
+# L - sequence length
+# V - vocabulary size
+
+# constants
+kl_beta = 0.1
+critic_weight = 0.5
+ppo_eps = 0.2
+num_ppo_epochs = 4
+
+# sample completions from old policy
+# compute (trajectory-level) rewards
+with torch.no_grad():
+    completions = policy.generate(prompts)
+    rewards = reward_model(prompts, completions) # (B,)
+
+# input_ids contains prompt + completion tokens
+input_ids = torch.cat([prompts, completions], dim=-1)  # (B, L)
+
+# causal shift
+sampled_ids = input_ids[:, 1:]                   # (B, L-1)
+
+# completion_mask: (B, L-1)
+# masks out prompt and padding tokens
+
+# get logprobs from old policy (policy that generated the rollout)
+# these remain fixed during all PPO updates on this batch
+with torch.no_grad():
+    old_logits = policy(input_ids)               # (B, L, V)
+    old_logits = old_logits[:, :-1, :]           # (B, L-1, V)
+
+    old_per_token_logps = torch.log_softmax(
+        old_logits, dim=-1
+    )
+    old_per_token_logps = old_per_token_logps.gather(
+        dim=-1,
+        index=sampled_ids.unsqueeze(-1)
+    ).squeeze(-1)                                # (B, L-1)
+
+# get logprobs of the same actions under reference policy
+with torch.no_grad():
+    reference_logits = reference_policy(input_ids)
+    reference_logits = reference_logits[:, :-1, :]
+
+    reference_per_token_logps = torch.log_softmax(
+        reference_logits, dim=-1
+    )
+    reference_per_token_logps = reference_per_token_logps.gather(
+        dim=-1,
+        index=sampled_ids.unsqueeze(-1)
+    ).squeeze(-1)                                # (B, L-1)
+
+# compute critic values for the rollout
+with torch.no_grad():
+    old_values = critic(input_ids)[:, :-1]       # (B, L-1)
+
+# compute per-token rewards
+# per-token sampled KL penalty
+per_token_kl = (
+    old_per_token_logps - reference_per_token_logps
+) * completion_mask
+
+per_token_rewards = -kl_beta * per_token_kl      # (B, L-1)
+
+# add outcome reward to final completion token
+positions = torch.arange(
+    completion_mask.size(1),
+    device=completion_mask.device,
+)
+last_token_idx = (completion_mask * positions).argmax(dim=-1)
+
+per_token_rewards[
+    torch.arange(per_token_rewards.size(0)),
+    last_token_idx
+] += rewards
+
+# compute reward-to-go / return for each token
+returns = torch.flip(
+    torch.cumsum(
+        torch.flip(per_token_rewards, dims=[-1]),
+        dim=-1,
+    ),
+    dims=[-1],
+)                                                # (B, L-1)
+
+# compute token-level advantages
+advantages = returns - old_values                # (B, L-1)
+
+# perform multiple PPO updates over same rollout data
+for _ in range(num_ppo_epochs):
+
+    # policy forward pass
+    logits = policy(input_ids)                   # (B, L, V)
+    logits = logits[:, :-1, :]                   # (B, L-1, V)
+
+    # get logprobs of actions from current policy
+    per_token_logps = torch.log_softmax(logits, dim=-1)
+    per_token_logps = per_token_logps.gather(
+        dim=-1,
+        index=sampled_ids.unsqueeze(-1)
+    ).squeeze(-1)                                # (B, L-1)
+
+    # compute policy ratio
+    policy_ratio = torch.exp(
+        per_token_logps - old_per_token_logps
+    )                                            # (B, L-1)
+
+    # compute clipped policy ratio
+    clipped_policy_ratio = torch.clamp(
+        policy_ratio,
+        min=1.0 - ppo_eps,
+        max=1.0 + ppo_eps,
+    )
+
+    # compute PPO clipped policy loss
+    policy_loss = -torch.min(
+        policy_ratio * advantages,
+        clipped_policy_ratio * advantages,
+    )                                            # (B, L-1)
+
+    # compute critic/value loss
+    values = critic(input_ids)[:, :-1]           # (B, L-1)
+    critic_loss = (values - returns) ** 2         # (B, L-1)
+
+    # aggregate losses across completion tokens
+    policy_loss = (
+        (policy_loss * completion_mask).sum(dim=-1)
+        / completion_mask.sum(dim=-1)
+    ).mean()
+
+    critic_loss = (
+        (critic_loss * completion_mask).sum(dim=-1)
+        / completion_mask.sum(dim=-1)
+    ).mean()
+
+    # combine policy + critic losses with critic weight
+    loss = policy_loss + critic_weight * critic_loss
+
+    # update policy and critic
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+```
+
+Again, this implementation uses an outcome reward formulation given that this is a common setup for LLMs—every token has a KL penalty and only the final token receives an outcome reward. However, we can support process rewards by adding these rewards into the `per_token_rewards` at corresponding positions.
+
+**Generalized Advantage Estimation (GAE).** The above PPO implementation uses a simple advantage estimation that takes the difference between the return and predicted value function. In practice, however, most PPO implementations estimate the advantage using [GAE](/alignment/methods/gae/)
+
+<Checkpoint q="In the PPO code, what is computed once at rollout and what is recomputed in each PPO epoch?">
+Once, with no gradient: the old log probs, the reference log probs, the critic values, the per-token KL-adjusted rewards (−β·KL at every token, outcome reward at the last), the returns and the advantages. In each epoch: the current log probs, the policy ratio (exp of the log-prob difference), the clipped policy loss and the critic MSE loss.
+</Checkpoint>

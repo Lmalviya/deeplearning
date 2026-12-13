@@ -1,0 +1,272 @@
+---
+title: 'Direct Preference Optimization (DPO)'
+description: 'DPO solves the RLHF objective without a reward model or RL: preference data, why RLHF is hard, the four-step derivation (optimal policy, implicit reward, Bradley-Terry, training loss), the gradient''s weighting term, and the PyTorch loss.'
+tags: [alignment, dpo, preference-optimization, bradley-terry, methods]
+format: learn
+sidebar:
+  order: 6
+level: advanced
+prerequisites: [alignment/rewards/reward-models, alignment/foundations/kl-divergence]
+related: [alignment/methods/ppo, alignment/methods/reinforce-and-rloo, alignment/rewards/reward-hacking]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: Optimal policy of the KL-regularized RLHF objective
+    tex: '\pi^*(y\mid x)=\frac{1}{Z(x)}\,\pi_{ref}(y\mid x)\exp\Big(\tfrac{1}{\beta}r(x,y)\Big),\quad Z(x)=\sum_y\pi_{ref}(y\mid x)\exp\Big(\tfrac{1}{\beta}r(x,y)\Big)'
+    symbols:
+      - { s: 'Z(x)', m: 'partition function: depends only on x and π_ref' }
+  - label: Implicit reward
+    tex: 'r(x,y)=\beta\log\frac{\pi^*(y\mid x)}{\pi_{ref}(y\mid x)}+\beta\log Z(x)'
+    symbols:
+      - { s: '\beta', m: 'KL weight' }
+  - label: DPO loss
+    tex: '\mathcal{L}_{DPO}=-\mathbb{E}\Big[\log\sigma\Big(\beta\log\frac{\pi_\theta(y_w\mid x)}{\pi_{ref}(y_w\mid x)}-\beta\log\frac{\pi_\theta(y_l\mid x)}{\pi_{ref}(y_l\mid x)}\Big)\Big]'
+    symbols:
+      - { s: 'y_w,\,y_l', m: 'chosen and rejected completions' }
+recall:
+  answer: |
+    DPO is a direct alignment algorithm: it solves the same KL-regularized RLHF objective without training a reward model or using RL. It fine-tunes the LLM on an offline preference dataset (prompt, chosen, rejected) by raising the probability of chosen completions and lowering that of rejected ones, both relative to the reference policy. The loss is the reward-model ranking loss with the RM's output replaced by an implicit reward from the policy.
+
+    **Derivation (4 steps):** (1) solve the RLHF objective in closed form: π* ∝ π_ref·exp(r/β), normalized by the partition function Z(x); the objective is minimized by minimizing KL(π‖π*). (2) Rearrange to an implicit reward r = β log(π*/π_ref) + β log Z(x). (3) Put it into Bradley-Terry: Z(x) cancels in the difference. (4) Replace π* with the learned policy and train with the ranking loss.
+
+    **Gradient:** a sigmoid weight that is larger when the implicit reward ranks the pair wrongly, times +∇ log π(chosen) and −∇ log π(rejected). Without the weight (unlikelihood training), the policy degenerates. DPO keeps two models instead of four and is much simpler than PPO-based RLHF.
+  chains:
+    - claim: 'Z(x) does not need to be computed in DPO.'
+      because: 'It depends only on x, so it cancels when the implicit rewards of the chosen and rejected completions are subtracted.'
+    - claim: 'Minimizing the RLHF objective gives π*.'
+      because: 'The objective becomes KL(π‖π*) (plus terms without π), and KL is zero only when the distributions are identical.'
+  numbers:
+    - { value: '2 vs 4', meaning: 'models kept in memory: DPO vs PPO-based RLHF' }
+  traps:
+    - 'DPO does not skip the RLHF objective; it solves the same objective without an explicit RM or RL optimizer.'
+    - 'Removing the weighting term (unlikelihood training) makes the policy degenerate.'
+  redraw: 'The four-step derivation chain: RLHF objective → optimal policy → implicit reward → Bradley-Terry (Z cancels) → DPO loss.'
+practice:
+  recall:
+    - q: 'What does the DPO loss do to chosen and rejected completions?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** It increases the probability of chosen completions and decreases that of rejected ones, both relative to the reference policy.
+    - q: 'Why is RLHF hard?'
+      type: why
+      level: 1
+      a: |
+        **Answer.** Multiple LLMs, sampling during training, hyperparameter tuning and high compute and memory costs make it unstable, unpredictable and expensive.
+    - q: 'List the four steps of the DPO derivation.'
+      type: concept
+      level: 2
+      a: |
+        (1) Derive the optimal policy of the RLHF objective. (2) Rearrange it into an implicit reward. (3) Put the implicit reward into the Bradley-Terry model. (4) Train an LLM to match this implicit preference model.
+    - q: 'What is the partition function Z(x) and why does it disappear?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** Z(x) = Σ_y π_ref(y|x)·exp(r(x,y)/β), the normalizer that makes π* a valid distribution. It depends only on x, so it cancels in the Bradley-Terry difference between chosen and rejected implicit rewards.
+    - q: 'What are the three terms of the DPO gradient?'
+      type: concept
+      level: 2
+      a: |
+        (1) A sigmoid weight in [0, 1] that grows when the implicit reward ranks the rejected completion above the chosen one. (2) +∇ log likelihood of the chosen completion. (3) −∇ log likelihood of the rejected completion.
+  grill:
+    - q: 'What happens if you remove DPO''s weighting term?'
+      type: trap
+      level: 2
+      a: |
+        **Answer.** The gradient uniformly raises all chosen and lowers all rejected likelihoods (unlikelihood training); the policy is low quality and tends to degenerate completely.
+    - q: 'DPO vs PPO-based RLHF in practice?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** DPO uses a standard classification (ranking) loss on offline data, no RL, and keeps two model copies instead of four; PPO-RLHF is harder to tune and needs significant compute. DPO played a huge role in democratizing post-training research.
+    - q: 'How does the DPO loss relate to the reward-model loss?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** It is the same ranking loss −log σ(r_chosen − r_rejected), with the RM's output replaced by the implicit reward β log(π_θ/π_ref).
+  explain:
+    prompt: Explain DPO in under a minute.
+    script: |
+      DPO solves the same objective as RLHF, maximize reward while staying close to a reference model, but without a reward model or reinforcement learning. The trick is that this objective has a closed-form optimal policy: the reference policy reweighted by the exponentiated reward. Rearranging gives the reward in terms of the policy's log ratio to the reference, plus a term that depends only on the prompt. Plug that into the Bradley-Terry preference model and the prompt-only term cancels.
+
+      What remains is the reward-model ranking loss written with the policy's own log ratios: push up the chosen answer and push down the rejected one relative to the reference, weighted more when the model currently ranks them wrong. You train it on an offline preference dataset with two models in memory instead of four.
+references:
+  - title: 'Rafailov et al. (2023). Direct Preference Optimization: Your Language Model is Secretly a Reward Model'
+    url: https://arxiv.org/abs/2305.18290
+  - title: 'Cameron R. Wolfe: Direct Preference Optimization'
+    url: https://cameronrwolfe.substack.com/p/direct-preference-optimization
+  - title: 'Nathan Lambert, RLHF book: Direct Alignment Algorithms'
+    url: https://rlhfbook.com/c/12-direct-alignment
+changelog: []
+---
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+> "Direct alignment algorithms allow one to update models to solve the same RLHF objective without ever training an intermediate reward model or using reinforcement learning optimizers. The most prominent direct alignment algorithm and one that catalyzed an entire academic movement of aligning language models is Direct Preference Optimization (DPO).
+
+## The Building Blocks of DPO
+
+To fully understand DPO, we first need to lay the groundwork for this technique by understanding how LLMs are trained. Specifically, DPO is a preference tuning algorithm that is used in the LLM post-training process. This algorithm finetunes the LLM over a human preference dataset and is an alternative to RL-based preference tuning techniques like ([PPO](/alignment/methods/ppo/)-based) RLHF. In this section, we will discuss these ideas to contextualize DPO and its role in LLM training.
+
+Human preferences are a pivotal component of the LLM post-training process. Preference data usually has the above form, where we have a single prompt, two responses (or completions) to this prompt, and a preference—assigned either by a human annotator or an LLM judge—for these completions. The preference simply indicates which of the two responses is better than the other.
+
+![Basic structure of a preference dataset](../../../../assets/alignment/image-85.png)
+<p class="fig-cap">Basic structure of a preference dataset</p>
+
+This concept is formalized via the expression above, which defines a preference dataset of prompts with an associated "chosen" and "rejected" response.
+
+See the image below for several examples of LLM post-training pipelines that each adopt a slightly different setup.
+
+![Post Training for popular open LLMs](../../../../assets/alignment/image-86.png)
+<p class="fig-cap">Post Training for popular open LLMs</p>
+
+**Why is RLHF so hard?** RL-based preference tuning is complex to use for a variety of reasons; e.g., multiple LLMs are involved, generations must be sampled from these models during training, hyperparameter tuning is required and the compute / memory costs are high. In practice, these complexities make the RLHF training process unstable, unpredictable, expensive and generally difficult. These issues significantly raise the barrier to entry for doing research on LLM post-training.
+
+## What is DPO?
+
+![DPO training loss](../../../../assets/alignment/image-87.png)
+<p class="fig-cap">DPO training loss</p>
+
+As we have learned, DPO is a preference tuning approach that avoids explicit reward models and RL, instead indirectly solving the RLHF objective via a more straightforward gradient descent approach. The DPO loss—shown above for a single preference pair—trains an LLM by:
+
+1. Increasing the relative—with respect to the reference policy—probability of chosen completions.
+2. Decreasing the relative probability of rejected completions.
+
+This loss function is simple to optimize over an offline preference dataset using MLE. Therefore, we can train the LLM similarly to a reward model, without the need for RL. Additionally, this approach—despite being lightweight and simple—still yields a policy that solves the same objective that we are optimizing in RLHF!
+
+If we study this loss, we will notice that it is very similar to the loss function used to train [reward models](/alignment/rewards/reward-models/#training-process), which is copied below for reference. The main difference is that we replace the reward model's output with the implicit reward derived from our policy.
+
+<Checkpoint q="What does the DPO loss do, and how does it relate to the reward-model loss?">
+It increases the probability of chosen completions and decreases that of rejected ones, both relative to the reference policy, using MLE on an offline preference dataset. It is the reward-model ranking loss with the RM's output replaced by the implicit reward derived from the policy.
+</Checkpoint>
+
+## Deriving the DPO Loss
+
+Now that we understand the key ideas behind DPO, we need to understand where DPO comes from and how we know that it is solving the same optimization problem as standard RLHF. To do this, we will rely upon theory, meaning that this section will contain many equations. Although the theory can be difficult to parse, understanding it is beneficial for gaining a fundamental grasp of why DPO works. To make the theory digestible, we will break the derivation down step by step with corresponding explanations for each step.
+
+![Steps followed to derive the DPO loss function](../../../../assets/alignment/image-88.png)
+<p class="fig-cap">Steps followed to derive the DPO loss function</p>
+
+**Proof sketch.** Beginning with the standard RLHF training objective, we can derive the training loss used in DPO by following four key steps (shown above):
+
+1. Deriving an expression for the optimal policy in RLHF.
+2. Rearranging this expression to form an implicit reward function.
+3. Putting the implicit reward into the Bradley-Terry preference model.
+4. Training an LLM to match this implicit preference model—this is what we are doing in the DPO training process.
+
+### (Step One) Optimal solution to RLHF
+
+**(Step One) Optimal solution to RLHF.** To derive the DPO loss, we need to begin from the initial RLHF objective that we are trying to solve, which has been copied again below for readability. However, instead of using our learned reward model RM in this notation, we use a general reward function $r(x, y)$. The general reward function can include—but is not limited to—our reward model.
+
+![Standered RLHF objective with a general reward function](../../../../assets/alignment/image-89.png)
+<p class="fig-cap">Standered RLHF objective with a general reward function</p>
+
+Starting with this objective, we can follow the steps below to find a closed-form expression for the optimal solution to this objective. Put simply, we are solving for the value of π that actually maximizes the RLHF objective shown below!
+
+![standered RLHF objective expantion](../../../../assets/alignment/image-90.png)
+<p class="fig-cap">standered RLHF objective expantion</p>
+
+In the last two steps of the derivation above, we introduce a function $Z(x)$, which we will call the partition function. The partition function is defined below. As we can see, the partition function only depends upon the reference policy and the input prompt $x$; there is no dependence upon the current policy or completion.
+
+![Partition function used in DPO](../../../../assets/alignment/image-91.png)
+<p class="fig-cap">Partition function used in DPO</p>
+
+At the simplest level, the partition function is just a normalization term used in the theoretical derivation of DPO. We use $Z(x)$ to ensure that the probability distribution we derive—in this case the optimal policy to the RLHF objective—sums to one and, therefore, forms a valid distribution.
+
+Now that we understand the partition function, we will pick up the derivation from the equation in the red box shown above. Specifically, we will extract a portion of this term to define the expression below. We refer to this term as the "optimal policy"—the reason for this will become clear soon.
+
+![Optimal policy reference](../../../../assets/alignment/image-92.png)
+<p class="fig-cap">Optimal policy reference</p>
+
+As mentioned before, the partition function is used as a normalization term for the optimal policy in the above expression. We know that the optimal policy defined above is a valid probability distribution because:
+
+1. The value of the optimal policy is ≥ 0 for all possible completions $y$.
+2. The sum of the optimal policy across all completions $y$ is equal to 1.
+
+The first property is obvious—all components of the optimal policy are non-negative6. Proof of the second property is provided below, where we directly see how the partition function $Z(x)$ is used to normalize the optimal policy distribution.
+
+![optimal policy equation expantion](../../../../assets/alignment/image-93.png)
+<p class="fig-cap">optimal policy equation expantion</p>
+
+Now that we have defined (and verified the validity of) the optimal policy, we can return to the original expression in which this term appeared and substitute in the expression for the optimal policy. This yields the equation shown below.
+
+![Final form of DPO](../../../../assets/alignment/image-94.png)
+<p class="fig-cap">Final form of DPO</p>
+
+In the final term above, we see the crux of this derivation: the standard RLHF objective is minimized by finding the policy π that minimizes the [KL divergence](/alignment/foundations/kl-divergence/) with the optimal policy. Since the KL divergence reaches its minimum value (zero) when the two probability distributions are identical7, the solution to this optimization is the optimal policy itself—hence the name. Therefore, we can express the optimal solution to the standard RLHF objective as shown in the equation below.
+
+![Optimally solving the standard RLHF objectives](../../../../assets/alignment/image-95.png)
+<p class="fig-cap">Optimally solving the standard RLHF objectives</p>
+
+### (Step Two) Deriving an implicit reward
+
+**(Step Two) Deriving an implicit reward.** From here, we can take our expression for the optimal policy shown above and rearrange it to derive an expression for the reward function—in terms of the optimal policy—as shown below.
+
+![Implicit reward function](../../../../assets/alignment/image-96.png)
+<p class="fig-cap">Implicit reward function</p>
+
+Now, we have derived a reparameterization of our reward. However, this reward function does not depend upon any explicit reward model. Rather, we estimate the reward purely using probabilities computed from the optimal policy and the reference policy—we will call this an "implicit" reward.
+
+Now, the only remaining issue is the $Z(x)$ term in our implicit reward. The partition function takes a sum over all possible completions $y$, so computing the value of $Z(x)$ is expensive in practice. Going further, the reward function $r(x, y)$, which we cannot directly compute without training a standalone reward model, also appears in the expression for $Z(x)$. To solve this, we need to revisit the Bradley-Terry model and combine it with our implicit reward function.
+
+### (Step Three) Bradley-Terry preference model
+
+**(Step Three) Bradley-Terry preference model.** Under the [Bradley-Terry model](/alignment/rewards/reward-models/#the-bradley-terry-model-of-preference) of preference, we can compute the probability that a given completion is preferred to another. In most cases, the input to this preference model is the explicit reward—predicted by a reward model—for each completion. In the case of DPO, we replace this explicit reward with our implicit reward function; see below.
+
+![Bradley terry model with implicit rewards](../../../../assets/alignment/image-97.png)
+<p class="fig-cap">Bradley terry model with implicit rewards</p>
+
+As shown in the final equation above, we now have an expression for the Bradley-Terry model of preference that uses our implicit reward function, where the implicit reward depends only upon the optimal policy and a reference policy. Due to the pairwise nature of the Bradley-Terry expression and the fact that the value of $Z(x)$ depends only upon $x$ (and not $y$), the $Z(x)$ components of the implicit reward function actually cancel out when subtracting the implicit reward for the chosen completion from the implicit reward for the rejected completion.
+
+### (Step Four) Training our policy
+
+**(Step Four) Training our policy.** The expression above depends upon the optimal policy, which is fixed—this optimal policy is the solution to the RLHF objective that we are trying to solve. From here, we must determine how to derive a training objective that can recover this optimal policy. To do this, DPO substitutes the optimal policy in the above expression with a learned policy, as shown below.
+
+![optimal vs learned policy](../../../../assets/alignment/image-98.png)
+<p class="fig-cap">optimal vs learned policy</p>
+
+How can we make these two expressions equal? We need to train our learned policy! Specifically, we can formulate a ranking loss that optimizes our learned policy to empirically maximize the probability of chosen responses being preferred to rejected responses based on our implicit reward function. By doing this, we ensure that our preference model is accurate and, therefore, matches that of the optimal policy. Besides replacing explicit rewards with implicit rewards, this loss function is the same exact training objective used by standard reward models; see below.
+
+![Final loss expression derived for DPO](../../../../assets/alignment/image-99.png)
+<p class="fig-cap">Final loss expression derived for DPO</p>
+
+We might also notice that this loss function is identical to the training objective for DPO—we have now fully derived the DPO training objective starting from the training objective for RLHF. The training process for DPO learns an implicit reward model based upon our policy. By learning this implicit reward function, we obtain a policy that matches the optimal policy from RLHF.
+
+<Checkpoint q="Walk through the four steps of the DPO derivation and say why Z(x) never has to be computed.">
+(1) Solve the RLHF objective in closed form: $\pi^* = \frac{1}{Z(x)}\pi_{ref}\exp(r/\beta)$; the objective is minimized by minimizing KL to $\pi^*$. (2) Rearrange into an implicit reward $r = \beta\log(\pi^*/\pi_{ref}) + \beta\log Z(x)$. (3) Put it into Bradley-Terry: $Z(x)$ depends only on $x$, so it cancels in the chosen − rejected difference. (4) Substitute the learned policy for $\pi^*$ and train with the ranking loss.
+</Checkpoint>
+
+## Why does DPO work?
+
+![Gradient of DPO loss function](../../../../assets/alignment/image-100.png)
+<p class="fig-cap">Gradient of DPO loss function</p>
+
+To gain a deeper understanding of DPO and why it works well, we can look at the structure of the gradient for DPO's loss function;
+
+1. The first (red) term is a weight—falling in the range [0, 1] due to the sigmoid function—that increases as the implicit reward of the rejected completion increases relative to that of the chosen completion. In other words, this term assigns a higher weight to implicit reward estimates that are wrong.
+2. The second (blue) term is the positive gradient of the likelihood for the chosen completion with respect to the LLM's parameters, which serves the purpose of increasing the likelihood for the chosen completion.
+3. The third (green) term is the negative gradient of the likelihood for the rejected completion with respect to the LLM's parameters, which serves the purpose of decreasing the likelihood for the rejected completion.
+
+These terms work together to simultaneously i) increase the likelihood of chosen completions and ii) decrease the likelihood of rejected completions, where extra emphasis (i.e., a larger update to our LLM's parameters) is placed upon cases where the implicit reward estimate assigned by our LLM is incorrect.
+
+**Weighting coefficient.** Authors in [1] observe that all three sub-components of DPO's loss gradient are necessary for the algorithm to work well. Notably, if we remove the first weighting term from this gradient—creating a gradient that uniformly increases the likelihood of all chosen completions and decreases the likelihood of all rejected completions—the resulting policy is low-quality and even tends to completely degenerate when generating text; see below. Such a training algorithm is called unlikelihood training and has been explored in the past [5]. The simple weighting term added to the loss gradient by DPO completely transforms this approach, making it capable of performing high-quality LLM alignment.
+
+<Checkpoint q="What are the three terms of the DPO gradient, and what happens without the first?">
+A sigmoid weight in [0, 1] that grows when the implicit reward ranks the rejected completion above the chosen one; +∇ log likelihood of the chosen completion; −∇ log likelihood of the rejected completion. Without the weight you get unlikelihood training, and the policy is low quality and tends to degenerate.
+</Checkpoint>
+
+## Implementing DPO from Scratch
+
+Although the derivation of DPO is complex, the technique is actually quite simple to use practically. In fact, DPO played a huge role in democratizing research on LLM post-training for those outside of top labs [3]. Algorithms like PPO-based RLHF are harder to tune and require significant compute resources. In contrast, DPO uses a standard classification (or ranking) loss with no RL and only keeps two copies of the model—instead of four—throughout the training process.
+
+![Standard DPO training Pipeline](../../../../assets/alignment/image-101.png)
+<p class="fig-cap">Standard DPO training Pipeline</p>
+
+![Computing the loss for DPO in PyTroch](../../../../assets/alignment/image-102.png)
+<p class="fig-cap">Computing the loss for DPO in PyTroch</p>
+
+**Loss implementation.** We can pretty easily implement the loss function for DPO in PyTorch—it is just a ranking loss applied over implicit rewards derived from the current and reference policies. The example implementation of the loss from [1] is copied below for reference, where we see that the loss is computed by:
+
+1. Getting the log probabilities assigned to each completion—both chosen and rejected—by the current policy and the reference policy.
+2. Computing the probability ratio between chosen and rejected completions for both the current policy and the reference policy.
+3. Using the above probability ratios to construct the final DPO loss.

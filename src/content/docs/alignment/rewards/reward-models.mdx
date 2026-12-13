@@ -1,0 +1,432 @@
+---
+title: 'Reward Model'
+description: 'Reward models from the Bradley-Terry model of preference: preference data, the LLM-plus-linear-head architecture, the pairwise ranking loss, normalization, other RM types (LLM-as-a-judge, ORM, PRM), their role in post-training, reward hacking and how RMs are evaluated (RewardBench).'
+tags: [alignment, rlhf, reward-model, bradley-terry, preferences, rewards]
+format: learn
+sidebar:
+  order: 1
+level: intermediate
+prerequisites: [alignment/foundations/rl-for-llms]
+related: [alignment/rewards/outcome-reward-models, alignment/rewards/process-reward-models, alignment/rewards/reward-hacking, alignment/methods/dpo, alignment/methods/ppo]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: Bradley-Terry pairwise probability
+    tex: '\Pr(i>j)=\frac{p_i}{p_i+p_j}'
+    symbols:
+      - { s: 'p_i', m: 'positive score (strength) of item i' }
+  - label: RM preference probability and loss
+    tex: 'P(y_c>y_r\mid x)=\sigma\big(r_\theta(y_c\mid x)-r_\theta(y_r\mid x)\big),\qquad \mathcal{L}=-\log\sigma\big(r_\theta(y_c\mid x)-r_\theta(y_r\mid x)\big)'
+    symbols:
+      - { s: 'y_c,\,y_r', m: 'chosen and rejected completions for prompt x' }
+      - { s: 'r_\theta', m: 'the RM''s scalar score' }
+      - { s: '\sigma', m: 'sigmoid, σ(x) = 1 / (1 + e^{−x})' }
+recall:
+  answer: |
+    A reward model (RM) is derived from the **Bradley-Terry** model of preference: each item has a positive score p_i and Pr(i > j) = p_i / (p_i + p_j). In LLMs the items are two completions to the same prompt, and the RM gives each one a score.
+
+    **Architecture:** an LLM (usually decoder, initialized from an existing policy such as the SFT model) plus a linear head on the final token's vector, giving one scalar. **Training:** on a preference dataset (prompt, chosen, rejected) with the pairwise ranking loss L = −log σ(r_c − r_r), which comes from substituting p = e^r into Bradley-Terry. Only the gap matters, so RM scores have no absolute meaning; outputs can be normalized to average zero.
+
+    **Other types:** custom classifiers (ArmoRM), LLM-as-a-judge, ORMs (correctness, trained per token) and PRMs (a score per reasoning step). RMs are subject to **reward hacking**, which limits how far RLHF can be scaled. They are evaluated by accuracy, downstream performance and inference-time scaling (Best-of-N); RewardBench standardizes this.
+  chains:
+    - claim: 'The RM reads its score from the last token.'
+      because: 'With causal attention, only the last token has seen the whole input.'
+    - claim: 'Adding the same constant to both scores leaves the loss unchanged.'
+      because: 'The loss depends only on the gap r_c − r_r.'
+    - claim: 'People are asked for comparisons, not absolute scores.'
+      because: 'People are better at saying "A is better than B" than at giving a reliable absolute score.'
+  numbers:
+    - { value: '0.75', meaning: 'Pr(A > B) when p_A = 3, p_B = 1' }
+    - { value: '0.82 / loss 0.20', meaning: 'σ(1.5) for r_c = 2.0, r_r = 0.5 (correct order)' }
+    - { value: '0.18 / loss 1.70', meaning: 'σ(−1.5) when the scores are swapped (wrong order)' }
+  traps:
+    - '"An ORM outputs a score at every token" is about how it is trained; used as a reward it still gives one outcome reward per completion.'
+    - 'RM scores have no absolute meaning; only their order does.'
+  redraw: 'The RM architecture (LLM → final token vector → linear head → scalar) and the standard RM vs ORM vs PRM training diagram.'
+practice:
+  recall:
+    - q: 'State the Bradley-Terry model and give a numeric example.'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Each item i has a positive score p_i; Pr(i > j) = p_i / (p_i + p_j).
+        **Example.** p_A = 3, p_B = 1 → Pr(A > B) = 0.75. Equal scores → 0.5.
+    - q: 'Derive the RM loss from Bradley-Terry.'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** (1) Use p = e^r to turn any real score into a positive one. (2) Pr(c > r) = e^{r_c} / (e^{r_c} + e^{r_r}). (3) Divide top and bottom by e^{r_c}: 1 / (1 + e^{−(r_c − r_r)}). (4) That is σ(r_c − r_r). (5) Loss = −log σ(r_c − r_r).
+    - q: 'Describe the RM architecture.'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** An LLM with a linear head added to the end of the decoder-only architecture. The final token vector goes through the head to produce a single scalar score.
+    - q: 'Encoder RM vs decoder RM: which is standard today and why?'
+      type: compare
+      level: 2
+      a: |
+        **Answer.** Decoder RM (GPT-style backbone, score from the last token).
+        **Why.** Initialized from the SFT model (same knowledge and tokenizer), can be as large as the policy it judges, handles long context, reuses the same model code.
+    - q: 'Standard RM vs ORM vs PRM: what question does each answer?'
+      type: compare
+      level: 2
+      a: |
+        **Standard RM:** "Which answer is better?" (ranking loss, score at EOS).
+        **ORM:** "Will this answer be correct?" (BCE at every token, one label per solution).
+        **PRM:** "Is this step correct?" (BCE at each step's end token, a label per step).
+    - q: 'How are RMs evaluated?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** Accuracy (identifying the chosen response in a pair), downstream performance (of an LLM RL-finetuned with the RM), and inference-time scaling (the boost in a Best-of-N pipeline). RewardBench is a standard benchmark for this.
+  grill:
+    - q: 'r_c = 2.0, r_r = 0.5. What is the loss? What if the scores are swapped?'
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** σ(1.5) = 0.82 → loss 0.20 (correct order). Swapped: σ(−1.5) = 0.18 → loss 1.70 (wrong order, large loss).
+    - q: 'You have a checkable math answer and want a reward for RL. Which reward type?'
+      type: scenario
+      level: 2
+      a: |
+        **Answer.** If you can check the answer directly during training, a rule-based verifier (RLVR): no learned RM needed. Use an ORM if you need a learned scorer (e.g. best-of-N, answer not checkable at use time). Use a PRM for long multi-step reasoning where you need to know where it went wrong.
+    - q: 'Why does reward hacking limit RLHF scaling?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** The RM may assign high rewards to low-quality completions; if we train long enough, the policy will eventually find an exploit. Verifiable rewards are more difficult (though not impossible) to hack, so reasoning models can be trained for more iterations with RLVR.
+  runit:
+    - prompt: 'An RM scores the chosen answer 2.0 and the rejected answer 0.5. What is the Bradley-Terry probability that the chosen answer wins?'
+      code: |
+        import numpy as np
+        rc, rr = 2.0, 0.5
+        p_bt = np.exp(rc) / (np.exp(rc) + np.exp(rr))
+        sig = 1 / (1 + np.exp(-(rc - rr)))
+        print("BT:", round(p_bt, 3), " sigmoid(gap):", round(sig, 3), " loss:", round(-np.log(sig), 2))
+        print(round(sig, 3))
+      answer: 0.818
+      tolerance: 0.01
+      explain: 'e² / (e² + e^0.5) = 7.39 / 9.04 = 0.82 = σ(1.5). The loss is −log 0.82 = 0.20.'
+  explain:
+    prompt: Explain how a reward model is built and trained, in under a minute.
+    script: |
+      A reward model turns pairwise preferences into a scalar score. It comes from the Bradley-Terry model: the probability that one completion beats another is its share of their positive scores. In practice the RM is an LLM, usually initialized from the SFT model, with a linear head on the last token that outputs one number.
+
+      We train it on prompts with a chosen and a rejected completion. Substituting e to the score into Bradley-Terry gives the probability sigmoid of the score gap, and the loss is minus log of that: a pairwise ranking loss. Only the gap matters, so the scores have no absolute meaning. Variants include LLM judges, outcome reward models that predict correctness at every token, and process reward models that score each reasoning step. RMs can be hacked, and are judged by accuracy, downstream RL performance and best-of-N gains.
+references:
+  - title: 'Cameron R. Wolfe: Reward Models'
+    url: https://cameronrwolfe.substack.com/p/reward-models
+  - title: 'AI2 OpenInstruct: reward_modeling.py'
+    url: https://github.com/allenai/open-instruct/blob/main/open_instruct/reward_modeling.py
+  - title: 'AI2 OpenInstruct'
+    url: https://github.com/allenai/open-instruct
+  - title: 'Lambert et al. (2024). RewardBench: Evaluating Reward Models for Language Modeling'
+    url: https://arxiv.org/abs/2403.13787
+  - title: 'PRM papers survey (arXiv 2501.07301)'
+    url: https://arxiv.org/abs/2501.07301
+  - title: 'Nathan Lambert, RLHF book: Reward Modeling'
+    url: https://rlhfbook.com/c/05-reward-models
+changelog: []
+---
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+> "Reward models broadly have been used extensively in reinforcement learning research as a proxy for environment rewards… The most common reward model predicts the probability that a piece of text was close to a preferred piece of text from the training comparisons."
+
+As a first step, we must build a fundamental understanding of reward models (RMs), how they are created, and how we use them in the context of LLMs. In this section, we will focus on understanding the following:
+
+1. The motivation for RMs, as derived from statistical models of preferences.
+2. The architecture and structure used by most RMs.
+3. The training process for an RM.
+
+To understand how RMs are used, we need more context around reinforcement learning (RL) and LLM post-training, which will be covered in the next section.
+
+## The Bradley-Terry Model of Preference
+
+The standard implementation of an RM is derived from the Bradley-Terry model of preference—a statistical model used to rank paired comparison data based on the relative strength or performance of items in the pair. Given two events $i$ and $j$ drawn from the same distribution, the Bradley-Terry model defines the probability that item $i$ wins—or is preferred—compared to item $j$ as follows:
+
+![Pariwise comparison probability from the bradley terry model](../../../../assets/alignment/image-73.png)
+<p class="fig-cap">Pariwise comparison probability from the bradley terry model</p>
+
+<Callout variant="insight" title="Bradley–Terry in short:">
+a probability model for **pairwise comparisons** between items (teams, products, responses). Each item $i$ has a **positive score $p_i$**, and the chance that $i$ beats $j$ is its share of the two scores:
+
+$$\Pr(i > j) = \frac{p_i}{p_i + p_j}$$
+
+- "$i > j$" can mean *$i$ is preferred to $j$*, *$i$ ranks higher than $j$*, or *$i$ beats $j$*, depending on the application.
+- **Sports:** $p_i$ = a team's skill → $\Pr(i > j)$ = the probability that $i$ wins the game against $j$.
+- **Products:** $p_i$ = a product's quality → $\Pr(i > j)$ = the probability that a consumer prefers $i$ over $j$.
+- **Example:** $p_A = 3$, $p_B = 1$ → $\Pr(A > B) = 3/4 = 0.75$. Equal scores → 0.5.
+</Callout>
+
+In the context of LLMs, items $i$ and $j$ are two completions generated by the same LLM and from the same prompt (i.e., these completions are sampled from the same distribution). The RM assigns a score to each of these completions, then we use the above expression from the Bradley-Terry model to derive a probability that completion $i$ is preferred to completion $j$. Put simply, we use the Bradley-Terry model to express probabilities for pairwise comparisons between two completions.
+
+### Preference data
+
+**Preference data.** Pairwise preference data is used—and has been used for quite some time extensively in LLM post-training. Such data is comprised of many different prompts, and we aim to maximize the diversity of prompts in our data. The prompt distribution should be representative of prompts a model will see in the wild. For each prompt, we have a pair of candidate completions1, where one completion has been identified—usually by a human, but sometimes by a model—as preferable to the other; see above. A dataset of prompts with associated chosen and rejected completions is referred to as a (human) preference dataset.
+
+<Checkpoint q="State the Bradley-Terry model and what the items are for an LLM RM.">
+Each item has a positive score $p_i$ and $\Pr(i > j) = p_i / (p_i + p_j)$. For LLMs, the items are two completions generated by the same LLM from the same prompt; the RM assigns each a score.
+</Checkpoint>
+
+## How do RMs work?
+
+We know that RMs are based upon the Bradley-Terry model of preference, but there are many ways that we could implement such a statistical model practically. In the domain of LLMs, these models are implemented—perhaps unsurprisingly—with an LLM. Compared to standard (generative) decoder-only LLMs, however, RMs modify both the underlying architecture and training objective.
+
+![Schematic depiction of RM architecture](../../../../assets/alignment/image-74.png)
+<p class="fig-cap">Schematic depiction of RM architecture</p>
+
+### RM architecture
+
+**RM architecture.** An RM takes a prompt-completion pair from an LLM as input and outputs a (scalar) preference score. In practice, the RM is implemented with an LLM by adding a linear head to the end of the decoder-only architecture; see above. Specifically, the LLM outputs a list of token vectors—one for each input token vector—and we pass the final vector from this list through the linear head to produce a single, scalar score. We can think of the RM as an LLM with an extra classification head used to classify a given completion as preferred or not preferred.
+
+<Callout variant="insight" title="Recall: encoder RM vs decoder RM. Which is used in practice?">
+| | Encoder RM | Decoder RM (**standard today**) |
+|---|---|---|
+| Backbone | BERT, DeBERTa | GPT-style LLM (Llama, Qwen…) |
+| Score read from | [CLS] token | **Last token**: with causal attention, only it has seen the whole input |
+| Where it's used | Tutorials, early open RMs, cheap classifiers | InstructGPT, Llama 2, most current RMs |
+
+**Why decoder:** initialized from the SFT model (same knowledge and tokenizer), can be as large as the policy it judges, handles long context, and reuses the same model code.
+**Other reward types:** generative judge (LLM-as-judge, outputs text) · rule-based verifier (math answer check, unit tests; RLVR) · process RM (a score per step) · implicit reward ([DPO](/alignment/methods/dpo/), no separate RM).
+</Callout>
+
+### Training process
+
+**Training process.** The parameters of the RM are usually initialized with an existing policy2, which we will refer to as the RM's "base" model. Several choices exist for the policy with which to initialize the RM; e.g., the LLM being trained or a prior version of this model like the pretrained base or SFT model. Once the RM is initialized, we add the linear head to this model and train it over a preference dataset (i.e., pairs of chosen and rejected model responses to a prompt).
+
+![Pairwise probability expressed with respect to the output of an RM](../../../../assets/alignment/image-75.png)
+<p class="fig-cap">Pairwise probability expressed with respect to the output of an RM</p>
+
+Given a preference pair, we want our RM to assign a higher score to the chosen response relative to the rejected response. In other words, the optimal RM should maximize the probability that the chosen response is preferred to the rejected response. As we learned before, we can use the Bradley-Terry model to express this probability; see above. Rearranging this probability expression, we can derive the loss function shown below, which is a **pairwise ranking loss** that simply encourages the model to assign a higher score to the chosen response.
+
+![Standard loss function formulation for an RM](../../../../assets/alignment/image-76.png)
+<p class="fig-cap">Standard loss function formulation for an RM</p>
+
+$$
+\begin{aligned}
+P(y_c > y_r \mid x)
+&= \frac{\exp\big(r_\theta(y_c \mid x)\big)}{\exp\big(r_\theta(y_c \mid x)\big) + \exp\big(r_\theta(y_r \mid x)\big)} \\
+&= \frac{\exp\big(r_\theta(y_c \mid x)\big)}{\exp\big(r_\theta(y_c \mid x)\big)\left(1 + \frac{\exp(r_\theta(y_r \mid x))}{\exp(r_\theta(y_c \mid x))}\right)} \\
+&= \frac{1}{1 + \frac{\exp(r_\theta(y_r \mid x))}{\exp(r_\theta(y_c \mid x))}} \\
+&= \frac{1}{1 + \exp\big(-(r_\theta(y_c \mid x) - r_\theta(y_r \mid x))\big)} \\
+&= \sigma\big(r_\theta(y_c \mid x) - r_\theta(y_r \mid x)\big). \qquad (4)
+\end{aligned}
+$$
+
+<Callout variant="insight" title="Ranking loss in short:">
+cross-entropy and MSE learn to predict an **absolute target** (a label or a value) for one input. A ranking loss learns the **relative order** between inputs: "A should score higher than B". This family of methods is also called **metric learning**.
+
+- **For an RM:** $L = -\log \sigma(r_{chosen} - r_{rejected})$. It comes from Bradley–Terry:
+  1. **Why $p = e^r$:** Bradley–Terry needs a positive score $p$. The RM's linear head outputs any real number $r$, and $e^r$ turns it into a positive one.
+  2. **Substitute:** $\Pr(c > r) = e^{r_c} / (e^{r_c} + e^{r_r})$
+  3. **Divide the top and bottom by $e^{r_c}$:** $= 1 / (1 + e^{r_r} / e^{r_c}) = 1 / (1 + e^{-(r_c - r_r)})$
+  4. **Recognize the sigmoid** $\sigma(x) = 1 / (1 + e^{-x})$: $\Pr(c > r) =$ **$\sigma(r_c - r_r)$**
+  5. **Loss = −log of this probability** (maximize the chance that the chosen answer wins): **$L = -\log \sigma(r_c - r_r)$**
+  - Check: $r_c = 2$, $r_r = 0.5$ → $e^2 / (e^2 + e^{0.5}) = 7.39 / 9.04 = 0.82 = \sigma(1.5)$ ✓
+- **Only the gap matters:** adding the same constant to both scores leaves the loss unchanged. **RM scores have no absolute meaning**, only their order does.
+- **Example:** $r_c = 2.0$, $r_r = 0.5$ → $\sigma(1.5) = 0.82$ → loss **0.20** (correct order). Swap them → $\sigma(-1.5) = 0.18$ → loss **1.70** (wrong order, large loss).
+- **Why use it for preferences:** people are better at saying "A is better than B" than at giving a reliable absolute score.
+</Callout>
+
+We can think of this as a negative log likelihood (NLL) loss, where the probability for NLL is given by the Bradley-Terry model. A visualization of the landscape for this loss is shown below, where we see that the loss is minimized when the chosen score is maximized and the rejected score is minimized. By empirically minimizing this loss function over a large preference dataset, we can (approximately) maximize the expected probability that chosen responses are preferred to rejected responses.
+
+![negative log likelihood loss visualization](../../../../assets/alignment/image-77.png)
+<p class="fig-cap">negative log likelihood loss visualization</p>
+
+### Normalizing the reward
+
+**Normalizing the reward.** After training, the RM outputs unnormalized scalar values. To lower the variance of the reward function (i.e., make sure the RM's output falls in a standard range), we can normalize the RM's output such that it assigns an average reward of zero over our preference dataset used for training.
+
+<Checkpoint q="What is the RM loss, where does it come from, and why do RM scores have no absolute meaning?">
+$L = -\log\sigma(r_c - r_r)$: substitute $p = e^r$ into Bradley-Terry, divide by $e^{r_c}$, recognize the sigmoid, take −log. It depends only on the gap, so adding the same constant to both scores changes nothing: only the order matters.
+</Checkpoint>
+
+## Implementing an RM
+
+```python
+from transformers import (
+    AutoTokenizer,
+    AutoModelForSequenceClassification,
+)
+import torch
+
+# Load a tiny model for sequence classification
+model_name = "google-bert/bert-base-uncased"
+tokenizer = AutoTokenizer.from_pretrained(
+    model_name,
+    trust_remote_code=True,
+)
+model = AutoModelForSequenceClassification.from_pretrained(
+    model_name,
+    trust_remote_code=True,
+)
+
+# Chosen prompt-response sequences
+chosen_seqs = [
+    "I love deep (learning) focus!",
+    "Cameron is great at explaining stuff",
+    "AGI is coming very soon...",
+]
+
+# Rejected prompt-response sequences
+rejected_seqs = [
+    "I'm not a fan of deep (learning) focus",
+    "Cameron doesn't know what he's talking about",
+    "AGI is fake and LLMs can't reason!",
+]
+
+# Tokenize the chosen / rejected sequences
+chosen_inps = tokenizer(
+    chosen_seqs,
+    return_tensors="pt",
+    padding=True,
+)
+rejected_inps = tokenizer(
+    rejected_seqs,
+    return_tensors="pt",
+    padding=True,
+)
+
+# Compute the RM's output
+rewards_chosen = model(**chosen_inps).logits[:, 0]
+rewards_rejected = model(**rejected_inps).logits[:, 0]
+
+# Compute the RM's loss
+loss = -torch.nn.functional.logsigmoid(
+    rewards_chosen - rewards_rejected
+).mean()
+print(loss)
+```
+
+**Real RM training example.** For a more practical view of what training an RM looks like at an LLM research lab, we can look at the RM [training script](https://github.com/allenai/open-instruct/blob/main/open_instruct/reward_modeling.py) in AI2's [OpenInstruct](https://github.com/allenai/open-instruct). This script implements distributed training of an RM—based upon OLMo-2 or OLMoE—using accelerate. The script is quite simple, and most of the code is actually just configuring the training process. We can parse through this training script to find the core RM training loop, copied below for reference.
+
+## Different Types of RMs
+
+So far, we have focused on the standard form of an RM, typically referred to as a classifier-based RM. However, RMs are just models that predict a preference score given a prompt and response, which we can implement in many ways.
+
+1. we can train a custom classifier like ArmoRM to serve as an RM.
+2. LLM-as-a-Judge models can also be used as an RM by simply prompting an LLM judge to provide a preference score; see below. These preference scores can then be taken as the reward signal during training with RL.
+
+![Prompt for single answer grading](../../../../assets/alignment/image-78.png)
+<p class="fig-cap">Prompt for single answer grading</p>
+
+Alternatively, we can use LLM judges to collect synthetic preference data—using prompts like the one shown below from AlpacaEval—and train an RM normally over this synthetic data, as is done by Constitutional AI  and RLAIF.
+
+![alpace eval](../../../../assets/alignment/image-79.png)
+<p class="fig-cap">alpace eval</p>
+
+**[Outcome Reward Models (ORMs)](/alignment/rewards/outcome-reward-models/)** and **[Process Reward Models (PRMs)](/alignment/rewards/process-reward-models/)** are two other commonly-used variants of RMs in the literature. ORMs, which are mostly used for reasoning tasks, predict the probability that a completion is the correct answer to a task. To train an ORM, we collect a preference dataset similarly to before, but each preference pair contains both an incorrect and a correct answer to a given question.
+
+> **note:** Unlike a standard RM that predicts the reward at a sequence level, the ORM predicts correctness on a per-token basis.
+
+![Verification training pipeline](../../../../assets/alignment/image-80.png)
+<p class="fig-cap">Verification training pipeline</p>
+
+Like ORMs, PRMs are used primarily for reasoning tasks and predict more granular outputs, but PRMs make predictions after every step of the reasoning process rather than after every token. Although PRMs have been used in a [variety of papers](https://arxiv.org/abs/2501.07301), collecting training data for PRMs is difficult, as they require granular supervision (i.e., a correctness signal at each step of the reasoning process).
+
+> "PRMs are reward models trained to output scores at every step in a chain of thought reasoning process. These differ from a standard RM that outputs a score only at an EOS token or a ORM that outputs a score at every token. Process Reward Models require supervision at the end of each reasoning step.
+
+<Callout variant="insight" title="Recall: standard RM vs ORM vs PRM">
+
+### 1. Two different questions; don't mix them up
+- **How many rewards does the policy get?** → outcome reward (1 per completion) or process reward (1 per reasoning step).
+- **How is the reward model trained, and where does it predict?** → standard RM, ORM, PRM.
+
+"An ORM outputs a score at **every token**" describes the **second** question: how the model is trained. When used as a reward, an ORM still gives **one outcome reward per completion** (usually the last token's score).
+
+### 2. Side by side
+| | Standard RM | ORM (outcome RM) | PRM (process RM) |
+|---|---|---|---|
+| Question it answers | "Which answer is **better**?" | "Will this answer be **correct**?" | "Is **this step** correct?" |
+| Dataset | Prompt + chosen + rejected | Prompt + full solution + **one correct/wrong label** | Prompt + solution split into steps + **a label for each step** |
+| Where it predicts | **Only at EOS** | **At every token** (same final label everywhere) | **At the end of each step** |
+| Loss | Ranking: $-\log \sigma(r_c - r_r)$ | Classification (BCE) at every token | Classification (BCE) at each step's end token |
+| Rewards the policy gets | 1 per completion | 1 per completion (the last token's score) | **1 per step** |
+| Label source | Humans or an AI judge comparing two answers | **Automatic**: check the final answer against ground truth | Hard: **human step annotation** (PRM800K) or **automatic via rollouts** (Math-Shepherd) |
+| Label cost | Medium | **Cheap** | **Expensive** |
+
+### 3. Datasets: one example of each
+```
+Standard RM   prompt:   "Explain gravity to a child"
+              chosen:   "Gravity is like an invisible pull..."   ← preferred
+              rejected: "Gravity is a fundamental interaction..."
+
+ORM           prompt:   "What is 17×24?"
+              solution: "17×20 + 17×4 = 340 + 78 = 418"
+              label:    0  (final answer wrong)
+
+PRM           prompt:   "What is 17×24?"
+              step 1: "17×24 = 17×20 + 17×4"  → ✅ 1
+              step 2: "= 340 + 78"            → ❌ 0
+              step 3: "= 418"                 → ❌ 0
+```
+
+### 4. Training: where the loss is applied
+```
+STANDARD RM  (two forward passes, one score each, at EOS)
+  [prompt + chosen]   → ... → EOS → r_c = 2.0 ┐
+  [prompt + rejected] → ... → EOS → r_r = 0.5 ┴→ loss = −log σ(r_c − r_r)
+
+ORM  (one pass; every token predicts the SAME final label)
+  tokens:  17×20   +    17×4   =    340+78   =418
+  target:   0      0     0     0      0        0     ← final answer wrong
+  output:  0.7    0.7   0.6   0.6    0.2      0.1    → BCE at every token
+  reward used for RL: 0.1 (last token) → one reward per completion
+
+PRM  (one pass; only step-end tokens predict, each with ITS OWN label)
+  step 1 ⏎ → target 1, output 0.9 ┐
+  step 2 ⏎ → target 0, output 0.2 ├→ BCE at each step end
+  step 3 ⏎ → target 0, output 0.1 ┘
+  rewards used for RL: 0.9, 0.2, 0.1 → one per step
+```
+**Why an ORM trains on every token:** each position learns "from what's written so far, will this end up correct?", much like a value function for correctness. That gives many training signals from a single label.
+**How PRM labels can be made automatically (Math-Shepherd idea):** from each step, let the model finish the solution several times. If most of those continuations reach the correct answer, label the step ✅.
+
+### 5. Mental model: which one to use?
+```
+Is there a checkable right answer (math result, unit tests)?
+├─ NO  → quality is a matter of preference (helpfulness, style, safety)
+│        → STANDARD RM (preference pairs)
+└─ YES
+   ├─ Can you check the answer directly during training?
+   │    → use a RULE-BASED VERIFIER (no learned RM needed; RLVR)
+   ├─ Need a learned scorer (e.g. best-of-N reranking, answer not checkable at use time)?
+   │    → ORM (cheap labels from answer checking)
+   └─ Long multi-step reasoning: need to know WHERE it went wrong, or to guide a search step by step?
+        → PRM (best credit assignment, most expensive labels, easier to game)
+```
+
+### 6. Analogy
+- **Standard RM** = a judge comparing **two essays** and picking the better one.
+- **ORM** = an examiner who only cares about the **final answer**, but practices guessing it while reading each line.
+- **PRM** = a teacher who **marks every line of working**, so you can see exactly where the mistake happened.
+</Callout>
+
+<Checkpoint q="When used as a reward, how many rewards does an ORM give per completion, and how many does a PRM give?">
+An ORM still gives one outcome reward per completion (usually the last token's score), even though it is trained at every token. A PRM gives one reward per reasoning step.
+</Checkpoint>
+
+## The Role of Reward Models in Post-Training
+
+![RLHF Training Pipeline](../../../../assets/alignment/image-81.png)
+<p class="fig-cap">RLHF Training Pipeline</p>
+
+> "We find that the neural RMs may suffer from reward hacking in the large-scale reinforcement learning process. Retraining the reward model needs additional training resources and it complicates the whole training pipeline."
+
+**Reward hacking.** Going further, RMs are subject to [reward hacking](/alignment/rewards/reward-hacking/). The RM may spuriously assign high rewards to low quality completions or—more generally—be exploited in a way that allows the policy to receive high rewards without actually solving the desired task. Interestingly, reward hacking is a key limitation that prevents scaling up training with RLHF—our policy will eventually find an exploit for the RM if we continue to train it for long enough. In contrast, verifiable rewards are more difficult (though not impossible) to hack, allowing reasoning models to be trained more extensively (i.e., for more iterations) when using RLVR.
+
+**Other use cases for RMs.** Beyond their use in RL training, RMs have a variety of other use cases. For example, RMs are commonly used for i) Best-of-N sampling and inference-time scaling (see above), ii) evaluation, iii) rejection sampling, iv) data filtering and much more! Despite these many use cases, we usually evaluate the performance of an RM based upon:
+
+- **Accuracy:** an RM's ability to correctly identify the chosen response in a pair.
+- **Downstream performance:** the performance of an LLM that is RL finetuned with a particular RM.
+- **Inference-time scaling:** the performance boost achieved by using a particular RM in a Best-of-N sampling pipeline.
+
+## RewardBench: Evaluating Reward Models for Language Modeling
+
+Many practical choices are involved in training an RM; e.g., selecting the type of reward model to be used, choosing a policy to initialize the RM, setting the number of training epochs and more. However, most practical details of creating RMs are poorly documented. In [1], authors solve this issue by creating a standard benchmark—called RewardBench—for evaluating RMs. By evaluating a wide range of RMs on RewardBench, we can determine the impact of various practical choices on both RM performance and the performance of downstream LLMs trained with a given RM. From this analysis, we emerge with a better grasp of how RMs work and a set of best practices for creating high-quality RMs.
+
+<Checkpoint q="Name three ways an RM is evaluated.">
+Accuracy (identifying the chosen response in a pair), downstream performance (an LLM RL-finetuned with the RM), and inference-time scaling (the boost in a Best-of-N pipeline).
+</Checkpoint>

@@ -1,0 +1,583 @@
+---
+title: 'Group Relative Policy Optimzation (GRPO)'
+description: 'GRPO: a group-relative advantage instead of a critic, PPO''s clipped surrogate with the KL in the loss, a PyTorch implementation and process rewards; then GRPO++: GSPO, DAPO, Dr. GRPO, truncated importance sampling (TIS) and CISPO.'
+tags: [alignment, rl, grpo, dapo, gspo, dr-grpo, cispo, methods]
+format: learn
+sidebar:
+  order: 5
+level: advanced
+prerequisites: [alignment/methods/ppo, alignment/methods/reinforce-and-rloo, alignment/foundations/kl-divergence]
+related: [alignment/methods/dpo, alignment/methods/policy-gradient-map, alignment/rewards/reward-hacking]
+created: 2026-12-13
+last_reviewed: 2026-12-13
+review_interval_days: 7
+key_formulas:
+  - label: GRPO advantage (outcome reward)
+    tex: 'A_i=\frac{r_i-\mathrm{mean}(r_1,\ldots,r_G)}{\mathrm{std}(r_1,\ldots,r_G)}'
+    symbols:
+      - { s: 'G', m: 'completions sampled per prompt (the group)' }
+      - { s: 'r_i', m: 'reward of completion i' }
+  - label: GRPO loss
+    tex: '\mathcal{L}=-\frac{1}{G}\sum_i\frac{1}{|o_i|}\sum_t\Big[\min\big(r_{i,t}A_i,\ \mathrm{clip}(r_{i,t},1-\epsilon,1+\epsilon)A_i\big)-\beta\,\mathrm{KL}_{k3}\Big]'
+    symbols:
+      - { s: 'r_{i,t}', m: 'π_θ / π_old for token t of completion i' }
+      - { s: '|o_i|', m: 'length of completion i' }
+recall:
+  answer: |
+    **GRPO** keeps PPO's clipped surrogate and multiple updates per batch but drops the critic: it samples a group of G completions per prompt and sets A_i = (r_i − mean)/std over the group, broadcast to every token. It needs more samples per prompt but far less memory (3 models, 1 trained). The KL to π_ref (k3) goes into the loss, recomputed each step with gradients, unlike PPO's detached k1 in the reward. With process rewards, normalize all step rewards in the group and give each token the reward-to-go.
+
+    **Fixes.** **GSPO:** a sequence-level, length-normalized (geometric-mean) importance ratio and clipping, for stability on long sequences and MoE (Qwen 3). **DAPO:** clip-higher (ε_low = 0.2, ε_high = 0.28) against entropy collapse, dynamic sampling (drop all-same-reward groups), token-level loss over the batch, overlong filtering and a soft overlong penalty. **Dr. GRPO:** drop the std (difficulty bias) and replace ÷|o_i| with ÷ a constant (length bias); its advantage equals RLOO's up to a constant.
+
+    **TIS** multiplies by a truncated importance ratio between learner and sampler engines (training-inference mismatch). **CISPO** clips the PPO ratio but uses it as a stop-gradient weight, so rare "fork" tokens still get gradient.
+  chains:
+    - claim: 'Groups with all-equal rewards give no learning signal.'
+      because: 'Every advantage r_i − mean is zero.'
+    - claim: '÷|o_i| makes long wrong answers cheap.'
+      because: 'A = −1 spread over 1,000 tokens is −0.001 per token vs −0.01 over 100 tokens.'
+    - claim: 'Including a completion''s own reward in the mean is not a bias.'
+      because: 'r_i − r̄ = (K−1)/K × the leave-one-out advantage: just a scale factor.'
+    - claim: 'Clipping can cause entropy collapse.'
+      because: 'It emphasizes high-probability tokens and punishes low-probability exploratory tokens.'
+  numbers:
+    - { value: '×2 / ×3', meaning: 'std scaling of a correct answer with 4 of 8 vs 1 of 8 correct (+0.50 → +1.00, +0.875 → +2.65)' }
+    - { value: 'ε_high = 0.28', meaning: 'DAPO''s clip-higher upper bound (ε_low = 0.2)' }
+    - { value: '16', meaning: 'policy updates per batch in MiniMax-M1 (CISPO)' }
+  traps:
+    - 'PPO''s KL is not computed once per run: it is recomputed at every rollout and fixed only within that batch.'
+    - 'TIS''s ratio (learner vs sampler engines) is different from PPO''s ratio (current vs old policy).'
+    - 'DAPO''s token-level loss still weights longer sequences more; Dr. GRPO''s constant decouples aggregation from length.'
+  redraw: 'The GRPO pipeline: G completions per prompt → rewards → group mean/std → one advantage per completion → PPO-style clipped token loss + k3 KL.'
+practice:
+  recall:
+    - q: 'How does GRPO estimate the advantage without a critic?'
+      type: concept
+      level: 1
+      a: |
+        **Answer.** It samples a group of G completions per prompt, subtracts the group mean reward and divides by the group std. Every token in completion i gets A_i.
+    - q: 'RLOO vs GRPO vs Dr. GRPO?'
+      type: compare
+      level: 2
+      a: |
+        **RLOO:** K/(K−1)·(r_i − r̄), plain REINFORCE loss, KL in the reward. **GRPO:** (r_i − r̄)/std, PPO clipping, ÷|o_i|, KL in the loss. **Dr. GRPO:** r_i − r̄, token sum ÷ a constant. Dr. GRPO = RLOO's advantage up to a constant scale.
+    - q: 'KL to π_ref in PPO vs GRPO?'
+      type: compare
+      level: 2
+      a: |
+        **PPO:** in the reward, once per batch at rollout (old log probs), detached, k1. **GRPO:** in the loss, recomputed at every gradient step with the current π_θ, gradients flow, k3.
+    - q: 'What problem does GSPO address and how?'
+      type: concept
+      level: 2
+      a: |
+        **Answer.** Token-level ratios are high variance (especially for long sequences and MoE) while the advantage is sequence level. GSPO uses a sequence-level ratio (geometric mean of token ratios, length-normalized, computed from summed log probs) and clips at the sequence level. Adopted for Qwen 3.
+    - q: 'List DAPO''s modifications.'
+      type: concept
+      level: 2
+      a: |
+        Clip-higher (decoupled ε_low = 0.2, ε_high = 0.28), dynamic sampling (filter all-same-reward groups and keep sampling until the batch is full), token-level loss averaged over all tokens in the batch, overlong filtering, and a soft overlong length penalty.
+    - q: 'What are Dr. GRPO''s two biases and fixes?'
+      type: concept
+      level: 2
+      a: |
+        **Question-level difficulty bias:** dividing by the std inflates advantages for too-easy or too-hard prompts → drop the std. **Response-level length bias:** ÷|o_i| → sum token losses and divide by a constant (MAX_TOKENS).
+  grill:
+    - q: 'With 4 of 8 correct vs 1 of 8 correct, what does GRPO''s std do to a correct answer''s advantage?'
+      type: calculate
+      level: 2
+      a: |
+        **Answer.** 4/8: r − r̄ = +0.50 → +1.00 (×2). 1/8: +0.875 → +2.65 (×3). These prompts get extra weight just because the group agreed.
+    - q: 'Why do responses grow longer under GRPO''s ÷|o_i|?'
+      type: why
+      level: 2
+      a: |
+        **Answer.** A wrong answer with A = −1 gives −0.01 per token at 100 tokens but −0.001 at 1,000. Long wrong answers are penalized less per token, so when unsure, writing more is safer.
+    - q: 'TIS vs CISPO: both use an importance ratio. What is different?'
+      type: compare
+      level: 3
+      a: |
+        **TIS:** ratio between learner and sampler engines (system mismatch, e.g. vLLM at low precision vs FSDP), truncated one-sided at ρ and multiplied in.
+        **CISPO:** the usual PPO/GRPO ratio, clipped and used as a stop-gradient weight so clipped tokens still contribute gradient.
+    - q: 'Why do rare "fork" tokens matter for CISPO?'
+      type: why
+      level: 3
+      a: |
+        **Answer.** Reflective tokens like "wait" are rare and low-probability in the base model; after the first update their ratio jumps and PPO-style clipping masks them for later updates. With 16 updates per batch (MiniMax-M1), that damages training; CISPO keeps their gradient.
+    - q: 'Token-level vs sequence-level TIS?'
+      type: compare
+      level: 3
+      a: |
+        **Answer.** Token-level ratios introduce bias relative to sequence-level importance sampling; sequence-level ratios tend to have higher variance. It is a bias-variance tradeoff; neither is clearly superior.
+  runit:
+    - prompt: 'A group of 8 answers has 1 correct (reward 1) and 7 wrong (reward 0). What is GRPO''s advantage for the correct answer (population std)?'
+      code: |
+        import numpy as np
+        r = np.array([1.0] + [0.0] * 7)
+        A = (r - r.mean()) / (r.std() + 1e-8)
+        print("r - mean:", round(r[0] - r.mean(), 3))
+        print(round(A[0], 2))
+      answer: 2.65
+      tolerance: 0.01
+      explain: 'Mean 0.125, std √(0.125·0.875) = 0.331, so (1 − 0.125)/0.331 = 2.65: the raw +0.875 is scaled ×3.'
+  explain:
+    prompt: Explain GRPO and its main fixes in under a minute.
+    script: |
+      GRPO is PPO without the critic. For each prompt you sample a group of completions, score them, and give every token of a completion the same advantage: its reward minus the group mean, divided by the group standard deviation. The loss is PPO's clipped surrogate, and the KL to the reference goes into the loss with the k3 estimator.
+
+      Several fixes followed. GSPO uses a sequence-level, length-normalized ratio for stability. DAPO raises the upper clip to avoid entropy collapse, drops groups where every answer got the same reward, averages the loss over tokens, and handles overlong answers. Dr. GRPO removes the std and the per-response length normalization, which biased difficulty and length. Truncated importance sampling corrects for the inference engine and the trainer disagreeing on probabilities, and CISPO keeps clipped tokens' gradients by using the clipped ratio as a fixed weight.
+references:
+  - title: 'Shao et al. (2024). DeepSeekMath (GRPO)'
+    url: https://arxiv.org/abs/2402.03300
+  - title: 'DeepSeek-AI (2025). DeepSeek-R1'
+    url: https://arxiv.org/abs/2501.12948
+  - title: 'Zheng et al. (2025). Group Sequence Policy Optimization (GSPO)'
+    url: https://arxiv.org/abs/2507.18071
+  - title: 'Yu et al. (2025). DAPO: An Open-Source LLM Reinforcement Learning System at Scale'
+    url: https://arxiv.org/abs/2503.14476
+  - title: 'Liu et al. (2025). Understanding R1-Zero-Like Training: A Critical Perspective (Dr. GRPO)'
+    url: https://arxiv.org/abs/2503.20783
+  - title: 'Yao et al. (2025). Your Efficient RL Framework Secretly Brings You Off-Policy RL Training (TIS)'
+    url: https://fengyao.notion.site/off-policy-rl
+  - title: 'MiniMax (2025). MiniMax-M1 (CISPO)'
+    url: https://arxiv.org/abs/2506.13585
+changelog: []
+---
+import Callout from '../../../../components/Callout.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+
+Despite its effectiveness and widespread use, [PPO](/alignment/methods/ppo/) has practical drawbacks. Most notably, it requires training a value model—or critic—alongside the policy, which increases memory consumption, compute overhead, and training complexity. Group Relative Policy Optimization (GRPO) builds on PPO by proposing a simpler technique for estimating the advantage.
+
+In particular, GRPO estimates the advantage by sampling multiple completions—or a "group" of completions—for each prompt and forming a baseline from the rewards of these completions.
+
+> "We introduce the Group Relative Policy Optimization (GRPO), a variant of Proximal Policy Optimization (PPO). GRPO foregoes the critic model, instead estimating the baseline from group scores, significantly reducing training resources.
+
+This group-derived baseline replaces the role of the value function, which allows GRPO to forgo training a critic. Eliminating the critic can substantially reduce memory consumption and compute. GRPO does introduce the additional cost of sampling multiple completions per prompt, but the algorithm tends to be much simpler and lightweight relative to actor-critic methods like PPO.
+
+## Advantage estimation in GRPO
+
+**Advantage estimation in GRPO.** Instead of using a learned value model, GRPO estimates the advantage by sampling multiple completions for each prompt in the batch and using the formulation shown below to compute the advantage.
+
+![Advantage computation in GRPO](../../../../assets/alignment/image-57.png)
+<p class="fig-cap">Advantage computation in GRPO</p>
+
+In GRPO, completions to the same prompt form a group, and we calculate the advantage relative to other rewards observed in the group—hence, the name "group relative" policy optimization! More specifically, the advantage for completion $i$ is calculated by first subtracting the mean reward over the group from $r_i$, then dividing this difference by the standard deviation of rewards over the group.
+
+Interestingly, GRPO combines aspects of the [MDP and bandit formulations](/alignment/foundations/rl-for-llms/#bandit-formulation) discussed earlier. In an outcome-reward setting, the rewards and group-relative advantages are computed at the sequence level, and every token in the completion receives the same advantage. As we will see, however, GRPO still uses a token-level objective that broadcasts this sequence-level advantage to all tokens.
+
+Because GRPO estimates the advantage entirely from the rewards in a group, we usually need to sample a relatively large number of completions per prompt to obtain a stable policy gradient estimate. PPO and REINFORCE can operate with only one sampled completion per prompt, but GRPO needs multiple completions to construct the group-relative baseline. Notably, this strategy is very similar to that of [RLOO](/alignment/methods/reinforce-and-rloo/#reinforce-leave-one-out-rloo).
+
+Both methods avoid learning a value function and instead compare multiple completions sampled for the same prompt to compute the advantage
+
+In fact, we can even show that certain variants of GRPO like Dr. GRPO match the advantage estimation of RLOO up to a constant scaling factor.
+
+<Callout variant="insight" title="Recall: RLOO vs GRPO vs Dr. GRPO (K samples per prompt)">
+| | Advantage $A_i$ | Loss normalization |
+|---|---|---|
+| **RLOO** | $r_i$ − average of the *other* K−1 = K/(K−1)·($r_i - \bar r$) | Per completion |
+| **GRPO** | ($r_i - \bar r$) / **std(r)** | Average over each response's tokens (÷ \|o_i\|) |
+| **Dr. GRPO** | $r_i - \bar r$ (**no std**) | Token sum ÷ a **constant** (e.g. the max length) |
+
+**Same in all three:** a group baseline instead of a critic; one advantage per completion, copied to every token.
+**Different:** GRPO and Dr. GRPO use PPO's **clipped ratio** with several updates per batch, and put the KL in the **loss** (k3). RLOO uses a plain REINFORCE loss, one update per batch, with the KL in the **reward**.
+Including its own reward in the mean is **not** a bias: $r_i - \bar r$ = (K−1)/K · ($r_i$ − leave-one-out average), which is just a scale factor.
+</Callout>
+
+<Callout variant="insight" title="Dr. GRPO: removing GRPO's two biases (from Understanding R1-Zero-Like Training, 2025)">
+**Bias 1: dividing by std over-weights prompts that are too easy or too hard.** When almost every answer in the group gets the same reward, the std is small, and dividing by it inflates the advantages.
+- Balanced prompt (4 of 8 correct): correct answer $r_i - \bar r$ = +0.50 → GRPO **+1.00** (×2)
+- Hard prompt (1 of 8 correct): correct answer $r_i - \bar r$ = +0.875 → GRPO **+2.65** (×3)
+
+These prompts get extra weight just because the group agreed, not because they are more useful to learn from.
+**Fix:** don't divide by std. Use $A_i = r_i - \bar r$.
+
+**Bias 2: per-response length averaging (÷ |o_i|) makes long wrong answers cheap.** A wrong answer with A = −1 gives each token −0.01 at 100 tokens, but only −0.001 at 1,000 tokens. Longer wrong answers are penalized **less per token**, so the model learns that when it's unsure, **writing more is safer**. Responses grow longer without getting better. For correct answers it's the reverse: short correct answers get bigger updates per token.
+**Fix:** sum the token losses and divide by a **constant** (for example the max generation length) that is the same for every response. Every token then gets the same weight, whatever the response's length.
+
+**Result:** Dr. GRPO's advantage is $r_i - \bar r$ = (K−1)/K × RLOO's advantage, the same up to a constant. Responses stay shorter and the model uses fewer tokens, with similar or better accuracy. It's still GRPO in every other way: group baseline, clipped ratio, no critic.
+</Callout>
+
+<Checkpoint q="How does GRPO get a baseline without a critic, and what does it cost?">
+It samples a group of completions per prompt and computes $A_i = (r_i - \text{mean})/\text{std}$ over the group, the same for every token of completion $i$. It removes the critic (memory, compute) but needs multiple completions per prompt.
+</Checkpoint>
+
+## Surrogate loss
+
+**Surrogate loss.** Despite estimating the advantage differently, GRPO uses a surrogate loss that is nearly identical to that of PPO. Just as in PPO, $\pi_{old}$ denotes the policy that generated the rollouts and $\pi_\theta$ denotes the policy being optimized. GRPO adopts the same importance ratio and applies PPO-style clipping when performing multiple updates over sampled rollouts; see below.
+
+![GRPO surrogate loss](../../../../assets/alignment/image-58.png)
+<p class="fig-cap">GRPO surrogate loss</p>
+
+The above expression is formulated as a loss function—rather than an expectation over completions—that is averaged over tokens from multiple completions in a group. GRPO adopts a different approach for estimating the advantage but retains PPO's methods for reusing rollouts and constraining policy updates.
+
+We also see above that GRPO incorporates the [KL penalty](/alignment/foundations/kl-divergence/) into the surrogate loss rather than into the reward. This choice connects to the two KL regularization strategies that were introduced earlier.
+
+In PPO, we saw that the sampled KL penalty is incorporated into the reward. We compute this KL penalty once with the old log probabilities, then detach and hold it fixed during the policy updates. In the original GRPO objective, the KL penalty is instead included directly into the (differentiable) loss function. As a result, GRPO actually recomputes the KL term during optimization, and gradients are allowed to flow through it.
+
+<Callout variant="insight" title="Recall: KL to π_ref in PPO vs GRPO">
+| | PPO | GRPO |
+|---|---|---|
+| Where it goes | In the **reward**: $r_t$ −= β·KL_t | In the **loss**: + β·KL |
+| When it's computed | **Once per batch**, at rollout, using π_old's log probs | **At every gradient step**, using the current π_θ |
+| Changes during the batch's 2–4 epochs? | No: fixed (detached) | Yes: recomputed each step |
+| Gradient flows through it? | No. It only shapes the reward, then the advantage | Yes. It directly pulls π_θ toward π_ref |
+| Estimator | k1 (log π − log π_ref) | k3 (r − 1 − log r, always ≥ 0) |
+
+**Common mix-up:** PPO's KL is *not* computed once for the whole training run. It's recomputed at **every new rollout** and held fixed only **within that batch's updates**.
+</Callout>
+
+<Callout variant="insight" title="Recall: rollout, batch, step, epoch: when each KL is computed">
+Example: 64 prompts per batch · 8 answers per prompt (the group) · 4 minibatches · 2 PPO epochs.
+```
+ITERATION 1
+│
+├─ 1. ROLLOUT  (generate data; no training)
+│     Take 64 prompts → the model writes 8 answers each → 512 completions
+│     Score them (reward model), save π_old log probs, π_ref log probs
+│     ← PPO computes the KL here, once
+│
+├─ 2. UPDATE on those same 512 completions
+│     Split into 4 MINIBATCHES of 128
+│
+│     PPO epoch 1:  mb1 → step 1 | mb2 → step 2 | mb3 → step 3 | mb4 → step 4
+│     PPO epoch 2:  mb1 → step 5 | mb2 → step 6 | mb3 → step 7 | mb4 → step 8
+│                   ← GRPO recomputes the KL at each of these 8 steps
+│
+└─ 3. Throw the 512 completions away. π_old = the updated model.
+
+ITERATION 2 → the next 64 prompts → new rollout → 8 more steps ...
+```
+**Rollout** = generate and score (no learning) · **Batch** = all 512 · **Minibatch** = 128 · **Step** = one weight update · **PPO epoch** = one pass over the *same* batch · **Iteration** = rollout + its updates.
+In GRPO, the 8 answers per prompt are the **group** used for the group-relative advantage.
+</Callout>
+
+## Memory consumption
+
+**Memory consumption.** In PPO, we train both the policy and a learned value model or critic. Depending on the implementation, the critic can be a separate model or share a backbone with the policy. In either case, training a critic introduces additional activations, gradients, optimizer state, and compute. Additionally, we must run inference for the reference policy and (potentially) a reward model. Therefore, we are managing up to four different models in PPO—the policy, reference policy, critic, and reward model—two of which are being trained!
+
+## GRPO implementation
+
+**GRPO implementation.** Finally, we will conclude our discussion of GRPO with a concrete PyTorch implementation; see below. This implementation presents two options for approximating the KL divergence. So far, the implementations we have seen use the $k_1$ estimator. However, authors in specifically choose to adopt the $k_3$ estimator because it is non-negative for every sampled action and typically provides a lower-variance estimate relative to $k_1$ if the distributions are close. These different estimators are denoted as `kl_div_k1` and `kl_div_k3` in the code below, but only the $k_3$ estimator is used to match the setting of
+
+```python
+import torch
+
+# B - number of prompts
+# G - completions sampled per prompt
+# L - sequence length
+# V - vocabulary size
+
+# constants
+kl_beta = 0.1
+grpo_eps = 0.2
+num_grpo_epochs = 4
+
+# sample G completions for each prompt
+# compute (trajectory-level) rewards
+with torch.no_grad():
+    completions = policy.generate(
+        prompts,
+        n=G,
+    )
+
+    # repeat each prompt G times to match its completions
+    repeated_prompts = prompts.repeat_interleave(G, dim=0)
+
+    rewards = reward_model(
+        repeated_prompts, completions
+    )                                               # (B*G,)
+
+# input_ids contains prompt + completion tokens
+input_ids = torch.cat(
+    [repeated_prompts, completions], dim=-1
+)                                                   # (B*G, L)
+
+# causal shift
+sampled_ids = input_ids[:, 1:]                      # (B*G, L-1)
+
+# completion_mask: (B*G, L-1)
+# masks out prompt and padding tokens
+
+# get log probs under policy that generated the rollout
+# these remain fixed during all GRPO updates on this batch
+with torch.no_grad():
+    old_logits = policy(input_ids)                  # (B*G, L, V)
+    old_logits = old_logits[:, :-1, :]              # (B*G, L-1, V)
+
+    old_per_token_logps = torch.log_softmax(
+        old_logits, dim=-1
+    )
+    old_per_token_logps = old_per_token_logps.gather(
+        dim=-1,
+        index=sampled_ids.unsqueeze(-1)
+    ).squeeze(-1)                                   # (B*G, L-1)
+
+# get log probs of the same actions under reference policy
+with torch.no_grad():
+    reference_logits = reference_policy(input_ids)
+    reference_logits = reference_logits[:, :-1, :]
+
+    reference_per_token_logps = torch.log_softmax(
+        reference_logits, dim=-1
+    )
+    reference_per_token_logps = reference_per_token_logps.gather(
+        dim=-1,
+        index=sampled_ids.unsqueeze(-1)
+    ).squeeze(-1)                                   # (B*G, L-1)
+
+# compute group-relative advantages
+grouped_rewards = rewards.view(B, G)                # (B, G)
+
+reward_mean = grouped_rewards.mean(
+    dim=-1, keepdim=True
+)                                                   # (B, 1)
+
+reward_std = grouped_rewards.std(
+    dim=-1, keepdim=True, correction=0,
+)                                                   # (B, 1)
+
+advantages = (
+    grouped_rewards - reward_mean
+) / (reward_std + 1e-8)                            # (B, G)
+
+advantages = advantages.view(B * G, 1)              # (B*G, 1)
+
+# perform multiple GRPO updates over same rollout data
+for _ in range(num_grpo_epochs):
+
+    # policy forward pass
+    logits = policy(input_ids)                      # (B*G, L, V)
+    logits = logits[:, :-1, :]                      # (B*G, L-1, V)
+
+    # get current log probs of sampled actions
+    per_token_logps = torch.log_softmax(
+        logits, dim=-1
+    )
+    per_token_logps = per_token_logps.gather(
+        dim=-1,
+        index=sampled_ids.unsqueeze(-1)
+    ).squeeze(-1)                                   # (B*G, L-1)
+
+    # compute policy ratio
+    policy_ratio = torch.exp(
+        per_token_logps - old_per_token_logps
+    )                                               # (B*G, L-1)
+
+    clipped_policy_ratio = torch.clamp(
+        policy_ratio,
+        min=1.0 - grpo_eps,
+        max=1.0 + grpo_eps,
+    )
+
+    # compute clipped policy loss
+    policy_loss = -torch.min(
+        policy_ratio * advantages,
+        clipped_policy_ratio * advantages,
+    )                                               # (B*G, L-1)
+
+    # compute k1 sampled KL estimate
+    kl_div_k1 = (
+        per_token_logps - reference_per_token_logps
+    )                                                   # (B*G, L-1)
+
+    # compute k3 KL estimate used in the original GRPO formulation
+    log_ratio = (
+        reference_per_token_logps - per_token_logps
+    )
+
+    kl_div_k3 = (
+        torch.exp(log_ratio) - log_ratio - 1
+    )                                                   # (B*G, L-1)
+
+    # use k3 estimator in GRPO loss
+    loss = policy_loss + kl_beta * kl_div_k3
+
+    # aggregate across completion tokens
+    loss = (
+        (loss * completion_mask).sum(dim=-1)
+        / completion_mask.sum(dim=-1)
+    ).mean()
+
+    # update policy
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+```
+
+## Handling process rewards
+
+**Handling process rewards.** Most implementations of GRPO—including our implementation presented above—use an outcome-reward setting because it is a common setting for LLMs. However, we can modify the advantage estimation in GRPO to support [process rewards](/alignment/rewards/process-reward-models/) by:
+
+1. Normalizing rewards based on the mean and standard deviation of all process rewards observed in the group.
+2. Computing the advantage of each token as the sum of normalized rewards for following steps (i.e., the reward-to-go) in the reasoning trajectory.
+
+<Callout variant="insight" title="Recall: GRPO with process rewards (a PRM scores each reasoning step)">
+1. **Normalize:** pool **every step reward from every completion in the group**: r̃ = (r − mean) / std.
+2. **Reward-to-go:** a token's advantage = the sum of r̃ for **its own step and all later steps**. Tokens in the same step share it.
+
+**Example:** A = 0.9, 0.8, 0.9 (good) · B = 0.9, **0.2, 0.1** (goes wrong at step 2). Pool mean 0.63, std 0.34.
+
+| Tokens in… | A | B |
+|---|---|---|
+| Step 1 | +2.03 | −2.03 |
+| Step 2 | +1.26 | **−2.80** ← most blamed |
+| Step 3 | +0.77 | −1.55 |
+
+B's mistake step gets the most blame. (With an outcome reward, every token in B would get the same score.) B's good step 1 is still negative, because reward-to-go includes the bad steps that follow it.
+**Gain:** per-step credit **without a critic**. **Cost:** you need a PRM, which is harder to train and can be gamed.
+</Callout>
+
+When using outcome rewards, each token is assigned the same advantage by GRPO, but this approach changes when using process rewards. The advantage is estimated for each token based on rewards observed in following steps of the trajectory, which changes depending on the position of a token. Additionally, we must now consider all rewards—including multiple rewards in each trajectory—when computing the mean and standard deviation metrics for GRPO.
+
+<Checkpoint q="Where does GRPO put the KL penalty, and how does that differ from PPO?">
+In the loss, with the $k_3$ estimator, recomputed at every gradient step with the current $\pi_\theta$ and with gradients flowing through it. PPO puts a $k_1$ KL in the reward, computed once per batch at rollout and held fixed (detached) during that batch's updates.
+</Checkpoint>
+
+## GRPO++: Extensions, Improvements, and Tricks for GRPO
+
+The GRPO algorithm exploded in popularity after the release of DeepSeek-R1 [9] as many researchers began to replicate or extend results from the paper. Despite details of the model being openly published, fully replicating the training pipeline for DeepSeek-R1 proved non-trivial, leading many subsequent works to propose tweaks to the GRPO algorithm. In this section, we will overview many of the key modifications that are now commonly adopted for better RL training.
+
+### Group Sequence Policy Optimization (GSPO)
+
+Group Sequence Policy Optimization (GSPO) modifies the GRPO objective by computing the policy ratio on a sequence level rather than at the token level. The GRPO loss introduces a misalignment between how the model is optimized and how rewards (or advantages) are assigned:
+
+1. Advantage is computed at the sequence level (in an outcome reward setting).
+2. Policy ratios—and the loss in general—are computed at the token level.
+
+per-token policy ratios tend to have high variance during RL training, which increases the variance of policy gradients and, in turn, leads to training instability. Specifically, the high variance of policy ratios can lead a single token to dominate the loss expression or even cause numerical instability during the RL training process. This problem is particularly acute when training LLMs on long sequences or using large, sparse Mixture-of-Experts models.
+
+To protect against this variance, token-level importance ratios are clipped in the range $[1 - \epsilon, 1 + \epsilon]$. PPO-style clipping limits the contribution of token-level policy ratios that improve the surrogate objective too aggressively. When clipping becomes active for a token, the objective is constant with respect to that token's policy ratio and, therefore, the token has zero contribution to the policy gradient. Because each token receives its own importance ratio, the variance in token-level ratios across a sequence can be high. GSPO argues that this token-level noise accumulates across long completions and can destabilize the policy gradient—we can solve this problem by using sequence-level importance ratios and clipping.
+
+![GSPO loss foundation](../../../../assets/alignment/image-59.png)
+<p class="fig-cap">GSPO loss foundation</p>
+
+The key idea of GSPO is to compute importance ratios for the sequence rather than each token. Once we have derived the sequence-level importance ratio, the GSPO training objective is almost identical to that of GRPO; see above. We apply clipping to the sequence-level importance ratio, use the same advantage, and take a minimum of clipped and unclipped objectives at the sequence level.
+
+The sequence-level importance ratio can be derived by factorizing the probability of a sequence into a product of individual token probabilities. However, authors in [10] choose to define the sequence-level importance ratio using the logarithmic form of a geometric mean, which is defined as shown below. This geometric mean is taken over token-level policy ratios, which normalizes the sequence-level policy ratio by the length of the sequence. By using this approach, we ensure that importance ratios for sequences of different lengths are comparable, as well as improve numerical stability—especially for long sequences—by formulating the ratio as a sum over logprobs instead of a product over raw probabilities.
+
+![Geometric mean definition](../../../../assets/alignment/image-60.png)
+<p class="fig-cap">Geometric mean definition</p>
+
+GSPO improves training stability, sample efficiency, and overall performance. The stability of GSPO is found to be especially useful when training large MoE models, such as Qwen3-235B-A22B. For these reasons, GSPO was adopted in the training process for the popular Qwen 3 model series.
+
+<Checkpoint q="What mismatch does GSPO fix, and how is its sequence ratio defined?">
+GRPO's advantage is sequence level but its ratios (and loss) are token level; noisy token ratios accumulate on long completions and MoE models. GSPO uses a sequence-level ratio, the geometric mean of the token ratios (a length-normalized sum of log-prob differences), and clips at the sequence level.
+</Checkpoint>
+
+### Decoupled Clip and Dynamic sAmpling Policy Optimization (DAPO)
+
+Decoupled Clip and Dynamic sAmpling Policy Optimization (DAPO)
+It is not a single algorithm, but rather a training recipe that is composed of several useful modifications to the vanilla GRPO optimizer.
+vanilla GRPO suffers from notable issues like:
+
+1. **Entropy collapse:** the entropy of the model's next token distribution collapses during the training process. Probability mass is primarily assigned to a single token and outputs are more deterministic.
+2. **Reward noise:** the training reward is very noisy and does not steadily increase during the RL training process.
+3. **Training instability:** the training process is unstable and may diverge.
+
+To solve these issues, authors in propose a suite of tricks that can be used in tandem. First, the entropy collapse problem in GRPO is shown to be caused by the fact that clipping emphasizes high probability tokens and punishes low probability (exploratory) tokens. The "clip higher" approach is proposed in to solve this issue by decoupling lower and upper clipping bounds. Specifically, we clip in the range $[1 - \epsilon_{low}, 1 + \epsilon_{high}]$, where $\epsilon_{low} = 0.2$ (default setting in GRPO) and $\epsilon_{high} = 0.28$ in GSPO. Increasing $\epsilon_{high}$ prevents entropy collapse and improves overall GRPO performance; see below.
+
+![Accuracies on AIME and Entropy of actor model in GSPO](../../../../assets/alignment/image-61.png)
+<p class="fig-cap">Accuracies on AIME and Entropy of actor model in GSPO</p>
+
+As RL training progresses, the number of samples for which all completions in a group are accurate increases. Such groups have zero advantage and, in turn, no impact on the policy gradient. As a result, these groups effectively reduce the batch size in GRPO, leading to noisier gradient estimates and degraded sample efficiency. Dynamic sampling is proposed in GSPO  to solve this problem by:
+
+1. Filtering prompt groups where all completions receive the same reward (i.e., either perfect or zero accuracy).
+2. Continuing to sample prompt groups until we have a full batch.
+
+This approach can increase the cost of constructing a batch, as we dynamically continue sampling prompts until the batch is full. However, we see in GSPO that this cost is offset by the improved sample efficiency of RL training; see below.
+
+![Training progress before and after applying dynamic sampling](../../../../assets/alignment/image-62.png)
+<p class="fig-cap">Training progress before and after applying dynamic sampling</p>
+
+Finally, DAPO also proposes a modified loss aggregation strategy and a new approach for handling completions that exceed the maximum sequence length. Vanilla GRPO aggregates token-level losses by i) computing the average loss in each sequence and ii) averaging sequence-level losses in the batch. However, this approach introduces a subtle bias—tokens within longer sequences have relatively less contribution to the overall batch gradient. To solve this, DAPO computes a token-level loss that is simply averaged over all tokens in the batch; see below.
+
+![DAPO algorithm](../../../../assets/alignment/image-63.png)
+<p class="fig-cap">DAPO algorithm</p>
+
+For overlong samples, DAPO uses overlong filtering, which removes truncated responses from the policy-gradient loss due to having an unreliable reward signal. Additionally, a length-based penalty term is introduced to the reward to apply a "soft" punishment to completions that are too long. Instead of assigning a hard negative reward to any completion that exceeds the maximum sequence length, authors in DAPO argue that we should slowly increase the overlong penalty to its maximum value as we approach the maximum sequence length. This approach provides a smooth length penalty from which the model can effectively learn.
+
+<Checkpoint q="Name DAPO's four modifications and the problem each one addresses.">
+Clip-higher ($\epsilon_{high} = 0.28 > \epsilon_{low} = 0.2$) against entropy collapse; dynamic sampling (drop all-same-reward groups, keep sampling until the batch is full) against shrinking effective batches; token-level loss averaged over all tokens in the batch against under-weighting tokens in long sequences; overlong filtering plus a soft overlong penalty for truncated responses.
+</Checkpoint>
+
+### GRPO Done Right (Dr. GRPO)
+
+![Bias in GRPO](../../../../assets/alignment/image-64.png)
+<p class="fig-cap">Bias in GRPO</p>
+
+GRPO Done Right (Dr. GRPO) outlined two key sources of bias that exist in the vanilla GRPO algorithm (depicted above):
+
+1. **Response-level length bias:** GRPO normalizes the summed loss of tokens in each sequence by the total number of tokens in that sequence, leading to biased gradient updates based on the length of each response.
+2. **Question-level difficulty biases:** the standard deviation term in the denominator of the advantage formulation in GRPO causes the advantage to become very large for questions that are either too easy (i.e., most responses have a reward of one) or too hard (i.e., most responses have a reward of zero).
+
+To solve the first bias, Dr. GRPO aggregates the loss by summing token-level losses in a sequence and dividing this sum by a fixed constant MAX_TOKENS, thus removing response length from the aggregation process. The difference between this loss aggregation strategy and that of DAPO is nuanced. In DAPO, each token in the batch has an equal contribution to the gradient. As a result, DAPO still places more emphasis upon longer sequences in a batch, as these sequences have a larger ratio of total tokens (even if all tokens are weighted equally across the batch). On the other hand, replacing the sequence-level average with division by a fixed constant in Dr. GRPO effectively decouples aggregation from response lengths and, in turn, protects against length-based optimization bias.
+
+The question-level difficulty bias is handled by removing the standard deviation term from the advantage estimator; see below. By making these two changes, Dr. GRPO improves training stability and efficiency, while making the resulting model more token efficient (i.e., responses are not artificially long).
+
+![Dr. GRPO](../../../../assets/alignment/image-65.png)
+<p class="fig-cap">Dr. GRPO</p>
+
+### Truncated Importance Sampling (TIS)
+
+Truncated Importance Sampling (TIS) attempts to address mismatches in token probabilities introduced by efficient RL training frameworks. As we know, there are two main operations that occur during RL training: i) sampling rollouts and ii) computing policy updates. In modern RL frameworks, these operations are usually handled via separate engines:
+
+- Optimized inference engines like vLLM or SGLang—often with lower precision inference (e.g., int8 or fp8) for extra efficiency—are used to generate rollouts.
+- Distributed training frameworks like FSDP or DeepSpeed are used to compute policy updates.
+
+Given that generating rollouts consumes the majority of compute during RL, this approach is usually necessary—we want the inference process to be as efficient as possible. However, the use of separate engines can also introduce non-negligible differences in the token probabilities produced by each engine; see below.
+
+![Token probaility difference](../../../../assets/alignment/image-66.png)
+<p class="fig-cap">Token probaility difference</p>
+
+Additionally, this difference in token probabilities is not easy to fix by simply standardizing implementations across engines. Authors in TIS investigate several code interventions to decrease the gap in token probabilities with little success, and this process would have to be repeated for every combination of engines used for RL training. Instead, a more flexible approach is proposed in TIS that uses an importance sampling term to automatically correct for this engine mismatch during RL within the policy gradient expression. The exact expression is shown below and is formulated as a REINFORCE-style policy update.
+
+![Policy gradient with different engines and TIS](../../../../assets/alignment/image-67.png)
+<p class="fig-cap">Policy gradient with different engines and TIS</p>
+
+The above expression explicitly uses a different engine for sampling rollouts (sampler) and computing policy updates (learner). The importance ratio between these two engines is simply the quotient of probabilities from learner and sampler engines. Importantly, the importance ratio introduced by TIS is distinct from the PPO or GRPO policy ratio discussed before. PPO compares the current policy against the old policy and captures policy staleness introduced by optimization. Instead, TIS compares probabilities produced by learner and sampler engines in the RL infrastructure, aiming to correct system mismatches that may exist even when engines use the same model parameters.
+
+In TIS, authors truncate this importance ratio by capping it at a maximum value ρ. This differs from the clipping in PPO or GRPO in two important ways:
+
+1. **TIS directly truncates the importance ratio:** The ratio is replaced by min(r_t, ρ) and this truncated value is used to weight the policy-gradient term. In PPO or GRPO, by contrast, we construct both clipped and unclipped surrogate objectives and take their minimum, so a policy ratio outside the clipping interval may not be automatically clipped.
+2. **TIS uses a one-sided upper bound:** ratios above ρ are capped to prevent extreme up-weighting. In contrast, PPO and GRPO use a two-sided clipping interval, but the minimum in the objective makes this clipping directional—the upper bound is active for positive advantages, while the lower bound is active for negative advantages.
+
+The practical application of TIS is quite simple—we just compute the truncated importance ratio and multiply our policy gradient expression by this ratio. As shown below, including this importance ratio in the policy gradient has a huge impact on RL training stability and model performance, leading to quick adoption of TIS in popular training frameworks (e.g., verl and OpenInstruct).
+
+![DAPO QWEN2.5 32B INT 8](../../../../assets/alignment/image-68.png)
+<p class="fig-cap">DAPO QWEN2.5 32B INT 8</p>
+
+We formulated TIS above using a sequence-level importance ratio with REINFORCE. However, we can also create a token-level formulation with PPO or GRPO; see below. As we can see, the truncated importance ratio is computed in addition to the other components of the PPO-style policy gradient expression. We then multiply the existing expression by this correction term, and this can be done either at the sequence level—similarly to the gradient expression used by GSPO—or at a token level—as in the normal expression for PPO or GRPO.
+
+![](../../../../assets/alignment/image-69.png)
+
+Token-level TIS is commonly used in practice because it integrates nicely with PPO and GRPO objectives and is relatively simple to implement. However, recent analyses argue that:
+
+- Token-level importance ratios introduce bias relative to a sequence-level importance-sampling formulation.
+- Sequence-level importance ratios tend to yield higher variance.
+
+Therefore, neither choice is clearly superior—this is a bias-variance tradeoff. The best formulation may depend on the exact training setup being used.
+
+### Clipped Importance Sampling-Weight Policy Optimization (CISPO)
+
+Clipped Importance Sampling-Weight Policy Optimization (CISPO) [14] is another recent RL variant that, similarly to TIS, builds upon a REINFORCE-style objective with an added importance ratio. When using a PPO-style clipping approach, we know any token that is clipped from the objective has no contribution to the policy gradient. In [14], authors observe empirically that the important "fork" tokens in the model's reasoning trace (e.g., "aha" or "wait") are rare and are initially assigned low probabilities in the base model. Due to the importance of these tokens, their probability usually increases drastically after the first policy update, leading these tokens to have a very large importance ratio—that is then clipped by the PPO objective—for subsequent policy updates.
+
+> "We found that tokens associated with reflective behaviors… were typically rare and assigned low probabilities by our base model. During policy updates, these tokens were likely to exhibit high [importance ratio] values. As a result, these tokens were clipped out after the first on-policy update, preventing them from contributing to subsequent off-policy gradient updates… These low-probability tokens are often crucial for stabilizing entropy and facilitating scalable RL." - from [14]
+
+As a result, important fork tokens are usually masked from the PPO-style loss after the first policy update for a batch of data. Although this masking may not always be an issue (i.e., most standard RL setups perform only ~2-4 updates on each batch of sampled data), MiniMax-M1 performs 16 policy updates for each batch of data. Therefore, important tokens being masked out of the loss after only one or a few updates can significantly damage training efficiency. To solve this issue, authors adopt the modified REINFORCE-style loss shown below. As we can see, CISPO adopts some of the recommendations proposed by DAPO [11] as well, including the token-level loss formulation to correct for length biases.
+
+![CISPO loss](../../../../assets/alignment/image-70.png)
+<p class="fig-cap">CISPO loss</p>
+
+This loss formulation applies a stop gradient to the clipped importance ratio, ensuring that each token contributes to the loss even when it is clipped. Put differently, the importance ratio is used as a weight that controls the contribution of a token to the policy gradient. Clipping in CISPO puts a cap on this weight, ensuring no single token is over-amplified due to a large importance ratio.
+
+![Clipping in the grpo loss](../../../../assets/alignment/image-71.png)
+<p class="fig-cap">Clipping in the grpo loss</p>
+
+When we look at the GRPO objective, the clipping mechanics are quite different; see above. In particular, token probabilities are only present in the importance ratio, and the gradient flows through the token probability terms inside the importance ratio. When the importance ratio is clipped, the gradient for that token is zero and there is no contribution to the policy gradient. The modified clipping approach used by CISPO ensures that all tokens contribute to the policy gradient, improving the stability and efficiency of RL; see below.
+
+![](../../../../assets/alignment/image-72.png)
+
+The loss formulation of CISPO and TIS look quite similar, but these algorithms—despite both using an importance ratio—aim to solve different issues. CISPO uses the same importance ratio found in PPO and GRPO. Rather than using clipping to suppress the policy gradient once a token's ratio moves outside the preferred range, however, CISPO clips the ratio and uses it as a stop-gradient importance weight. The clipped ratio controls the magnitude of a token's contribution to the policy gradient, rather than eliminating this contribution. In contrast, TIS uses an importance ratio between training and inference engines to correct for a system-induced mismatch. Therefore, CISPO and TIS both use importance-weighted policy-gradient objectives but address different forms of mismatch.
+
+**Further reading.** Although we have covered the most prominent variants and tricks for GRPO in this section, a wide variety of research has been published on this topic. Please see the link below for a full deep dive on GRPO modifications.
+
+<Checkpoint q="TIS vs CISPO: what does each ratio compare, and what does each do with it?">
+TIS: the ratio of learner-engine to sampler-engine probabilities (a system mismatch even with the same weights), truncated one-sided at ρ and multiplied into the policy gradient. CISPO: the usual PPO/GRPO ratio (current vs old policy), clipped and used as a stop-gradient weight, so clipped tokens (like rare "fork" tokens) still contribute gradient.
+</Checkpoint>
