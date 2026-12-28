@@ -44,6 +44,8 @@ const cards: PracticeCard[] = items.map((it) => {
 });
 
 const learn = entry.data.format === 'learn';
+// Learn pages without a recall card use the practice questions as their "Test yourself" quiz.
+const quizOnly = learn && !entry.data.recall;
 // Q&A hub pages show their own questions inside the hub, not again below it.
 const hub = (entry.data.qna_hub_slugs ?? []).length > 0;
 const sources: string[] = learn ? [] : entry.data.sources ?? [];
@@ -65,8 +67,8 @@ const references = (entry.data.references ?? []).filter((r: { url?: string }) =>
 {
 	cards.length > 0 && !hub && (
 		<>
-			<h2 id="practice" class="extras-heading" data-qr-keep={learn ? '' : undefined}>
-				Practice
+			<h2 id={quizOnly ? 'test-yourself' : 'practice'} class="extras-heading" data-qr-keep={learn ? '' : undefined}>
+				{quizOnly ? 'Test yourself' : 'Practice'}
 			</h2>
 			<div class="practice-wrap" data-qr-keep={learn ? '' : undefined}>
 				<Practice client:visible cards={cards} />

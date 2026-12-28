@@ -1,0 +1,1344 @@
+---
+title: 'Shrinking the KV Cache: KV Cache → MQA → GQA → MLA'
+format: learn
+concept_links: false
+sidebar:
+  order: 3
+  label: 'KV Cache, MQA, GQA and MLA'
+level: advanced
+prerequisites: [transformers/attention/scaled-dot-product-attention, transformers/attention/multi-head-attention]
+related: [transformers/attention/flash-attention, transformers/position/rope]
+created: 2026-12-22
+last_reviewed: 2026-12-22
+practice:
+  recall:
+    - q: 'What does a KV cache store, what does it save, and what does it not save?'
+      type: concept
+      level: 1
+      a: |
+        **Stores:** the key and value of every past token, in every layer and for every KV head.
+
+        **Saves:** the re-projection. Each step computes $q$, $k$, $v$ for one token only.
+
+        **Does not save:** the attention itself. The new query still meets every stored key, and the whole cache is read at each step. It also does not speed up prefill.
+    - q: 'Compare MHA, MQA, GQA and MLA in one sentence each: what is stored per token, and what does a head get?'
+      type: concept
+      level: 2
+      a: |
+        **MHA:** $h$ keys and values; each head has its own.
+
+        **MQA:** one key and value; all heads share it.
+
+        **GQA:** $G$ keys and values; the heads in a group share one.
+
+        **MLA:** one learned latent plus a small position key; each head reads its own key and value out of the latent.
+    - q: 'Why is prefill limited by compute and decode limited by memory bandwidth?'
+      type: why
+      level: 2
+      a: |
+        **Prefill** sends the whole prompt through as a matrix. Each weight is loaded once and used for every prompt token: hundreds of operations per byte.
+
+        **Decode** sends one token. Each weight and each cached number is loaded and used about once: about 1 operation per byte.
+
+        An H100 can do about 295 operations per byte loaded, so prefill keeps it busy and decode leaves it waiting.
+    - q: '"MQA is 32 times faster than MHA because it does 32 times less work." What is wrong?'
+      type: trap
+      level: 2
+      a: |
+        The arithmetic of the attention scores is unchanged: all $h$ query heads still score every key.
+
+        What shrinks by $h$ is the **cache bytes**. That helps because decode waits for memory. The step also reads the weights, so the total speed-up is smaller than $h$.
+  grill:
+    - q: 'You serve a model with 16 GB of weights on an 80 GB GPU. Its cache needs 128 KiB per token. How many tokens fit, and what batch size does that allow at 16K context?'
+      type: calculate
+      level: 2
+      a: |
+        **Free memory:** about 64 GB.
+
+        **Tokens:** $64 \times 10^9 / 131{,}072 \approx 488{,}000$.
+
+        **Batch:** $488{,}000 / 16{,}384 \approx 29$ sequences, before any other overhead.
+    - q: 'Your team wants to swap GQA for MLA in an already trained model to cut serving memory. What do you say?'
+      type: scenario
+      level: 3
+      a: |
+        **It is not a serving switch.** The latent and the up-projections are learned together, so the model must be trained, or at least retrained, with MLA.
+
+        **Check the serving setup too.** If heads are split over 8 GPUs, GQA-8 keeps 256 numbers per token on each GPU and MLA keeps 576 on every one.
+
+        **And the kernels.** MLA needs its own prefill and decode paths, and about 4 times the decode arithmetic of GQA-8.
+    - q: 'Why did DeepSeek-V2 not simply apply RoPE to the full key, as Llama does?'
+      type: why
+      level: 3
+      a: |
+        **What breaks.** The rotation lands between the query and $W_{UK}^{(i)\top}$, and it is different for each cached token. So there is no single absorbed query any more.
+
+        **The cost.** One product per head per cached token: about 137G operations per step at 8K tokens instead of 2.2G.
+
+        **The fix.** Put position in a separate 64-number part with a key shared by all heads, and leave the content part unrotated.
+  runit:
+    - prompt: 'A model has 32 layers, 8 KV heads and head size 128, in 16-bit. How many GB is the cache for 16 sequences of 4,096 tokens? (1 GB = $10^9$ bytes)'
+      code: |
+        layers, kv_heads, d_head, n_bytes = 32, 8, 128, 2
+        tokens, batch = 4096, 16
+        per_token = 2 * layers * kv_heads * d_head * n_bytes   # 2 = one key + one value
+        print("bytes per token:", per_token)
+        print(round(per_token * tokens * batch / 1e9, 2))
+      answer: 8.59
+      tolerance: 0.02
+      explain: 'Each token takes 131,072 bytes. With 65,536 tokens in total that is 8.59 GB. Every factor is linear, so doubling the batch or the context doubles it.'
+---
+
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Lesson3 from '../../../../components/figures/Lesson3';
+import imgkv_00_no_cache from '../../../../assets/attention/kv_00_no_cache.png';
+import imgkv_01_decode_step from '../../../../assets/attention/kv_01_decode_step.png';
+import imgkv_02_layers from '../../../../assets/attention/kv_02_layers.png';
+import imgkv_05_prefill_decode from '../../../../assets/attention/kv_05_prefill_decode.png';
+import imgkv_06_memory_bound from '../../../../assets/attention/kv_06_memory_bound.png';
+import imgkv_07_mha_vs_mqa from '../../../../assets/attention/kv_07_mha_vs_mqa.png';
+import imgkv_08_mqa_crosstalk from '../../../../assets/attention/kv_08_mqa_crosstalk.png';
+import imgkv_09_gqa_layout from '../../../../assets/attention/kv_09_gqa_layout.png';
+import imgkv_10_gqa_dial from '../../../../assets/attention/kv_10_gqa_dial.png';
+import imgkv_14_gqa_to_mla from '../../../../assets/attention/kv_14_gqa_to_mla.png';
+import imgkv_16_query_compression from '../../../../assets/attention/kv_16_query_compression.png';
+import imgkv_17_mla_decode_absorb from '../../../../assets/attention/kv_17_mla_decode_absorb.png';
+import imgkv_18_mla_decoupled_rope from '../../../../assets/attention/kv_18_mla_decoupled_rope.png';
+import imgkv_15_mla_prefill_decode from '../../../../assets/attention/kv_15_mla_prefill_decode.png';
+import imgkv_13_cache_per_token from '../../../../assets/attention/kv_13_cache_per_token.png';
+
+<NoteBox kind="meta">
+
+*Builds on: [scaled dot-product attention](/transformers/attention/scaled-dot-product-attention/) ([causal masking](/transformers/attention/scaled-dot-product-attention/#7-masking-a-preview)), [multi-head attention](/transformers/attention/multi-head-attention/) (heads, $d_k = d/h$)*
+*Papers: [Shazeer (2019)](https://arxiv.org/abs/1911.02150); [Ainslie et al. (2023, GQA)](https://arxiv.org/abs/2305.13245); [DeepSeek-AI (2024, DeepSeek-V2, MLA)](https://arxiv.org/abs/2405.04434); [Su et al. (2021, RoPE)](https://arxiv.org/abs/2104.09864); [Pope et al. (2022)](https://arxiv.org/abs/2211.05102); [Kwon et al. (2023, vLLM/PagedAttention)](https://arxiv.org/abs/2309.06180); [Liu et al. (2024, KIVI)](https://arxiv.org/abs/2402.02750); [Hooper et al. (2024, KVQuant)](https://arxiv.org/abs/2401.18079); [Jiang et al. (2023, Mistral 7B)](https://arxiv.org/abs/2310.06825); [Xiao et al. (2024, StreamingLLM)](https://arxiv.org/abs/2309.17453); [Zhang et al. (2023, H2O)](https://arxiv.org/abs/2306.14048)*
+
+</NoteBox>
+
+## 1. How a Model Writes Text, One Token at a Time
+
+A decoder-only model generates text in a loop:
+
+1. Feed in the tokens so far, $x_1 \dots x_t$.
+2. Run one forward pass. The output at the **last** position gives a probability for every possible next token.
+3. Pick a token $x_{t+1}$, append it, and go back to step 1 with $t+1$ tokens.
+
+Every turn of the loop is a full forward pass over the whole sequence so far. To see what that pass does, take a model with **one attention layer and one head**; many layers come in [section 4](#4-does-it-still-hold-with-many-layers). Stack the $t$ token vectors into a matrix $X$ ($t \times d$):
+
+$$
+Q = XW_Q, \quad K = XW_K, \quad V = XW_V \qquad O = \text{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + \text{causal mask}\right) V
+$$
+
+Row $i$ of $Q$, $K$, $V$ is token $i$’s query $q_i$, key $k_i$ and value $v_i$. Row $i$ of $O$ is token $i$’s output $o_i$. The [causal mask](/transformers/attention/scaled-dot-product-attention/#7-masking-a-preview) lets row $i$ use only keys $k_1 \dots k_i$. The prediction of $x_{t+1}$ is made from $o_t$, the last row.
+
+Now run the loop for three steps and colour what each step computes:
+
+<Lesson3 client:visible scene="noCache" image={imgkv_00_no_cache} alt={"Steps 2, 3 and 4 without a cache: the last query, score row and output plus the new key and value are new; the old keys and values are needed again but were already computed; old queries, score rows and outputs are not needed"} />
+
+<div class="fig-caption">
+
+*One attention layer, one head, at steps 2–4. Orange is new at that step. Blue is needed for the prediction but was already computed, with the same value, at an earlier step. Light grey isn't needed for the prediction at all.*
+
+</div>
+
+<NoteBox kind="recall">
+
+**Recall:** Generation is a loop of full forward passes, one per new token. Each pass computes a query, key and value for every token so far, a causal score matrix, and an output row for every token. Only the last output row is used to predict the next token.
+
+</NoteBox>
+
+<Checkpoint q={"The model has generated 500 tokens and wants the 501st. Without a cache, how many output rows does the pass compute, and how many does it use?"}>
+It computes 500 rows, one per token so far, and uses one: the last row, which predicts the next token.
+</Checkpoint>
+
+## 2. Computing Token *T*: Store Nothing, or Store K and V
+
+Say we are at token $T$ and need its output. Write the attention for that one row:
+
+$$
+o_T = \sum_{j=1}^{T} \text{softmax}_j\!\left(\frac{q_T \cdot k_j}{\sqrt{d_k}}\right) v_j
+$$
+
+List what goes in:
+
+- **one query**, $q_T$: the new token's own;
+- **$T$ keys**, $k_1 \dots k_T$: one from every token so far;
+- **$T$ values**, $v_1 \dots v_T$: one from every token so far.
+
+So token $T$ can't be computed from itself alone. It needs a key and a value from **every** earlier token (the blue cells in the figure).
+
+**Option A: store nothing.** At step $T$ we only have the tokens $x_1 \dots x_T$, so every key and value must be projected again: $k_j = x_j W_K$, $v_j = x_j W_V$. One projection is a $d$-vector times a $d \times d_k$ matrix, i.e. $d\,d_k$ multiply-adds. Cost of step $T$ (one layer, one head):
+
+| Part | Count | Multiply-adds |
+|---|---|---|
+| projections: $q_T$, $T$ keys, $T$ values | $2T + 1$ | $(2T+1)\, d\, d_k$ |
+| attention: $T$ scores, then a weighted sum of $T$ values | — | $2T\, d_k$ |
+
+Of the $2T+1$ projections, $2(T-1)$ are old keys and values. Each was already computed at an earlier step and comes out the same, because it is the same token times the same weights. That is pure repetition.
+
+**Option B: store every key and value once computed.** At step $T$, $k_1 \dots k_{T-1}$ and $v_1 \dots v_{T-1}$ are already stored, so we compute only what is new: $q_T$, $k_T$, $v_T$.
+
+| Part | Count | Multiply-adds |
+|---|---|---|
+| projections: $q_T$, $k_T$, $v_T$ | 3 | $3\, d\, d_k$ |
+| attention: unchanged, since $q_T$ must still meet all $T$ keys | — | $2T\, d_k$ |
+
+**With numbers.** Take $d = 4096$, $d_k = 128$, $T = 1000$ (computed):
+
+| Step $T = 1000$ | Option A: store nothing | Option B: store K, V |
+|---|---|---|
+| projections | 2001 × 524,288 ≈ **1.05 billion** | 3 × 524,288 ≈ **1.6 million** |
+| attention | 256,000 | 256,000 |
+
+Without storage the step is almost all re-projection: 574× more work in total (667× for the projections alone). Over a whole generation of $N$ tokens, Option A does $\sum_{T=1}^{N}(2T+1) = N^2 + 2N$ projections (1,002,000 for $N = 1000$), and Option B does $3N$ (3,000).
+
+**What storing does not remove.** The attention part, $2T\,d_k$, is the same in both options and still grows with $T$: the new query must be compared with every stored key and must weight every stored value. Storing K and V removes the re-projection, not the reading. Sections [6](#6-how-big-the-cache-is)–[8](#8-grouped-query-attention-gqa-the-middle-ground) show that this reading, and the memory it needs, becomes the new bottleneck.
+
+<NoteBox kind="watch">
+
+**Watch out:** Option A is already the cheapest way to work without storing anything, and it still costs about 574× more than Option B. A plain forward pass costs even more (≈1.70 billion at $T = 1000$), because it also recomputes the old queries, old score rows and old outputs that $o_T$ never uses: the light-grey cells in the figure.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** Token $T$’s output needs its own query plus the keys and values of all $T$ tokens. Storing nothing means re-projecting $2(T-1)$ old keys and values at every step, about $N^2$ projections over a generation. Storing them means 3 projections per step. The attention part, comparing with all $T$ keys, stays in both.
+
+</NoteBox>
+
+<Checkpoint q={"At step $T = 2000$, how many projections does each option need, and which part of the work is the same in both?"}>
+Storing nothing: $2T + 1 = 4001$. Storing K and V: 3. The attention part, $2T\,d_k$, is the same in both, because the new query must still meet all $T$ keys.
+</Checkpoint>
+
+## 3. The KV Cache: One Step
+
+Option B is the **KV cache**: one stored K matrix and one stored V matrix, each growing by one row per token. One step:
+
+1. Compute $q_T = x_T W_Q$, $k_T = x_T W_K$, $v_T = x_T W_V$.
+2. Append $k_T$ to the K cache and $v_T$ to the V cache.
+3. Compute $o_T = \text{softmax}(q_T K_{\text{cache}}^\top / \sqrt{d_k})\, V_{\text{cache}}$, one row.
+
+```python
+# h: vector of the newest token, shape (1, d)
+K_cache = np.vstack([K_cache, h @ W_k])   # write: one new row
+V_cache = np.vstack([V_cache, h @ W_v])   # write: one new row
+q = h @ W_q                               # the only query needed
+a = softmax(q @ K_cache.T / np.sqrt(d_k)) # (1, T): read every key
+out = a @ V_cache                         # (1, d_v): read every value
+```
+
+No mask is needed, because the cache holds only past tokens. In the toy model, running this step by step gives the same outputs as full recomputation (largest difference $1.3 \times 10^{-15}$, i.e. rounding). The cache changes how much work is done, not the result.
+
+<Lesson3 client:visible scene="decodeStep" image={imgkv_01_decode_step} alt={"One decode step with a cache: the new token x_T passes through W_Q, W_K and W_V to give q_T, k_T and v_T; k_T and v_T are appended to the caches; q_T is compared with every cached key, and the softmax weights combine every cached value into o_T"} />
+
+<div class="fig-caption">
+
+*One step with a cache ($T = 5$). Only the new token goes through $W_Q$, $W_K$, $W_V$; the old keys and values (blue) are read from the cache. Weights are illustrative.*
+
+</div>
+
+**Why keep K and V, but not Q or O?** The roles differ:
+
+- A token's **query** is the question it asks. It is asked once, at its own step, and never again.
+- A token's **key and value** are what it offers to every **later** token's question. Every future step reads them.
+- A token's **output** $o_j$ was used once, to predict $x_{j+1}$, and that has already happened.
+- A **score** such as $q_T \cdot k_1$ contains $q_T$, which is new at every step. At step $T+1$ the score needed is $q_{T+1} \cdot k_1$, so old scores can't be reused.
+
+So the cache holds exactly what future steps will read, and nothing else.
+
+**How it sits in memory.** Real code keeps one K and one V tensor per layer with a shape like `(batch, kv_heads, seq_len, head_dim)` (Hugging Face's layout, from memory) and appends along `seq_len`. The order of the axes varies between kernels, but the content is the same.
+
+<NoteBox kind="recall">
+
+**Recall:** The KV cache stores every key and value once computed; each step computes only the new token's $q$, $k$, $v$, appends $k$ and $v$, and attends from the one new query over the whole cache. Keys and values are kept because every later step reads them; queries, scores and outputs are used once. The result is the same, but the projections per step drop from $2T+1$ to 3.
+
+</NoteBox>
+
+<Checkpoint q={"Why is the query of an old token not cached, while its key is?"}>
+A query is used once, at its own step. A key is compared with the query of every later token, so every future step needs it.
+</Checkpoint>
+
+## 4. Does It Still Hold With Many Layers?
+
+**The question.** So far we used one layer, where an old key is obviously unchanged: $k_j = x_j W_K$. In layer 2, the input at position $j$ is not $x_j$ but layer 1's output at $j$, which attention built from tokens $1 \dots j$. So a deeper-layer key depends on earlier tokens too. Could a new token change it?
+
+**The answer: no, because of the causal mask.**
+
+1. Layer 1's output at $j$ uses only tokens $1 \dots j$.
+2. So layer 2's $k_j$ and $v_j$, built from that output, use only tokens $1 \dots j$.
+3. The same holds in every layer above.
+
+A later token never reaches position $j$, so its keys and values in every layer are final once computed.
+
+**The consequence.** Keep **one K cache and one V cache per layer**. At each step only the new token travels up the network: in every layer it computes its $q$, $k$, $v$, appends $k$ and $v$ to that layer's cache, and attends over it.
+
+<Lesson3 client:visible scene="layers" image={imgkv_02_layers} alt={"The new token's vector goes up through three layers; at each layer it appends its key and value to that layer's cache and attends over it; the cached rows for tokens 1 to 3 are not recomputed"} />
+
+<div class="fig-caption">
+
+*One cache per layer; only the new token is processed. MLPs and norms are omitted.*
+
+</div>
+
+<NoteBox kind="recall">
+
+**Recall:** A deeper-layer key depends on earlier tokens, but never on later ones, because of the causal mask. So keys and values are final in every layer, each layer keeps its own cache, and only the new token passes through the network.
+
+</NoteBox>
+
+<Checkpoint q={"Would the KV cache still be correct in a model without a causal mask, where each token attends to later tokens too?"}>
+No. A new token would change the outputs of earlier positions, and so their keys and values in the next layers. The stored rows would be out of date.
+</Checkpoint>
+
+## 5. Two Phases: Prefill and Decode
+
+Generation runs in two phases with different shapes, and they are slow for different reasons. To see why, we need one fact about the hardware.
+
+**A GPU has two speeds.** It **computes** at one rate and **reads from its memory** at another. On an H100 SXM in [BF16](/foundations/numerics/floating-point-formats/):
+
+- compute: about 989 trillion operations per second (989 TFLOPS dense);
+- memory bandwidth: 3.35 TB/s from GPU memory (HBM) to the compute units.
+
+So $989 \times 10^{12} / 3.35 \times 10^{12} \approx 295$: **the chip can do about 295 operations in the time it reads one byte.** For any piece of work, count its **arithmetic intensity**, the operations done per byte loaded:
+
+- far **above 295**: the compute units are the bottleneck. The work is **compute-bound**.
+- far **below 295**: the compute units sit waiting for data. The work is **memory-bound**.
+
+### Prefill
+
+**Definition.** Prefill is the first forward pass. All $P$ prompt tokens are known before generation starts, so they go through the model **together**, as one $P \times d$ matrix $X$. With the causal mask, this gives every prompt position its output in one pass, and the keys and values of all $P$ tokens fill the empty cache. The last position's output predicts the first new token. [Pope et al.](https://arxiv.org/abs/2211.05102): *"we can run the model over all $B \times L_{\text{input}}$ many tokens in parallel, in a single forwards pass ... We call this step prefill."*
+
+**Why it is compute-bound.** Every weight product is **matrix × matrix**. Take one $d \times d$ weight $W$ (two bytes per number) applied to the $P$ prompt rows:
+
+| | Count |
+|---|---|
+| Operations for $XW$ | $2Pd^2$ (each of $P \cdot d$ outputs needs $d$ multiply-adds) |
+| Bytes loaded | $2d^2$ for $W$, plus $2Pd$ for $X$ and $2Pd$ for the output |
+| Intensity | $\dfrac{2Pd^2}{2d^2 + 4Pd} = \dfrac{Pd}{d + 2P}$ |
+
+The key point: $W$ is loaded **once** and used for **all $P$ rows**. At $d = 4096$, a 1000-token prompt gives $\frac{1000 \cdot 4096}{4096 + 2000} \approx 672$ operations per byte, well above 295. (The crossover is near $P \approx 345$.) Attention is matrix form too: $QK^\top$ is $(P \times d_k)(d_k \times P)$, and its cost grows like $P^2$.
+
+So prefill keeps the compute units busy, and its time is set by how much arithmetic there is. For Llama-3-8B on one H100 with a 1000-token prompt, the ideal compute time is about 16.8 ms, against 4.8 ms to read the weights. Prefill sets the **time to first token**.
+
+### Decode
+
+**Definition.** Decode is every pass after prefill: **one token in, one token out.** The input of step $T$ is the token chosen at step $T-1$, so the steps run one after another, never in parallel. Each step does what the KV-cache section described: project the one new token, append its $k$ and $v$, attend over the whole cache.
+
+**Why it is memory-bound: follow the bytes.** The weights (16.1 GB for Llama-3-8B in BF16) and the cache live in GPU memory. The compute units have only a small on-chip memory, far too small to hold the weights. So in every decode step, layer by layer:
+
+1. Load $W_Q$, $W_K$, $W_V$ from GPU memory to the chip, multiply them by **one** vector, and move on. Then the same for $W_O$ and the MLP weights.
+2. Load this layer's K and V cache, all $T$ rows, for one dot product per key and one weighted-sum term per value.
+
+Nothing loaded is reused, and the next step loads it all again. Now count the intensity:
+
+- **A weight:** the same formula with $P = 1$ gives $\frac{d}{d + 2} \approx 1$ operation per byte.
+- **A cached number:** used in one multiply-add (2 operations), and it is 2 bytes, so again about 1 operation per byte.
+
+About 1, against the 295 the chip could do. **The compute units are idle more than 99% of the time**, waiting for bytes. For Llama-3-8B with an 8K-token cache: moving 16.1 GB of weights and 1.07 GB of cache takes about 5.1 ms, while the arithmetic takes about 0.02 ms. Decode sets the **time per output token**, and that time is roughly
+
+$$
+\text{time per token} \approx \frac{\text{weight bytes} + \text{cache bytes}}{\text{memory bandwidth}}.
+$$
+
+This is why the rest of this note cares about cache **bytes**: every byte of cache is read again at every step.
+
+| | Prefill | Decode |
+|---|---|---|
+| Tokens per pass | all $P$ prompt tokens | 1 |
+| Weight products | matrix × matrix | vector × matrix |
+| Attention scores | $P \times P$ (causal) | $1 \times T$ |
+| Cache | filled from empty | one row appended, all rows read |
+| Operations per byte | hundreds ($\approx 672$ at $P = 1000$) | about 1 |
+| Limited by | compute | memory bandwidth |
+| Sets | time to first token | time per output token |
+
+<Lesson3 client:visible scene="prefillDecode" image={imgkv_05_prefill_decode} alt={"Top: prefill sends the whole prompt matrix through W_Q, W_K and W_V, fills the empty cache with K and V, computes a P by P masked score matrix and P outputs. Bottom: decode sends one token through the same weights, appends one row to the cache, computes one row of scores over the whole cache and one output, which becomes the next input"} />
+
+<div class="fig-caption">
+
+*The same four steps in both phases. Prefill works on matrices (every weight is used for $P$ rows); decode works on one vector per step and reads the whole cache.*
+
+</div>
+
+<Lesson3 client:visible scene="memoryBound" image={imgkv_06_memory_bound} alt={"Left: weights (16.1 GB) and KV cache (1.07 GB at 8K tokens) sit in GPU memory and must cross a 3.35 TB/s link to the compute units every decode step. Right: for Llama-3-8B on an H100, prefill of 1000 tokens needs 16.8 ms of compute against 4.8 ms of memory traffic; one decode step needs 0.021 ms of compute against 5.1 ms of memory traffic"} />
+
+<div class="fig-caption">
+
+*Where decode time goes. Ideal times at peak speed (Llama-3-8B in BF16, one H100 SXM, batch 1), computed in `experiments/kv_cache_check.py`. Real kernels reach less than peak, but the gap of about 250× does not close.*
+
+</div>
+
+<NoteBox kind="watch">
+
+**Watch out:** "Memory-bound" is about memory **bandwidth** (bytes per second), not memory **capacity** (GB). A decode step can fit in memory easily and still be memory-bound, because it reads every weight and every cached number once per token.
+
+</NoteBox>
+
+<NoteBox kind="watch">
+
+**Watch out:** The KV cache speeds up **decode only**. Prefill still computes full causal attention over the prompt, so a long prompt (RAG, long documents) means a slow first token, with or without a cache.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** Prefill runs the whole prompt as one matrix: each weight is loaded once and used for all $P$ rows, giving hundreds of operations per byte, so it is compute-bound and sets the time to first token. Decode runs one token per step: each weight and each cached number is loaded once and used about once, giving about 1 operation per byte against the ~295 an H100 can do, so it is memory-bound and its time per token is about (weight bytes + cache bytes) / bandwidth.
+
+</NoteBox>
+
+<Checkpoint q={"Users complain that the first word arrives late, but then text streams quickly. Which phase is slow, what limits it, and does the KV cache help?"}>
+Prefill. It is limited by compute, and its time grows with the prompt length. The KV cache only speeds up decode.
+</Checkpoint>
+
+## 6. How Big the Cache Is
+
+Each token stores one key and one value, of size $d_{\text{head}}$, for every KV head in every layer:
+
+$$
+\text{bytes per token} = \underbrace{2}_{K,\,V} \cdot L \cdot h_{\text{kv}} \cdot d_{\text{head}} \cdot b_{\text{bytes}}, \qquad \text{total} = \text{bytes per token} \times \text{tokens} \times \text{batch}
+$$
+
+Every factor is linear, and in plain multi-head attention $h_{\text{kv}} = h$, the number of query heads. In 16-bit ($b_{\text{bytes}} = 2$):
+
+| Model | $L$ | $h_{\text{kv}}$ | $d_{\text{head}}$ | Per token | One sequence |
+|---|---|---|---|---|---|
+| OPT-13B (MHA) | 40 | 40 | 128 | 800 KiB | 1.56 GiB at 2K tokens |
+| Llama-3-8B | 32 | 8 | 128 | 128 KiB | 1.00 GiB at 8K tokens |
+| DeepSeek-V3 shape, *if* it were MHA | 61 | 128 | 128 | 3.81 MiB | 131 GB at 32K tokens |
+
+The OPT row matches [vLLM's](https://arxiv.org/abs/2309.06180) *"800 KB"* per token. The DeepSeek row is hypothetical: the real model caches a compressed latent instead, which is what this row shows it had to avoid.
+
+**Why the size matters twice.**
+
+1. **Capacity:** on an 80 GB GPU, Llama-3-8B's weights take 16.1 GB, leaving ~64 GB for cache, about 490K tokens in total. That is batch 32 at only ~15K tokens each. The cache, not the weights, limits batch × context.
+2. **Speed:** decode reads the whole cache at every step, so time per token grows with cache bytes.
+
+Of the factors, $L$ and $d_{\text{head}}$ shape what the model can learn, and the number of tokens is set by the task. The factor worth questioning is $h_{\text{kv}}$: why does every query head need its **own** keys and values? (Llama-3-8B already says it does not: its 32 query heads share 8 KV heads.) The most extreme answer, one KV head for all query heads, is **Multi-Query Attention**.
+
+<NoteBox kind="recall">
+
+**Recall:** Cache bytes per token $= 2 \cdot L \cdot h_{\text{kv}} \cdot d_{\text{head}} \cdot b$, times tokens and batch. It limits both how many tokens fit (capacity) and how fast decode runs (every byte is read each step). The lever left is what each token stores per layer: fewer KV heads (MQA, GQA) or one compressed vector instead of per-head keys and values (MLA).
+
+</NoteBox>
+
+<Checkpoint q={"A model has $L = 32$, $h_{\\text{kv}} = 8$, $d_{\\text{head}} = 128$, in 16-bit. How large is the cache for 4 sequences of 8,192 tokens?"}>
+Per token: $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2 = 131{,}072$ bytes = 128 KiB. Times 8,192 tokens is 1 GiB per sequence, so 4 GiB in total.
+</Checkpoint>
+
+## 7. Multi-Query Attention (MQA): One Key and Value for All Heads
+
+**Where the cache comes from.** In multi-head attention, head $i$ has its own three projections $W_Q^{(i)}, W_K^{(i)}, W_V^{(i)}$, each $d \times d_k$. So every token stores $h$ keys and $h$ values per layer: $2 h d_k$ numbers. With $h d_k = d$, that is $2d$, twice the width of the hidden vector, for every token in every layer.
+
+**The question.** What makes one head different from another? Its **query**: the query decides what the head looks for, so it decides the attention weights. The keys and values are the material being searched and mixed. [Shazeer's bet (2019)](https://arxiv.org/abs/1911.02150): heads can keep their own queries but **share one set of keys and values**. *"Multi-query attention is identical except that the different heads share a single set of keys and values."*
+
+**The change.** For a token with input $x$:
+
+$$
+q_i = x\,W_Q^{(i)} \;\; (i = 1 \dots h), \qquad k = x\,W_K, \qquad v = x\,W_V
+$$
+
+$$
+o_i = \mathrm{softmax}\!\left(\frac{q_i K^\top}{\sqrt{d_k}}\right) V, \qquad y = [\,o_1, \dots, o_h\,]\, W_O
+$$
+
+There are still $h$ query heads, but only **one** $W_K$ and **one** $W_V$ (each $d \times d_k$), so one $K$ and one $V$ in the cache. The heads still attend differently: each $q_i$ gives its own weights over the same keys, and so its own mix of the same values.
+
+<Lesson3 client:visible scene="mhaVsMqa" image={imgkv_07_mha_vs_mqa} alt={"Left: in multi-head attention each of 4 query heads reads its own K and V cache, 8 cached vectors per token. Right: in multi-query attention all 4 query heads read one shared K and V cache, 2 cached vectors per token"} />
+
+<div class="fig-caption">
+
+*Only keys and values are cached; queries are computed fresh at every step.*
+
+</div>
+
+**What it saves, step by step.** Take the Llama-3-8B shape: $L = 32$ layers, $h = 32$ query heads, $d_k = 128$, 2 bytes per number.
+
+1. **Per token.** One key and one value per KV head per layer:
+   - MHA: $2 \times 32 \times 32 \times 128 \times 2 = 524{,}288$ bytes $= 512$ KiB;
+   - MQA: $2 \times 32 \times \mathbf{1} \times 128 \times 2 = 16{,}384$ bytes $= 16$ KiB, so 32× smaller, because $h_{\text{kv}}$ went from 32 to 1.
+2. **One sequence of 8,192 tokens.** $512 \text{ KiB} \times 8192 = 4.29$ GB for MHA; $16 \text{ KiB} \times 8192 = 0.13$ GB for MQA.
+3. **A batch of 32 sequences.** 137 GB for MHA, 4.3 GB for MQA. An 80 GB GPU has about 64 GB left after the 16.1 GB of weights, so the MHA cache does not fit at all.
+4. **Time per decode step** $\approx$ (weight bytes + cache bytes) / bandwidth, from the decode analysis:
+   - MHA: $(16.1 + 137.4)\text{ GB} / 3.35\text{ TB/s} = 45.8$ ms (a lower bound, and it would not fit anyway);
+   - MQA: $(16.1 + 4.3) / 3.35 = 6.1$ ms.
+
+With MHA, each cached number is used in one multiply-add, about 1 operation per byte. With MQA, each cached key is loaded once and used by all $h$ query heads, so the cache does about $h$ operations per byte. Shazeer: *"We have reduced the offensive $\frac{n}{d}$ by a factor of $h$."* On his translation model, the decoder went from 46 µs to 3.8 µs per token.
+
+**What sharing costs.** First, what is **not** lost. Head $i$ scores token $j$ with $q_i \cdot k_j$: the keys are shared, but every head brings its own query, so every head still gets its own softmax and can attend to different tokens. The ["split budget" problem](/transformers/attention/multi-head-attention/#1-the-problem-one-head-can-only-look-one-way-at-a-time) of single-head attention stays solved.
+
+What **is** lost is room. In MHA, each head's own $W_K^{(i)}$ picks the features **its** relation needs, so each head has $d_k$ dimensions to itself, $h \cdot d_k$ in total. In MQA, one $d_k$-number key per token must hold every feature that **any** head matches on. A key now has to answer two things at once: which relation the token is relevant to, and the details within that relation.
+
+**A worked example** (illustrative numbers). Four heads each look for one feature in other tokens: A "is a noun", B "is a subject", C "is the previous token", D "is plural". Four tokens have these features:
+
+| Token | t1 | t2 | t3 | t4 |
+|---|---|---|---|---|
+| Features | A, D | B | A | C, D |
+
+Watch head A. It should score t1 and t3 high (they have A) and t2 and t4 low. Think of each number in a key as a **slot**; the query says which slots to read, and the score $q \cdot k$ adds them up.
+
+- **MHA.** Head A has its own one-slot key: 1 if the token has A, else 0. Its query is 1, so its scores are $1, 0, 1, 0$. Correct. The other heads have their own keys, so nothing leaks in.
+- **Shared key, 4 slots.** One slot per feature: $k = [\text{A?}, \text{B?}, \text{C?}, \text{D?}]$. Head A's query $[1,0,0,0]$ reads slot 1 only: again $1, 0, 1, 0$. Sharing alone is harmless when there is a slot for every feature.
+- **Shared key, 2 slots** ($d_k = 2$). Now no feature can have its own slot, so each is written as a pattern across both slots (an arrow in the plane), spread out evenly: A $= (1, 0)$, B $= (0.71, 0.71)$, C $= (0, 1)$, D $= (-0.71, 0.71)$. A token's key is the **sum** of its features' patterns, because $W_K$ is linear. Head A's query is A's pattern $(1, 0)$, so its score is slot 1:
+
+| Token | Has A? | Key = sum of patterns | Head A's score (slot 1) |
+|---|---|---|---|
+| t1 (A, D) | yes | $(1, 0) + (-0.71, 0.71) = (0.29, 0.71)$ | 0.29 |
+| t2 (B) | **no** | $(0.71, 0.71)$ | **0.71** |
+| t3 (A) | yes | $(1, 0)$ | 1.00 |
+| t4 (C, D) | no | $(0, 1) + (-0.71, 0.71) = (-0.71, 1.71)$ | −0.71 |
+
+<Lesson3 client:visible scene="crosstalk" image={imgkv_08_mqa_crosstalk} alt={"Left: four feature directions A, B, C, D packed into a 2-D key space at 0, 45, 90 and 135 degrees. Middle: each token's key is the sum of its feature arrows; head A's score is the horizontal part. Right: with its own key, head A scores 1, 0, 1, 0; with the shared key it scores 0.29, 0.71, 1.00, -0.71, so t2, which has no A, beats t1"} />
+
+<div class="fig-caption">
+
+*Illustrative. With a shared 2-number key, head A's score for a token also depends on the token's other features.*
+
+</div>
+
+**Head A now ranks t2, which is not a noun, above t1, which is.** Slot 1 no longer belongs to A: B writes +0.71 into it and D writes −0.71. Head A can't tell who wrote what, so t2's "subject" looks partly like "noun" and t1's "plural" hides part of its "noun".
+
+Could head A choose a better query? To ignore B and D, the query must be perpendicular to both arrows, and in 2-D only the zero vector is, which ignores A too. **A key of $d_k$ numbers has room for at most $d_k$ features without leaks** ($d_k$ mutually perpendicular directions). More features than that, and they leak into each other's scores.
+
+**The rule.** MQA loses nothing while the features the heads need fit into $d_k$ slots; past that, leaks are unavoidable and grow with every feature squeezed in. The value side works the same way. Every head copies from the same $d_k$-number value $v_j$, so if two features a head might copy share directions, copying one drags in part of the other, and that noise is written into the [residual stream](/foundations/building-blocks/residual-connections/). Per token per layer, MHA gives the heads $h \cdot d_k = d$ dimensions of keys and of values; MQA gives them $d_k$, 32× less for the Llama-3-8B shape.
+
+<NoteBox kind="watch">
+
+**Watch out:** MQA cuts **bytes**, not arithmetic. There are still $h$ query heads, and each still scores every key. It is faster only because decode is limited by memory, so reading $h\times$ fewer bytes is what counts.
+
+</NoteBox>
+
+<NoteBox kind="watch">
+
+**Watch out:** MQA is not single-head attention. A single head has one query and so one attention pattern. MQA keeps $h$ queries and $h$ patterns; only the space they search and copy from is shared.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** MQA keeps $h$ query heads but shares one key head and one value head across them. The cache shrinks $h\times$ (Llama-3-8B shape: 512 → 16 KiB per token), and each cached key serves $h$ queries, so decode reads far fewer bytes. Heads still attend differently, but every feature any head matches on or copies must fit in one $d_k$-sized key and value. Once there are more features than $d_k$ perpendicular directions, they leak into each other's scores.
+
+</NoteBox>
+
+<Checkpoint q={"All heads share the same keys in MQA. Why can they still attend to different tokens, and what do they lose?"}>
+Each head has its own query, so each has its own scores and its own softmax. What they lose is room: every feature any head matches on must fit in one $d_k$-number key, and with more features than that they leak into each other's scores.
+</Checkpoint>
+
+## 8. Grouped-Query Attention (GQA): The Middle Ground
+
+Follow the token "it" in *"The trophy didn't fit into the brown suitcase because **it** was too big."* It needs two things from the sentence: which noun it refers to (*trophy*) and what is said about it (*big*).
+
+- **One head** gives "it" one row of attention weights. Looking at *trophy* and *big* means splitting that row, so each comes through at half strength.
+- **Multi-head attention** gives each head its own query, key and value. One head finds *trophy*, another finds *big*, each at full strength and each with its own $d_k$ numbers of room in its keys. But every head caches its own key and value: $2 \cdot h \cdot d_k$ numbers per token per layer. For the Llama-3-8B shape that is 512 KiB per token, 137 GB for 32 sequences of 8K tokens, more than the GPU holds.
+- **Multi-query attention** keeps the $h$ queries but shares one key and one value across all heads. Each head can still find its own token, and the cache shrinks $h\times$ to 16 KiB per token. But every head's features must now fit in one $d_k$-number key, so they leak into each other's scores, and quality drops.
+
+So multi-head has all the room and the biggest cache; multi-query has the smallest cache and the least room. Grouped-query attention sits in between: **share keys and values, but only within small groups of heads.**
+
+### What GQA is
+
+Split the $h$ query heads into $G$ groups of $h/G$ heads each. Every group gets **one** key head and **one** value head, shared by the query heads in that group ([Ainslie et al., 2023](https://arxiv.org/abs/2305.13245)). With $g(i)$ the group of query head $i$:
+
+$$
+q_i = x\,W_Q^{(i)} \;\; (i = 1 \dots h), \qquad k_g = x\,W_K^{(g)}, \quad v_g = x\,W_V^{(g)} \;\; (g = 1 \dots G)
+$$
+
+$$
+o_i = \mathrm{softmax}\!\left(\frac{q_i K_{g(i)}^\top}{\sqrt{d_k}}\right) V_{g(i)}, \qquad y = [\,o_1, \dots, o_h\,]\, W_O
+$$
+
+Each query head still has its own query, its own attention weights and its own block of $W_O$. Only keys and values are shared, and only inside a group.
+
+<Lesson3 client:visible scene="gqaLayout" image={imgkv_09_gqa_layout} alt={"MHA has 4 query heads each with its own K and V; GQA with 2 groups has query heads 1 and 2 sharing K1, V1 and heads 3 and 4 sharing K2, V2; MQA has all 4 query heads sharing one K and V"} />
+
+<div class="fig-caption">
+
+*GQA with $G = 2$: each group of query heads has its own shared key and value.*
+
+</div>
+
+### The one knob: the number of groups *G*
+
+$G$ is the number of KV heads, and it sets everything:
+
+- **$G = h$:** one query head per group, so every head has its own key and value. That **is** multi-head attention.
+- **$G = 1$:** one group holding all heads, one shared key and value. That **is** multi-query attention.
+- **$1 < G < h$:** GQA proper. Each KV head serves $h/G$ query heads, so $G$ must divide $h$.
+
+The cache is $2 \cdot L \cdot G \cdot d_k \cdot b$ bytes per token, linear in $G$. Naming: "GQA-8" means $G = 8$ KV heads, not 8 query heads per group. [Llama-3-8B and Mistral 7B](/transformers/architecture/llama-mistral/) both have 32 query heads and 8 KV heads, so their groups hold 4 query heads each.
+
+For the Llama-3-8B shape, each KV head costs $2 \times 32 \text{ layers} \times 128 \times 2 \text{ bytes} = 16$ KiB per token. The time of a decode step is about (16.1 GB of weights + cache) / 3.35 TB/s:
+
+| $G$ | Key slots per token per layer | Cache per token | Step, batch 1 × 8K | Step, batch 32 × 8K |
+|---|---|---|---|---|
+| 1 (MQA) | 128 | 16 KiB | 4.8 ms | 6.1 ms |
+| 2 | 256 | 32 KiB | 4.9 ms | 7.4 ms |
+| 4 | 512 | 64 KiB | 5.0 ms | 9.9 ms |
+| **8 (Llama-3-8B)** | 1024 | 128 KiB | 5.1 ms | 15.1 ms |
+| 16 | 2048 | 256 KiB | 5.4 ms | 25.3 ms (does not fit) |
+| 32 (MHA) | 4096 | 512 KiB | 6.1 ms | 45.8 ms (does not fit) |
+
+<Lesson3 client:visible scene="gqaDial" image={imgkv_10_gqa_dial} alt={"Ideal decode-step time for G = 1, 2, 4, 8, 16, 32 on the Llama-3-8B shape: at batch 1 it stays between 4.8 and 6.1 ms; at batch 32 it rises from 6.1 to 45.8 ms, and G = 16 and 32 would not fit in 80 GB"} />
+
+<div class="fig-caption">
+
+*Each bar is one decode step for the Llama-3-8B shape on one H100: (16.1 GB of weights + the cache) ÷ 3.35 TB/s. These are ideal times at peak bandwidth; real kernels are slower. The dashed line, 4.8 ms, is the cost of reading the weights alone, which every step pays whatever $G$ is. Everything above it is the cache. Each extra KV head adds 16 KiB per token, so the cache, and the part of the bar above the line, grows in proportion to $G$. At batch 1 (one 8K-token sequence) the cache is at most 4.3 GB, so the bars stay between 4.8 and 6.1 ms and $G$ hardly matters. At batch 32 the cache is 32 times larger and dominates, rising from 6.1 ms at $G = 1$ to 45.8 ms at $G = 32$. With $G = 16$ or $32$ (crossed bars) the cache plus weights would exceed 80 GB, so those settings could not run at all. Reading left to right, each step buys $2\times$ the key slots for $2\times$ the cache bytes.*
+
+</div>
+
+So $G$ is chosen to buy back as much room as possible while the cache still fits the batch and context you want to serve.
+
+**In code**, the cache holds $K, V$ of shape $(G, T, d_k)$. Query head $i$ uses KV head $\lfloor i / (h/G) \rfloor$. The simple way, used in Hugging Face's Llama code (`repeat_kv`), copies each KV head $h/G$ times before ordinary multi-head attention. Fast kernels index the shared head instead of copying it.
+
+```python
+import numpy as np
+
+def softmax(s):
+    e = np.exp(s - s.max(-1, keepdims=True))
+    return e / e.sum(-1, keepdims=True)
+
+def gqa_decode_step(q, K, V):
+    """q: (h, d_k) queries of the new token; K, V: (G, T, d_k) cached keys/values."""
+    h, d_k = q.shape
+    G = K.shape[0]
+    rep = h // G                                  # query heads per group
+    K_full = np.repeat(K, rep, axis=0)            # (h, T, d_k): KV head g serves heads g*rep ... g*rep+rep-1
+    V_full = np.repeat(V, rep, axis=0)
+    s = np.einsum("hd,htd->ht", q, K_full) / np.sqrt(d_k)    # (h, T): one score row per query head
+    return np.einsum("ht,htd->hd", softmax(s), V_full)        # (h, d_k)
+```
+
+<NoteBox kind="watch">
+
+**Watch out:** "GQA-8" means 8 KV heads, not 8 query heads per group. A model with 32 query heads and GQA-8 has groups of 4.
+
+</NoteBox>
+
+<NoteBox kind="watch">
+
+**Watch out:** GQA cuts bytes, not arithmetic. All $h$ query heads still score every key; only the number of distinct keys and values stored and read drops.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** Single-head attention can't hold several relations at full strength; multi-head can, but caches a key and value per head; multi-query shares one key and value across all heads, so the cache is tiny but every head's features crowd one $d_k$-sized space. GQA shares keys and values only within $G$ groups. $G = h$ is multi-head, $G = 1$ is multi-query, and the cache $2 L G d_k b$ grows in proportion to $G$. Each KV head only has to hold its own group's features. Arithmetic does not shrink; only the bytes stored and read do.
+
+</NoteBox>
+
+<Checkpoint q={"A model has 48 query heads and is called \"GQA-6\". How many query heads share one key, and how much smaller is the cache than with MHA?"}>
+$G = 6$ is the number of KV heads, so each group has $48/6 = 8$ query heads. The cache is 8 times smaller.
+</Checkpoint>
+
+## 9. Multi-Head Latent Attention (MLA): Compress Instead of Share
+
+MQA and GQA shrink the cache the same way: heads **share** keys and values, so fewer distinct ones are stored. Sharing is exactly what costs quality, because heads in a group are forced to use identical keys. When [DeepSeek](https://arxiv.org/abs/2405.04434) trained 7B models with each attention type, GQA-8 still clearly trailed multi-head attention. So ask a different question: **can every head keep its own key, and still cache fewer numbers?** The answer comes out of GQA's own score equation, rearranged.
+
+### Step 1: write GQA's score with every shape visible
+
+Start from what one head computes. In GQA, query head $i$ belongs to group $g$: it uses its **own** query projection $W_Q^{(i)}$ but its **group's** key projection $W_K^{(g)}$. Take the newest token $x_m$ (the one asking) and one cached token $x_j$ (the one being scored). The score is the dot product of the query and the key:
+
+$$
+\text{score}_{i,j} = q_i \cdot k_{g,j}
+$$
+
+Now substitute how each was made, $q_i = x_m W_Q^{(i)}$ and $k_{g,j} = x_j W_K^{(g)}$. A dot product of two row vectors $a \cdot b$ is the matrix product $a\,b^\top$, and transposing a product reverses it, $(x_j W_K^{(g)})^\top = W_K^{(g)\top} x_j^\top$. So:
+
+$$
+\text{score}_{i,j} = (x_m W_Q^{(i)})\,(x_j W_K^{(g)})^\top = x_m\; W_Q^{(i)}\; W_K^{(g)\top}\; x_j^\top
+$$
+
+The shapes, with DeepSeek-V2's sizes in brackets ($d = 5120$, $d_k = 128$):
+
+| Term | Shape | DeepSeek-V2 |
+|---|---|---|
+| $x_m$ | $1 \times d$ | $1 \times 5120$ |
+| $W_Q^{(i)}$ | $d \times d_k$ | $5120 \times 128$ |
+| $W_K^{(g)\top}$ | $d_k \times d$ | $128 \times 5120$ |
+| $x_j^\top$ | $d \times 1$ | $5120 \times 1$ |
+
+Read left to right: $(1 \times d)(d \times d_k)$ is the query, $1 \times d_k$; times $(d_k \times d)$ and $(d \times 1)$ it ends as one number. Now look at the two **weight** matrices in the middle. They don't depend on the tokens, so they can be multiplied once into a single matrix:
+
+$$
+M_i = W_Q^{(i)}\, W_K^{(g)\top} \qquad (d \times d_k)(d_k \times d) = d \times d \;\; (5120 \times 5120)
+$$
+
+$$
+\text{score}_{i,j} = x_m\, M_i\, x_j^\top \qquad (1 \times d)(d \times d)(d \times 1) = 1 \times 1
+$$
+
+$M_i$ is $d \times d$, but it is built from two thin matrices through a $d_k$-wide middle, so its [rank](/foundations/math/svd-low-rank/) is at most $d_k$. **The score depends only on $M_i$.** Many different pairs $(W_Q^{(i)}, W_K^{(g)})$ give the same $M_i$, so how $M_i$ is split into a "query part" and a "key part" is a choice, not a law.
+
+### Step 2: the cache is where the brackets go
+
+A product of matrices can be bracketed any way without changing the result (associativity). Whatever ends up in a bracket together with $x_j$, and with nothing from $x_m$, can be computed when token $j$ arrives and kept: **that bracket is the cache.** Two ways to bracket $x_m M_i x_j^\top$:
+
+**Bracketing A (what GQA does):** $\;\text{score}_{i,j} = \big[x_m W_Q^{(i)}\big] \cdot \big[x_j W_K^{(g)}\big]^\top$
+
+- Query bracket: $(1 \times d)(d \times d_k) = 1 \times d_k$, the query $q_i$, computed fresh every step.
+- Key bracket: $(1 \times d)(d \times d_k) = 1 \times d_k$, the key $k_{g,j}$. It depends on the group $g$ but not on the head $i$, so one per group is cached: $G \cdot d_k$ numbers per token ($G = h$ is MHA, $G = 1$ is MQA).
+- The dot product costs $d_k = 128$ multiply-adds.
+
+**Bracketing B:** $\;\text{score}_{i,j} = \big[x_m M_i\big] \cdot \big[x_j\big]^\top$
+
+- Query bracket: $(1 \times d)(d \times d) = 1 \times d$, a $5120$-number "query" per head.
+- Key bracket: $x_j$ itself, $1 \times d$. It depends on neither the head nor the group, so **one vector serves every head**: $d = 5120$ numbers per token.
+- The dot product costs $d = 5120$ multiply-adds.
+
+Bracketing B already shows the key observation: **a cache can be shared by all heads while each head keeps its own $M_i$.** Its cache is even smaller than multi-head attention's: 5,120 numbers against $2 \times 128 \times 128 = 32{,}768$ for keys and values. Its problem is cost: every score is 5,120 multiply-adds instead of 128, 40 times more. What we want is in between: a bracket on the $x_j$ side that is **shared by all heads** (like B) but **much narrower than $d$** (like A).
+
+<Checkpoint q={"Why does the choice of brackets in $x_m M_i x_j^\\top$ decide the cache?"}>
+Whatever shares a bracket with $x_j$, and with nothing from $x_m$, can be computed when token $j$ arrives and kept. That bracket is what gets stored.
+</Checkpoint>
+
+### Step 3: GQA rewritten as "cache one vector, each head reads a fixed slice"
+
+Go back to bracketing A. Each token has $G$ key brackets, one per group. Put them side by side in one row vector:
+
+$$
+c_j = \big[\,k_{1,j} \,|\, k_{2,j} \,|\, \dots \,|\, k_{G,j}\,\big] = x_j\,\big[\,W_K^{(1)} \,|\, W_K^{(2)} \,|\, \dots \,|\, W_K^{(G)}\,\big]
+$$
+
+$$
+(1 \times d)\,(d \times G d_k) = 1 \times G d_k \qquad (G = 8: \; 1 \times 1024)
+$$
+
+Nothing has changed: $c_j$ is just GQA's cache written as one row. How does head $i$ get its key back out? It takes the $d_k$ numbers that belong to its group $g$. Taking a slice is itself a matrix product, with a fixed 0/1 **selector** $S_g$ that has an identity block in group $g$’s rows and zeros elsewhere. There is one selector per group, not per head:
+
+$$
+k_{i,j} = c_j\, S_g \qquad (1 \times G d_k)(G d_k \times d_k) = 1 \times d_k
+$$
+
+For example, with $G = 2$ and $d_k = 2$, $c_j = [a, b, c, d]$. With 4 heads, heads 1 and 2 are in group 1 and heads 3 and 4 in group 2. Group 1's selector $S_1$ picks the first two numbers, group 2's selector $S_2$ the last two:
+
+$$
+[a, b, c, d] \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 0 & 0 \\ 0 & 0 \end{bmatrix} = [a, b], \qquad [a, b, c, d] \begin{bmatrix} 0 & 0 \\ 0 & 0 \\ 1 & 0 \\ 0 & 1 \end{bmatrix} = [c, d]
+$$
+
+Heads 1 and 2 both multiply by $S_1$, so both get the key $[a, b]$; heads 3 and 4 both get $[c, d]$. **That is all "sharing" means:** GQA caches one vector $c_j$, and every head in a group reads it through the same fixed 0/1 selector.
+
+### Step 4: replace the fixed slice with a learned matrix
+
+In Step 3 two things are fixed by design: the stacked key matrix $[W_K^{(1)} | \dots | W_K^{(G)}]$, built in separate blocks, and the 0/1 selectors $S_g$, which are not learned at all and are the same for every head in a group. Make both general and learned:
+
+- the stack becomes a **down-projection** $W_{DKV}$, any $d \times d_c$ matrix ($d_c$ is a free choice, 512 in DeepSeek-V2);
+- the selectors become **up-projections** $W_{UK}^{(i)}$, any $d_c \times d_k$ matrix, one per **head** instead of one per group.
+
+$$
+c_j = x_j\, W_{DKV} \qquad (1 \times d)(d \times d_c) = 1 \times d_c \;\; (1 \times 512) \quad \leftarrow \text{cached}
+$$
+
+$$
+k_{i,j} = c_j\, W_{UK}^{(i)}, \quad v_{i,j} = c_j\, W_{UV}^{(i)} \qquad (1 \times d_c)(d_c \times d_k) = 1 \times d_k \;\; (1 \times 128) \quad \leftarrow \text{per head}
+$$
+
+Compare with Step 3. A key number used to be a **copy** of one cached number; now it is a **weighted sum of all 512** cached numbers, with weights specific to the head. So:
+
+- **The cache is still one vector**, $c_j$, now $d_c$ numbers.
+- **Every head gets its own key**, because every head has its own $W_{UK}^{(i)}$. No two heads are forced to match.
+- **GQA is the special case** where each head's $W_{UK}^{(i)}$ is its group's selector $S_g$. With the same cache size, this can represent everything GQA can, and more.
+- **Values read the same latent** through their own $W_{UV}^{(i)}$, instead of GQA's separate value slices.
+
+This is **Multi-Head Latent Attention**, and $c_j$ is the *latent*. The paper calls the design *low-rank key-value joint compression*. "Joint" because one latent feeds both keys and values. "Low-rank" because substituting $c_j$ into the key gives $k_{i,j} = x_j\, W_{DKV} W_{UK}^{(i)}$: head $i$’s effective key projection is $W_{DKV} W_{UK}^{(i)}$, $(d \times d_c)(d_c \times d_k) = d \times d_k$. That is the same shape as MHA's $W_K^{(i)}$, but every head's projection passes through the same $d_c$-wide bottleneck. All keys and values of a token come out of 512 numbers, and training decides what those numbers hold.
+
+<Lesson3 client:visible scene="gqaToMla" image={imgkv_14_gqa_to_mla} alt={"Three rows of small matrices. 1: GQA's score x_m W_Q W_K-transpose x_j-transpose, with the middle product drawn as one d by d matrix M_i. 2: GQA's cache written as one vector c_j = x_j [W_K1 | W_K2]; heads 1 and 2 multiply it by group 1's 0/1 selector S_1 and get the same key, heads 3 and 4 by S_2. 3: MLA replaces the selectors with a learned matrix W_UK per head, so heads 1 to 4 get four different keys from the same cached c_j"} />
+
+<div class="fig-caption">
+
+*From GQA to MLA, matrix by matrix (toy sizes: $d = 8$, $d_k = 2$, $G = 2$, $d_c = 4$; numbers illustrative). Rows 2 and 3 differ only in the small matrix each head multiplies by: one fixed 0/1 selector per group in GQA, one learned matrix per head in MLA.*
+
+</div>
+
+### Step 5: put it back into the score and regroup
+
+Substitute Step 4's key into Step 1's score. The transpose reverses the order of the product, $(x_j W_{DKV} W_{UK}^{(i)})^\top = W_{UK}^{(i)\top} W_{DKV}^\top x_j^\top$:
+
+$$
+\text{score}_{i,j} = (x_m W_Q^{(i)})\,(x_j W_{DKV} W_{UK}^{(i)})^\top = x_m\; \underbrace{W_Q^{(i)}\, W_{UK}^{(i)\top}\, W_{DKV}^\top}_{M_i}\; x_j^\top
+$$
+
+$$
+M_i: \;(d \times d_k)(d_k \times d_c)(d_c \times d) = d \times d
+$$
+
+The same form as Step 1, $x_m M_i x_j^\top$, with $M_i$ split into three factors instead of two. Now choose the brackets so that the $x_j$ side holds **nothing head-specific**:
+
+$$
+\text{score}_{i,j} = \underbrace{\big[x_m W_Q^{(i)} W_{UK}^{(i)\top}\big]}_{\tilde q_i} \cdot \underbrace{\big[x_j W_{DKV}\big]}_{c_j}
+$$
+
+- Query bracket: $(1 \times d)(d \times d_k)(d_k \times d_c) = 1 \times d_c$ $(1 \times 512)$. This is $\tilde q_i$, computed once per step for each head.
+- Key bracket: $(1 \times d)(d \times d_c) = 1 \times d_c$. This is $c_j$, the same for every head, and the cache.
+- The dot product costs $d_c = 512$ multiply-adds.
+
+This is bracketing B from Step 2 with $x_j$ replaced by the much narrower $c_j$. It is shared by all heads like bracketing B, but 512 numbers instead of 5,120, so both the cache and the per-score cost are 10 times smaller. Each head's own part, $W_{UK}^{(i)}$, has moved to the query side. No head's key is ever built.
+
+**The whole family in one table.** Every method writes each head's middle matrix as "query part × key part shared across some heads", and the cache is that shared key part applied to $x_j$:
+
+| Method | $M_i$ factored as | Cached per token per layer (keys) | Size |
+|---|---|---|---|
+| MHA | $W_Q^{(i)} \cdot W_K^{(i)\top}$ | every head's own key | $h \cdot d_k$ |
+| GQA | $W_Q^{(i)} \cdot W_K^{(g)\top}$ | one key per group | $G \cdot d_k$ |
+| MQA | $W_Q^{(i)} \cdot W_K^{\top}$ | one key | $d_k$ |
+| cache $x$ | $M_i \cdot I$ | the input itself | $d$ |
+| **MLA** | $(W_Q^{(i)} W_{UK}^{(i)\top}) \cdot W_{DKV}^\top$ | one learned latent | $d_c$ |
+
+MHA, GQA and MQA also cache a matching set of values; MLA's values come from the same $c_j$.
+
+<Checkpoint q={"GQA and MLA can both be written as \"cache one vector per token\". What is different in how a head reads it?"}>
+In GQA every head of a group takes the same fixed slice. In MLA each head has its own learned matrix $W_{UK}^{(i)}$, so it gets its own mix of all 512 numbers.
+</Checkpoint>
+
+### The cache is solved. What is left is the query.
+
+Steps 1–5 finish the storage problem. Per token per layer, the cache now holds one latent $c_j$ of 512 numbers instead of $2 \times 128 \times 128 = 32{,}768$ keys and values, and every head still gets its own key and value from it. (Position information will add a small piece later.)
+
+Now look at the other side of the score. Keys and values come out of a narrow latent, but the query is still made the ordinary way, with one full-width matrix:
+
+$$
+q = x\, W_Q \qquad (1 \times d)(d \times h d_k) = 1 \times h d_k \;\; (1 \times 16{,}384), \qquad W_Q: 5120 \times 16{,}384 = 83.9\text{M parameters}
+$$
+
+At inference this is harmless: the query is used once, at its own step, and never stored. **In training it becomes the biggest piece.** Training must keep, for every token and every layer, whatever the backward pass will need. Attention's backward pass needs the query, the keys and the values. For example, the score is $s = q\,k^\top$, so the gradient reaching a key is
+
+$$
+\frac{\partial L}{\partial k} = \frac{\partial L}{\partial s}\; q
+$$
+
+which cannot be computed without $q$. Each of these can either be **kept** from the forward pass or **recomputed** when the backward pass needs it. After Steps 1–5 the two sides are no longer alike:
+
+| Needed in backward | Kept as is | Or recomputed from | Recompute cost per token |
+|---|---|---|---|
+| all keys and values | 32,768 numbers | $c$ (512 numbers), by the up-projections | 33.6M operations |
+| all queries | 16,384 numbers | $x$ (5,120 numbers), by the full $W_Q$ | 167.8M operations |
+
+Keys and values can be dropped and cheaply rebuilt from the 512-number latent. The query has no small vector to rebuild from: either it is kept at 16,384 numbers per token per layer, about 8.05 GB for one 4K-token sequence over 60 layers in BF16, or the whole $W_Q$ multiplication is repeated.
+
+### The fix: give the query its own latent
+
+The query has the same redundancy the keys had: 128 heads make 16,384 numbers out of a 5,120-number input. So apply the same pattern as Step 4, a learned down-projection shared by all heads and an up-projection per head:
+
+$$
+c^Q = x\, W_{DQ} \qquad (1 \times d)(d \times d_c') = 1 \times d_c' \;\; (1 \times 1536)
+$$
+
+$$
+q_i = c^Q\, W_{UQ}^{(i)} \qquad (1 \times d_c')(d_c' \times d_k) = 1 \times d_k \;\; (1 \times 128)
+$$
+
+where $c^Q$ is the **compressed query**, $W_{DQ}$ the query down-projection, and $W_{UQ}^{(i)}$ head $i$’s query up-projection. Head $i$’s effective query projection is $W_{DQ} W_{UQ}^{(i)}$, $(d \times d_c')(d_c' \times d_k) = d \times d_k$: the same shape as before, but through a 1,536-wide bottleneck shared by all heads. Unlike $c_j$, the latent $c^Q$ is **never cached**.
+
+Now training can keep the 1,536-number $c^Q$ (0.75 GB for the same sequence, 10.7 times less) and rebuild each $q_i = c^Q W_{UQ}^{(i)}$ in the backward pass for 50.3M operations per token. The paper gives the purpose: queries are compressed *"to reduce the activation memory during training … even if it cannot reduce the KV cache."* [DeepSeek-V3](https://arxiv.org/abs/2412.19437) gives the mechanism: *"We recompute all [RMSNorm](/foundations/normalization/rmsnorm/) operations and MLA up-projections during back-propagation, thereby eliminating the need to persistently store their output activations."*
+
+The weights and arithmetic shrink as a side effect:
+
+| | Matrices | Parameters per layer | Operations per token |
+|---|---|---|---|
+| Ordinary query | $W_Q$: $5120 \times 16{,}384$ | 83.9M | 167.8M |
+| Compressed query | $W_{DQ}$: $5120 \times 1536$, all $W_{UQ}^{(i)}$: $1536 \times 16{,}384$ | 7.9M + 25.2M = 33.0M | 66.1M |
+
+(Operations are 2 per parameter: one multiply, one add.)
+
+<Lesson3 client:visible scene="queryCompression" image={imgkv_16_query_compression} alt={"Two rows of matrices, toy sizes d = 8, d_c' = 3, 4 heads of size 2. Top, plain query: x (1 by d) times W_Q, whose columns are coloured in four blocks, one per head, gives one long vector q (1 by h d_k), which is cut into four slices q_1 to q_4. Bottom, compressed query: x times the tan down-projection W_DQ gives the 3-number c^Q, which times the up-projection W_UQ (again one coloured column block per head) gives the long vector q, cut into the same four slices. Footnotes give each head's reading of x and the gradient of W_Q versus W_DQ"} />
+
+<div class="fig-caption">
+
+*Top: a plain query. Bottom: the compressed query. In both, one matrix multiplication gives one long vector, and a head is just a slice of it.*
+
+</div>
+
+### What the shared down-projection costs
+
+**What a head is.** Even in plain multi-head attention, the query is **one** multiplication, $q = x W_Q$ $(1 \times 16{,}384)$. That long vector is then cut into 128 slices of 128 numbers, and slice $i$ is head $i$’s query. $W_Q^{(i)}$ is just column block $i$ of $W_Q$:
+
+$$
+x\,W_Q = x\,\big[\,W_Q^{(1)} \,|\, \dots \,|\, W_Q^{(h)}\,\big] = \big[\,x W_Q^{(1)} \,|\, \dots \,|\, x W_Q^{(h)}\,\big] = [\,q_1 \,|\, \dots \,|\, q_h\,]
+$$
+
+Heads are separate only in attention, where each scores its own slices and runs its own softmax. The compressed query keeps all of this: $W_{UQ}^{(i)}$ is column block $i$ of $W_{UQ}$. Only **the input the heads share** changes, from $x$ (5,120 numbers) to $c^Q$ (1,536). That brings two limits.
+
+**Limit 1: every head sees only what $c^Q$ kept.** Each query number is a dot product of the input with one column, so each column is a **direction** in which the head reads its input. With a plain $W_Q$, a head can read $x$ in any direction. With the compressed query, every head's query is a mix of the same 1,536 numbers. Toy case: $x = [x_1, x_2, x_3, x_4]$ and $c^Q = [x_1 + x_2,\; x_3]$.
+
+- A head can still make $2(x_1 + x_2) - x_3$, or just $x_3$.
+- No head can read $x_4$, because it never reached $c^Q$, and none can read $x_1 - x_2$, because $c^Q$ kept only the sum.
+
+One head needs only 128 directions, far below 1,536, so no single head runs short. The limit is on all of them together: 128 heads × 128 directions must come out of one 1,536-number space, where a plain $W_Q$ gave them all of $x$’s 5,120.
+
+**Limit 2: all heads train one shared matrix.** Follow the gradient back. With a plain $W_Q$, head $i$’s block gets only head $i$’s gradient:
+
+$$
+\frac{\partial L}{\partial W_Q^{(i)}} = x^\top\, \frac{\partial L}{\partial q_i}
+$$
+
+With the compressed query, every head's gradient flows back through $c^Q$ into the same $W_{DQ}$, where they are added up:
+
+$$
+\frac{\partial L}{\partial c^Q} = \sum_{i=1}^{h} \frac{\partial L}{\partial q_i}\, W_{UQ}^{(i)\top}, \qquad \frac{\partial L}{\partial W_{DQ}} = x^\top\, \frac{\partial L}{\partial c^Q}
+$$
+
+So the heads compete over what the 1,536 numbers should hold. An update that helps one head moves the input of all the others. Each head still owns its $W_{UQ}^{(i)}$ and can adjust how it reads $c^Q$, but not what $c^Q$ contains.
+
+**Why it is acceptable.** $W_{DQ}$ is learned, so training keeps in $c^Q$ whatever the heads' queries need most. Keys and values live with the same two limits in a tighter form: all of them come from 512 numbers. DeepSeek reports results for MLA as a whole and never trains the same model with and without query compression, so the quality cost of this bottleneck on its own is not known.
+
+<NoteBox kind="interview">
+
+**Check:** Query compression pays only when $d_c'$ is well below both $d$ and the full query width $h d_k$. DeepSeek-V2 ($d = 5120$, query 16,384): 1,536 saves a lot. DeepSeek-V2-Lite ($d = 2048$, query 2,048): a 1,536 latent would *add* weights ($2 \times 2048 \times 1536 = 6.3$M vs $4.2$M), so V2-Lite keeps a plain $W_Q$ but still uses the 512-number KV latent.
+
+</NoteBox>
+
+<NoteBox kind="watch">
+
+**Watch out:** "MLA compresses queries" does not mean the query affects the cache. The KV latent $c_j$ shrinks the cache; the query latent $c^Q$ only saves training memory, weights and arithmetic, and is optional.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** After Steps 1–5 the cache is one 512-number latent per token, and keys and values can be rebuilt from it cheaply. The query is still a full $x W_Q$ (16,384 numbers per token), so in training it is the one attention input that must be kept in full or recomputed at full cost. Giving it its own latent, $c^Q = x W_{DQ}$ (1,536 numbers) and $q_i = c^Q W_{UQ}^{(i)}$, lets training keep $c^Q$ instead (10.7 times fewer numbers) and rebuild $q$ cheaply, and cuts the query weights and operations about 2.5 times. All heads then share one 1,536-number input and train $W_{DQ}$ together. It never touches the cache, and it only pays when $d_c'$ is well below both $d$ and the full query width, which is why the small V2-Lite skips it.
+
+</NoteBox>
+
+<Checkpoint q={"A colleague says: \"MLA compresses the query to make the KV cache smaller.\" What is wrong?"}>
+The query is never cached. The latent $c^Q$ saves training memory, weights and arithmetic. The cache is small because of the other latent, $c_j$.
+</Checkpoint>
+
+### Decode: use the cache without rebuilding keys and values
+
+Steps 1–5 told us **what** to cache. Now take one decode step and ask **how** the cached latents are used. The cache holds the matrix $C$, one row $c_j$ per past token, of shape $T \times d_c$ ($T \times 512$).
+
+**The literal way: rebuild.** Step 4 says head $i$’s keys and values are $c_j W_{UK}^{(i)}$ and $c_j W_{UV}^{(i)}$. Written for all cached tokens at once:
+
+$$
+K_i = C\, W_{UK}^{(i)}, \qquad V_i = C\, W_{UV}^{(i)} \qquad (T \times d_c)(d_c \times d_k) = T \times d_k \;\; (T \times 128)
+$$
+
+Then attention runs as usual, $o_i = \text{softmax}(q_i K_i^\top)\, V_i$. The trouble is that $K_i$ and $V_i$ are not kept: keeping them would bring back the full-size cache. So they must be rebuilt at **every** step, for **every** cached token and **every** head. Per cached token per layer:
+
+$$
+\underbrace{2}_{K \text{ and } V} \times \underbrace{2}_{\text{multiply, add}} \times \underbrace{512 \times 16{,}384}_{d_c \times h d_k} \approx 33.6\text{M operations}
+$$
+
+At 8K cached tokens that is about 275 billion operations per layer per step, against 0.54 billion for the attention itself. This is the recomputation the KV cache was invented to avoid, back in a new form.
+
+**The fix for keys: the query takes $W_{UK}$.** Step 5 already showed the way. Write the scores of head $i$ against all cached tokens, $s_i = q_i K_i^\top$, substitute $K_i$, and regroup:
+
+$$
+s_i = q_i\,\big(C\, W_{UK}^{(i)}\big)^\top = q_i\, W_{UK}^{(i)\top}\, C^\top = \underbrace{\big(q_i\, W_{UK}^{(i)\top}\big)}_{\tilde q_i}\; C^\top
+$$
+
+$$
+\tilde q_i: (1 \times d_k)(d_k \times d_c) = 1 \times d_c \;\; (1 \times 512), \qquad s_i: (1 \times d_c)(d_c \times T) = 1 \times T
+$$
+
+$W_{UK}^{(i)}$ is the same for every cached token, so it is applied **once**, to the one query, instead of $T$ times, to the cache. The scores come straight from the cached rows.
+
+**The fix for values: $W_{UV}$ waits until after the sum.** The output is a weighted sum of value rows, $o_i = a_i V_i$, where $a_i$ ($1 \times T$) are the softmax weights. Substitute $V_i$ and regroup the same way:
+
+$$
+o_i = a_i\,\big(C\, W_{UV}^{(i)}\big) = \underbrace{\big(a_i\, C\big)}_{z_i}\; W_{UV}^{(i)}
+$$
+
+$$
+z_i: (1 \times T)(T \times d_c) = 1 \times d_c \;\; (1 \times 512), \qquad o_i: (1 \times d_c)(d_c \times d_k) = 1 \times d_k \;\; (1 \times 128)
+$$
+
+In words: mix the cached latents with the attention weights first, then up-project the one mixed vector. Since $W_{UV}^{(i)}$ is the same for every token, it can be pulled out of the sum. Neither a key nor a value is ever built.
+
+<Lesson3 client:visible scene="absorb" image={imgkv_17_mla_decode_absorb} alt={"Two panels for one head at one decode step, toy sizes T = 5, d_c = 4, d_k = 2. A, rebuild: the cache C (rows c_1 to c_5) is multiplied by W_UK and by W_UV to build K_i and V_i (T by d_k), marked as built at every step and thrown away; q_i K_i-transpose gives the scores, softmax gives a_i, a_i V_i gives o_i; cost about 275G operations at T = 8192. B, absorb: q_i times W_UK-transpose gives q-tilde (1 by d_c) once per step; q-tilde times C-transpose gives the scores, reading C as is; softmax gives a_i; a_i times C gives the mixed latent z_i (1 by d_c), reading C again; z_i times W_UV gives o_i, then W_O; cost about 2.2G operations"} />
+
+<div class="fig-caption">
+
+*One head, one decode step. Path A (top) rebuilds every key and value; path B (bottom) gets the same result while only ever reading $C$.*
+
+</div>
+
+For all 128 heads at 8K cached tokens, the absorbed path (path B in the figure) costs: $\tilde q_i$ for every head, 16.8M operations; the scores and the mix, now 512 wide, 2.15G; $z_i W_{UV}^{(i)}$ for every head, 16.8M. About 2.2 billion operations in total, against 275 billion for rebuilding (path A).
+
+**Why it is called absorption.** The paper says $W_{UK}$ is *"absorbed into"* the query and $W_{UV}$ into the output: *"since $W^{UK}$ can be absorbed into $W^{Q}$, and $W^{UV}$ can be absorbed into $W^{O}$, we even do not need to compute keys and values out for attention."* The word covers two different things, and only the first one matters:
+
+1. **Moving the matrix to the other side of the product (essential).** Before regrouping, $W_{UK}^{(i)}$ multiplies the cache, $T$ rows at every step. After regrouping, it multiplies the one query, once per step. It has become part of the query's computation: "absorbed" into it. The same holds for $W_{UV}^{(i)}$ on the output side. This move is the whole saving, 275G → 2.2G operations.
+2. **Pre-multiplying the matrices ahead of time (optional).** Once $W_{UK}^{(i)\top}$ sits on the query side, the query passes through two matrices in a row, $c^Q\, W_{UQ}^{(i)}\, W_{UK}^{(i)\top}$, and they could be multiplied into one. In DeepSeek-V2's shapes that is worse. The merged matrix is $1536 \times 512 = 786$K numbers per head, against $1536 \times 128 + 128 \times 512 = 262$K for the two separate ones, and it takes three times the multiplications, because merging throws away the narrow 128-wide middle. So vLLM keeps them separate: it applies $W_{UK}^{(i)\top}$ to the query, and $W_{UV}^{(i)}$ to $z_i$, once per step.
+
+So "absorption" in MLA means the move in 1, not the merge in 2. The move matters for two more reasons: it is what makes decode-time MLA look like MQA (below), and it is exactly what RoPE breaks (next section).
+
+<Checkpoint q={"Rebuilding costs about 275G operations per layer per step at 8K tokens, absorption about 2.2G. What was changed to save this much?"}>
+Only the order of the products. $W_{UK}^{(i)}$ is applied once to the query instead of to all $T$ cached rows, and $W_{UV}^{(i)}$ is applied once after the weighted sum. The result is the same.
+</Checkpoint>
+
+### What absorption reveals: at decode, MLA works like MQA
+
+Recall how multi-query attention runs a decode step. Each token stores **one** key vector $k_j$ and **one** value vector $v_j$. Every head uses that same pair, and only the query is the head's own. Written for two heads:
+
+$$
+\text{MQA, head 1:} \quad s_{1j} = q_1 \cdot k_j, \qquad o_1 = \textstyle\sum_j a_{1j}\, v_j
+$$
+
+$$
+\text{MQA, head 2:} \quad s_{2j} = q_2 \cdot k_j, \qquad o_2 = \textstyle\sum_j a_{2j}\, v_j
+$$
+
+Now write the absorbed MLA step from the figure (path B) for the same two heads:
+
+$$
+\text{MLA, head 1:} \quad s_{1j} = \tilde q_1 \cdot c_j, \qquad o_1 = \Big(\textstyle\sum_j a_{1j}\, c_j\Big)\, W_{UV}^{(1)}
+$$
+
+$$
+\text{MLA, head 2:} \quad s_{2j} = \tilde q_2 \cdot c_j, \qquad o_2 = \Big(\textstyle\sum_j a_{2j}\, c_j\Big)\, W_{UV}^{(2)}
+$$
+
+Compare them term by term.
+
+- **Scores.** In MQA, both heads take a dot product with the same stored $k_j$. In MLA, both heads take a dot product with the same stored $c_j$. So $c_j$ plays the role of the shared key.
+- **Weighted sum.** In MQA, both heads add up the same stored $v_j$, each with its own weights. In MLA, both heads add up the same stored $c_j$, each with its own weights. So $c_j$ also plays the role of the shared value.
+- **Memory traffic.** In both, each token has one stored vector (MQA: two), read once per step and used by every head.
+
+So at decode, absorbed MLA **is** multi-query attention, with a single 512-number vector serving as both the shared key and the shared value. vLLM names this path `forward_mqa`, and its code comment calls it *"MQA with QK headdim = Lkv + R, V headdim = Lkv"* ($L_{kv} = 512$; $R$ is the RoPE part, coming next).
+
+**But the heads do not get identical keys.** Unfold head $i$’s score using the definition of $\tilde q_i$:
+
+$$
+\tilde q_i \cdot c_j = \big(q_i\, W_{UK}^{(i)\top}\big) \cdot c_j = q_i \cdot \big(c_j\, W_{UK}^{(i)}\big) = q_i \cdot k_{i,j}
+$$
+
+The number head $i$ computes is exactly its score against **its own key** $k_{i,j}$, the key Step 4 defined. That key is just never built. A small example (illustrative numbers): two cached latents of 4 numbers, and two heads whose up-projections read different parts of them.
+
+$$
+c_1 = [1, 0, 2, 0], \quad c_2 = [0, 1, 0, 3], \qquad W_{UK}^{(1)} \text{ reads numbers 1–2}, \quad W_{UK}^{(2)} \text{ reads numbers 3–4}
+$$
+
+Give both heads the **same** query, $q_1 = q_2 = [1, 1]$. Then $\tilde q_1 = q_1 W_{UK}^{(1)\top} = [1, 1, 0, 0]$ and $\tilde q_2 = [0, 0, 1, 1]$.
+
+- Head 1's scores: $\tilde q_1 \cdot c_1 = 1$, $\tilde q_1 \cdot c_2 = 1$. Its own keys are $k_{1,1} = [1, 0]$ and $k_{1,2} = [0, 1]$, and $q_1 \cdot k_{1,j}$ gives the same $1, 1$.
+- Head 2's scores: $\tilde q_2 \cdot c_1 = 2$, $\tilde q_2 \cdot c_2 = 3$. Its own keys are $k_{2,1} = [2, 0]$ and $k_{2,2} = [0, 3]$, and $q_2 \cdot k_{2,j}$ gives the same $2, 3$.
+
+Both heads read the same two stored vectors, yet with the same query they get different scores, because each one's $W_{UK}^{(i)}$ looks at a different part of the latent. In MQA this cannot happen: two heads with the same query would score the shared key identically. (Real up-projections are learned mixes, not clean selections; the selection only makes the arithmetic easy to follow.)
+
+So MLA gets the memory traffic of MQA, because one shared vector per token is stored and read, and the per-head keys and values of MHA, because each head scores and reads through its own $W_{UK}^{(i)}$ and $W_{UV}^{(i)}$.
+
+<NoteBox kind="watch">
+
+**Watch out:** MLA does not "decompress the cache" at every decode step. In decode no key or value is built: $W_{UK}$ moves to the query and $W_{UV}$ to after the weighted sum. Rebuilding happens only in prefill, once per prompt token, where compute is the cheaper resource.
+
+</NoteBox>
+
+<NoteBox kind="watch">
+
+**Watch out:** "Absorbed" does not require pre-merging the matrices. The saving comes from applying $W_{UK}$ and $W_{UV}$ once per step instead of once per cached token. Whether they are also multiplied into $W_{UQ}$ and $W_O$ ahead of time is a separate size trade-off.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** Which path runs is decided by how many queries meet the cache, not by training versus inference. Many queries at once (training, and prefill) → rebuild $K_i = C W_{UK}^{(i)}$ and $V_i = C W_{UV}^{(i)}$ once and run ordinary attention. One query per step (decode) → absorb and read $C$ directly. Both are bracketings of the same product, so they give the same numbers; the choice is the inference engine's, not the model's. vLLM's `forward_mha` (prefill) and `forward_mqa` (decode) are exactly these two paths. DeepSeek's reference code on Hugging Face uses only the rebuild path and even caches the full keys and values: correct outputs, but none of MLA's memory saving.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** Rebuilding every head's keys and values from the cached latents at each decode step costs 33.6M operations per cached token per layer (about 275G at 8K tokens), which undoes the KV cache. Regrouping fixes it: scores are $(q_i W_{UK}^{(i)\top})\, C^\top$ and the output is $(a_i C)\, W_{UV}^{(i)}$, so the up-projections act once per step and the cache is read as is. Decode then looks like MQA whose shared key and value is the 512-number latent, with each head keeping its own view, which raises decode attention from about 1 to 256 operations per byte (H100 balance about 295). Prefill instead rebuilds keys and values once per prompt token, because there compute, not memory, is the limit.
+
+</NoteBox>
+
+### Position: RoPE breaks absorption
+
+Everything so far left out one thing: **where** each token sits. The score $q_i \cdot k_{i,j}$ uses only what the two tokens contain. Shuffle the cached tokens and every token keeps its score, so attention on its own cannot tell "dog bites man" from "man bites dog". Position has to be put into the scores somehow. DeepSeek-V2 uses [rotary position embedding (RoPE)](/transformers/position/rope/), so we first need to see how RoPE works, then where it lands in MLA.
+
+**RoPE in one paragraph.** RoPE rotates. Split a vector into pairs of numbers and treat each pair as a point in a plane. At position $m$, rotate pair $i$ by the angle $m\,\theta_i$. Rotating one pair $(a, b)$ by an angle $\varphi$ gives
+
+$$
+(a, b) \;\to\; (a\cos\varphi - b\sin\varphi,\;\; a\sin\varphi + b\cos\varphi)
+$$
+
+For the whole vector this is a matrix product $v\,R_m$, where $R_m$ is $d \times d$ and holds one $2 \times 2$ rotation per pair on its diagonal. The angles are $\theta_i = 10000^{-2(i-1)/d}$, so the first pairs turn fast and the last ones slowly. RoPE is applied to queries and keys after their projections, and never to values.
+
+**Why rotation encodes position.** Put the query at position $m$ and the key at position $n$. The score is
+
+$$
+(q\,R_m) \cdot (k\,R_n) = q\,R_m\,R_n^\top\,k^\top = q\,R_{m-n}\,k^\top
+$$
+
+The middle step holds because $R_n^\top$ rotates back by $n$, and turning forward by $m$ then back by $n$ is one turn by $m - n$. So the score depends on the two contents and on the **offset** $m - n$, not on where the pair sits in the text. A small example (illustrative numbers): $q = [1, 0]$, $k = [0, 1]$, one pair, $90°$ per position. Without RoPE, $q \cdot k = 0$ at every position. With RoPE:
+
+- $m = 1$, $n = 0$: $q R_1 = [0, 1]$, $k R_0 = [0, 1]$, score $1$.
+- $m = 3$, $n = 2$: $q R_3 = [0, -1]$, $k R_2 = [0, -1]$, score $1$. Same offset, same score.
+- $m = 1$, $n = 1$: $q R_1 = [0, 1]$, $k R_1 = [-1, 0]$, score $0$. Different offset, different score.
+
+**Where the rotation lands in MLA.** Apply RoPE exactly as in multi-head attention. Head $i$’s query is rotated by the current position $t$, and its key for cached token $j$ is rotated by $j$:
+
+$$
+q_i \to q_i\,R_t, \qquad k_{i,j} = c_j\,W_{UK}^{(i)} \;\to\; c_j\,W_{UK}^{(i)}\,R_j
+$$
+
+Put both into the score and open the transpose, as in Step 5:
+
+$$
+s_{ij} = (q_i\,R_t)\,\big(c_j\,W_{UK}^{(i)}\,R_j\big)^\top = q_i\,R_t\,R_j^\top\,W_{UK}^{(i)\top}\,c_j^\top = q_i\;R_{t-j}\;W_{UK}^{(i)\top}\;c_j^\top
+$$
+
+$$
+(1 \times d_k)\,(d_k \times d_k)\,(d_k \times d_c)\,(d_c \times 1) = 1 \times 1
+$$
+
+Now try to absorb. Before, everything left of $c_j^\top$ was $q_i W_{UK}^{(i)\top}$, the same for every cached token, so it was computed once as $\tilde q_i$. Now it is $q_i R_{t-j} W_{UK}^{(i)\top}$, and $R_{t-j}$ changes with $j$. There is no single $\tilde q_i$ any more: each head needs a different one for every cached token. The rotation cannot be moved out of the way either, because it sits between $q_i$ and $W_{UK}^{(i)\top}$ and matrix products do not commute. The paper says exactly this: *"a RoPE matrix related to the currently generating token will lie between $W^Q$ and $W^{UK}$ and matrix multiplication does not obey a commutative law. As a result, we must recompute the keys for all the prefix tokens during inference"*.
+
+The cost is one $q_i R_{t-j} W_{UK}^{(i)\top}$ per head per cached token: 16.8M operations per cached token, about 137 billion per step at 8K tokens. That is half of full rebuilding (275 billion) only because values carry no rotation, so $W_{UV}$ can still be absorbed. It is still about 60 times the 2.2 billion of the absorbed path. Caching the rotated keys instead is no escape: that brings back 16,384 numbers per token.
+
+### The fix: decoupled RoPE
+
+The conflict is that one vector has to do two jobs. To be absorbed, the key must be $c_j W_{UK}^{(i)}$ with nothing after it. To carry position, it must be rotated. So give the two jobs to two separate pieces. Split each head's query and key into a **content part** and a **position part**, and concatenate them:
+
+$$
+q_i = [\,q^C_i \;|\; q^R_i\,], \qquad k_{i,j} = [\,k^C_{i,j} \;|\; k^R_j\,]
+$$
+
+A dot product of two concatenated vectors is the sum of the dot products of their parts, so the score splits in two:
+
+$$
+q_i \cdot k_{i,j} = \underbrace{q^C_i \cdot k^C_{i,j}}_{\text{content}} \;+\; \underbrace{q^R_i \cdot k^R_j}_{\text{position}}
+$$
+
+**The content part has no rotation.** It is exactly Steps 1–5 and the query latent: $q^C_i = c^Q W_{UQ}^{(i)}$ and $k^C_{i,j} = c_j W_{UK}^{(i)}$, each 128 wide. With nothing between them, it absorbs as before: $q^C_i \cdot k^C_{i,j} = \tilde q_i \cdot c_j$.
+
+**The position part is small and rotated.** It is 64 numbers per head, made by two new matrices:
+
+$$
+q^R_i = \mathrm{RoPE}_t\big(c^Q\,W_{QR}^{(i)}\big) \qquad (1 \times 1536)(1536 \times 64) = 1 \times 64, \text{ one per head}
+$$
+
+$$
+k^R_j = \mathrm{RoPE}_j\big(x_j\,W_{KR}\big) \qquad (1 \times 5120)(5120 \times 64) = 1 \times 64, \text{ one for all heads}
+$$
+
+Here the rotation stays, and that is fine. The position score is $q^R_i \cdot k^R_j$, two 64-number vectors with nothing between them to absorb. And $k^R_j$ is rotated by its own position $j$, which never changes, so it is computed once and cached already rotated. In DeepSeek's code, $W_{DKV}$ and $W_{KR}$ are one $5120 \times 576$ matrix (`kv_a_proj_with_mqa`), so a single product $x_j\,[W_{DKV} \,|\, W_{KR}]$ gives the whole cache row $[\,c_j \,|\, k^R_j\,]$.
+
+**Why the position key is shared by all heads.** A separate $k^R_{i,j}$ per head would add $128 \times 64 = 8{,}192$ numbers per token to the cache, 16 times the latent itself. One shared key adds 64. This is multi-query attention applied to the position part only. The paper: *"we propose the decoupled RoPE strategy that uses additional multi-head queries $q^R_{t,i} \in \mathbb{R}^{d^R_h}$ and a shared key $k^R_t \in \mathbb{R}^{d^R_h}$ to carry RoPE"*. Each head still has its own position query $q^R_i$, so each head can still use position in its own way.
+
+Each head's query and key are now $128 + 64 = 192$ numbers long, so the scores are divided by $\sqrt{192}$ instead of $\sqrt{128}$.
+
+<Lesson3 client:visible scene="decoupledRope" image={imgkv_18_mla_decoupled_rope} alt={"Two panels for one head, newest token at position t = 4, toy sizes d_k = 2, d_c = 4, RoPE part 2, rotation 90 degrees per position. Panel 1: for cached tokens j = 1, 2, 3, the row q_i is multiplied by a different 2 by 2 rotation R_3, R_2, R_1, then by W_UK-transpose, giving a different query for each j, dotted with c_j; text: the middle matrix changes with j, so there is no single q-tilde; 16.8M operations per cached token, about 137G per step at T = 8192; values are still absorbed. Panel 2: q^C_i times W_UK-transpose gives q-tilde (512); c^Q times W_QR (new trainable matrix, 1536 by 64 per head), then RoPE_t, gives q^R_i (64, own per head); x_j times W_KR (new trainable matrix, 5120 by 64, one shared by all heads), then RoPE_j, gives k^R_j, stored in the cache; RoPE itself has no parameters; concatenated into [q-tilde | q^R] of 576; the cache is [C | K^R], T by (512 + 64), with k^R_j = RoPE_j(x_j W_KR) rotated once and shared by all heads; the score s_i = [q-tilde | q^R][C | K^R]-transpose over root 192 reads all 576; softmax gives a_i; z_i = a_i C reads only C, since values carry no position; z_i times W_UV gives o_i"} />
+
+<div class="fig-caption">
+
+*Panel 1 (top) shows why rotating the whole key breaks absorption; panel 2 (bottom) shows the decoupled decode step that DeepSeek-V2 uses.*
+
+</div>
+
+**Decode with decoupled RoPE.** Put the absorbed content part and the position part back together, as in panel 2 of the figure:
+
+$$
+s_{ij} = \tilde q_i \cdot c_j + q^R_i \cdot k^R_j = [\,\tilde q_i \,|\, q^R_i\,] \cdot [\,c_j \,|\, k^R_j\,] \qquad (1 \times 576) \cdot (1 \times 576)
+$$
+
+The two sums merge into one dot product of 576 numbers, between a per-head query row and a cached row that every head shares. The value side does not change: $z_i = a_i\,C$ reads only the 512 latent numbers, because values never carry position. This is the vLLM comment from before, now complete: *"MQA with QK headdim = Lkv + R, V headdim = Lkv"*, with $L_{kv} = 512$ and $R = 64$.
+
+A small example, continuing the one from the MQA view. Head 1 had $\tilde q_1 = [1, 1, 0, 0]$ and cached latent $c_1 = [1, 0, 2, 0]$, content score 1. Add a 2-number position part, with $90°$ per position, the newest token at $t = 2$ and token 1 at $j = 1$. Take $q^R_1 = [1, 0]$ before rotation, so rotated by $2 \times 90°$ it is $[-1, 0]$. Take $k^R_1 = [0, 1]$, so rotated by $90°$ and cached it is $[-1, 0]$. Then
+
+$$
+[1, 1, 0, 0, -1, 0] \cdot [1, 0, 2, 0, -1, 0] = \underbrace{1}_{\text{content}} + \underbrace{1}_{\text{position}} = 2
+$$
+
+**What the cache costs now.** Per token per layer, the cache holds $c_j$ and $k^R_j$: $512 + 64 = 576$ numbers. The paper: *"During inference, the decoupled key should also be cached. Therefore, DeepSeek-V2 requires a total KV cache containing $(d_c + d^R_h)\,l$ elements."* Side by side with the other two:
+
+$$
+\text{MHA: } 2 \times 128 \times 128 = 32{,}768 \qquad \text{GQA with } G \text{ groups: } 2 \times 128 \times G = 256\,G \qquad \text{MLA: } 512 + 64 = 576
+$$
+
+So MLA's cache is 57 times smaller than MHA's, and the same size as GQA with $576 / 256 = 2.25$ groups, while every head keeps its own keys and values. The decode reads are 1,152 bytes per token, against 1,024 without the position part, so the operations per byte go from 256 to about 242.
+
+<NoteBox kind="watch">
+
+**Watch out:** In decoupled RoPE, only the position query $q^R_i$ is per head. The position key $k^R_j$ is one 64-number vector shared by all 128 heads, so it is MQA inside MLA. Neither $c_j$ nor any value is ever rotated.
+
+</NoteBox>
+
+<NoteBox kind="watch">
+
+**Watch out:** The content part and the position part are not averaged or mixed. They are concatenated, so their scores add: $\tilde q_i \cdot c_j + q^R_i \cdot k^R_j$, scaled together by $1/\sqrt{192}$.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** RoPE rotates query and key by their positions, so $(qR_m)\cdot(kR_n) = q R_{m-n} k^\top$ depends on the offset. Put on MLA's full key, the rotation $R_{t-j}$ lands between $q_i$ and $W_{UK}^{(i)\top}$, different for every cached token, so the query can no longer absorb $W_{UK}$ (16.8M operations per cached token). Decoupled RoPE splits each head's query and key into an unrotated content part (128, absorbed as before) and a small rotated part (64): a per-head $q^R_i$ from $c^Q$ and one shared $k^R_j$ from $x_j$, cached already rotated. The score is one 576-long dot product $[\tilde q_i | q^R_i] \cdot [c_j | k^R_j]$ scaled by $1/\sqrt{192}$, and the cache is 576 numbers per token per layer: 57 times smaller than MHA, the size of GQA with 2.25 groups.
+
+</NoteBox>
+
+<Checkpoint q={"Why can the position key $k^R_j$ be cached already rotated, although rotation broke absorption for the full key?"}>
+There is nothing to absorb in the position part: the score is just $q^R_i \cdot k^R_j$. The key is rotated by its own position $j$, which never changes, so it is computed once.
+</Checkpoint>
+
+### The whole MLA layer, from input to output
+
+Every piece is now in place. Here is one MLA layer in the order the computation runs, for one token $x_t$ ($1 \times 5120$) and head $i$, with DeepSeek-V2's sizes. There are three branches from $x_t$: the query, the latent, and the position key.
+
+**1. Down-projections (shared by all heads).**
+
+$$
+c^Q_t = x_t\,W_{DQ} \;\; (1 \times 1536), \qquad c_t = x_t\,W_{DKV} \;\; (1 \times 512), \qquad k^R_t = \mathrm{RoPE}_t(x_t\,W_{KR}) \;\; (1 \times 64)
+$$
+
+$c_t$ and $k^R_t$ go into the cache as one 576-number row. $c^Q_t$ is not cached. (In the real model an RMSNorm is applied to $c^Q_t$ and $c_t$ right after this step; it changes no shapes.)
+
+**2. Query up-projections (one per head).**
+
+$$
+q^C_{t,i} = c^Q_t\,W_{UQ}^{(i)} \;\; (1 \times 128), \qquad q^R_{t,i} = \mathrm{RoPE}_t\big(c^Q_t\,W_{QR}^{(i)}\big) \;\; (1 \times 64)
+$$
+
+**3. Attention for head $i$.** It takes one of two paths, and both give the same numbers.
+
+- *Prefill (path for the prompt).* Build the content keys and values once for all $T$ prompt tokens and run ordinary attention:
+
+$$
+K^C_i = C\,W_{UK}^{(i)}, \quad V_i = C\,W_{UV}^{(i)} \;\; (T \times 128), \qquad S_i = \frac{Q^C_i K^{C\top}_i + Q^R_i K^{R\top}}{\sqrt{192}} \;\; (T \times T, \text{ causal})
+$$
+
+$$
+O_i = \mathrm{softmax}(S_i)\,V_i \;\; (T \times 128)
+$$
+
+- *Decode (path for each new token).* Never build keys or values. Absorb $W_{UK}$ into the query and $W_{UV}$ after the weighted sum:
+
+$$
+\tilde q_i = q^C_{t,i}\,W_{UK}^{(i)\top} \;\; (1 \times 512), \qquad s_{ij} = \frac{[\,\tilde q_i \,|\, q^R_{t,i}\,] \cdot [\,c_j \,|\, k^R_j\,]}{\sqrt{192}}, \qquad o_i = \Big(\textstyle\sum_j a_{ij}\,c_j\Big)\,W_{UV}^{(i)} \;\; (1 \times 128)
+$$
+
+**4. Output (as in multi-head attention).** Concatenate the 128 head outputs and project back:
+
+$$
+y_t = [\,o_1 \,|\, \dots \,|\, o_{128}\,]\;W_O \qquad (1 \times 16384)(16384 \times 5120) = 1 \times 5120
+$$
+
+<Lesson3 client:visible scene="mlaLayer" image={imgkv_15_mla_prefill_decode} alt={"Full MLA layer in two panels, one head drawn, toy sizes with DeepSeek-V2 sizes in brackets. Prefill: the prompt X (The, cat, sat, on) is multiplied by three down-projections: W_DQ gives c^Q (T by 1536), W_DKV gives C (T by 512), stored in the cache, and W_KR then RoPE gives K^R (T by 64), stored in the cache. c^Q times W_UQ gives Q^C and times W_QR then RoPE gives Q^R; C times W_UK gives K^C and times W_UV gives V; S = (Q^C K^C-transpose + Q^R K^R-transpose) over root (d_k + d_R), causal mask, softmax, times V gives O_i; heads concatenated, times W_O, gives Y. Decode: the new token x_t goes through the same three down-projections; c_t and k^R_t are appended to the cache as a new row; q^C times W_UK-transpose gives q-tilde (1 by 512); the score s_i reads C and K^R from the cache; softmax gives a_i; a_i times C gives z_i; z_i times W_UV gives o_i; concat, W_O gives y_t; no K^C or V is ever formed"} />
+
+<div class="fig-caption">
+
+*Top panel: prefill, where keys and values are built once from the stored latents. Bottom panel: decode, where the new token's row is appended to the cache and attention reads the cache directly. Tan boxes are weights (drawn as columns); coloured boxes are activations (one row per token).*
+
+</div>
+
+**What replaced what.** Write head $i$’s query, key and value both ways:
+
+$$
+\text{MHA:} \quad q_i = x\,W_Q^{(i)}, \qquad k_i = x\,W_K^{(i)}, \qquad v_i = x\,W_V^{(i)}
+$$
+
+$$
+\text{MLA:} \quad q_i = [\,c^Q W_{UQ}^{(i)} \,|\, \mathrm{RoPE}(c^Q W_{QR}^{(i)})\,], \qquad k_i = [\,c\,W_{UK}^{(i)} \,|\, \mathrm{RoPE}(x\,W_{KR})\,], \qquad v_i = c\,W_{UV}^{(i)}
+$$
+
+$$
+\text{with} \quad c^Q = x\,W_{DQ} \;\; (W_{DQ}: 5120 \times 1536), \qquad c = x\,W_{DKV} \;\; (W_{DKV}: 5120 \times 512)
+$$
+
+So MLA has no $W_Q$, $W_K$ or $W_V$ that reads $x$ at full width. Each one is replaced by a shared down-projection followed by small per-head up-projections. $W_O$ is unchanged. In DeepSeek's code, `kv_a_proj_with_mqa` is $[W_{DKV} \,|\, W_{KR}]$ ($5120 \times 576$), `kv_b_proj` holds every head's $[W_{UK}^{(i)} \,|\, W_{UV}^{(i)}]$, `q_a_proj` is $W_{DQ}$, and `q_b_proj` holds every head's $[W_{UQ}^{(i)} \,|\, W_{QR}^{(i)}]$. The key and value weights drop from 167.8M to 19.7M per layer, and the query weights from 125.8M (for 192-wide heads) to 45.6M.
+
+**What it buys.** DeepSeek trained the same [mixture-of-experts](/transformers/architecture/mixture-of-experts/) model twice, once with MHA and once with MLA, at about 250B total parameters. With MLA the KV cache fell from 860.2K to 34.6K numbers per token (4%), and the hard benchmarks went up, for example MMLU 57.5 → 59.0 and BBH 46.6 → 50.7. At the smaller 16B scale the cache fell to 14% and the results were mostly higher, with one benchmark slightly lower (C-Eval 51.6 → 50.9). These are DeepSeek's own runs.
+
+### What MLA costs
+
+MLA's cache is the size of GQA with 2.25 groups, yet every head keeps its own keys and values. That is not free. Each cost below follows from something built above.
+
+**1. More arithmetic per decode step.** Each head now scores over 576 numbers and mixes 512, instead of 128 and 128. Per cached token per layer, over all 128 heads:
+
+$$
+\text{GQA-8: } 128 \times (2 \cdot 128 + 2 \cdot 128) = 65{,}536 \qquad \text{MLA: } 128 \times (2 \cdot 576 + 2 \cdot 512) = 278{,}528
+$$
+
+That is 4.25 times the operations. While decode is memory-bound this is free, because the GPU was waiting on memory anyway. But MLA's 242 operations per byte is already close to the H100's balance of about 295. On a chip with a lower balance, for example the A100 at about 153, MLA's decode attention is compute-bound, and the extra arithmetic now costs time. An 8-bit cache halves the bytes and doubles the ratio to 484, past even the H100's balance.
+
+**2. Two code paths and special kernels.** Prefill rebuilds keys and values; decode absorbs. Each path has to be written and tuned on its own, and they must give the same numbers. Prefill also pays for the rebuild: at 8K prompt tokens, 0.27T operations on top of 2.20T for attention, about 12% more. And decode attention has an unusual shape: one shared key 576 wide, one shared value 512 wide, 128 query heads. Standard attention kernels are built for per-head keys of width 128, so MLA needs its own kernels to run fast.
+
+**3. All heads share one 512-number space.** For one token, the keys of all 128 heads ($128 \times 128 = 16{,}384$ numbers) are all made from the same 512 numbers, $c_j$. So together they can only vary in 512 directions. In MHA they could vary in all 16,384. This is the same limit as the shared query latent, now on the key and value side: whatever $W_{DKV}$ leaves out of $c_j$, no head can recover. DeepSeek's results above suggest 512 is enough at their scale, but it is a choice of $d_c$, not a guarantee.
+
+**4. The position part is multi-query attention.** Only 64 of each head's 192 query and key numbers carry position, and the 64-number position key is shared by all heads. Each head can still ask its own position question through $q^R_i$, but every head compares against the same position key, with MQA's limits for that part.
+
+**5. The cache does not split across GPUs.** Large models split the heads of a layer across several GPUs ([tensor parallelism](/pretraining/systems/distributed-training/)). In MHA and GQA each GPU then keeps only its own heads' keys and values. MLA's latent belongs to all heads at once, so every GPU must keep the whole 576-number row. Per token per layer, on each GPU:
+
+$$
+\text{1 GPU: } \text{GQA-8 } 2{,}048, \;\; \text{MLA } 576 \qquad\qquad \text{8 GPUs: } \text{GQA-8 } 256, \;\; \text{MLA } 576
+$$
+
+Split eight ways, GQA-8 keeps less per GPU than MLA. MLA's saving is largest when the cache is not split by heads, so serving systems for DeepSeek models often split the attention work by requests instead.
+
+**6. It is a training-time choice.** The latent, $W_{DKV}$ and the up-projections are learned together. An existing MHA or GQA model cannot be switched to MLA at inference time; it has to be trained, or at least retrained, with it.
+
+<NoteBox kind="watch">
+
+**Watch out:** MLA is not "GQA but better" in every setting. It stores less per token than GQA-8 and keeps per-head keys, but it does about 4 times the decode arithmetic, and under tensor parallelism its per-GPU cache can be larger than GQA's.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** One MLA layer: three down-projections from $x_t$ ($c^Q$ 1536, $c$ 512, $k^R$ 64; the last two cached), per-head up-projections for the query ($q^C$ 128, $q^R$ 64), then attention by one of two equal paths: prefill builds $K^C_i = C W_{UK}^{(i)}$ and $V_i = C W_{UV}^{(i)}$ once, and decode absorbs them into $\tilde q_i$ and $(a_i C) W_{UV}^{(i)}$. Then concatenate heads and apply $W_O$. In DeepSeek's same-model comparison at about 250B parameters, MLA used 4% of MHA's cache with better hard-benchmark scores. The costs: 4.25 times GQA-8's decode arithmetic (242 operations per byte, near or past the compute roof), two code paths with their own kernels, all heads' keys and values in one 512-number space, an MQA-style position key, a cache that each GPU must hold in full, and no switching an existing model over without training.
+
+</NoteBox>
+
+<Checkpoint q={"On which kind of GPU could MLA decode slower than GQA-8, even though its cache is smaller?"}>
+On one with few operations per byte, such as the A100 (about 153). There MLA at 242 operations per byte is compute-bound, so its 4 times larger arithmetic costs real time.
+</Checkpoint>
+
+## 10. The Four Side by Side: Cache per Token
+
+All four methods answer one question: per token per layer, what must be kept so that later tokens can attend to it? Take the same attention shape for all four, DeepSeek-V2's: $h = 128$ heads of $d_k = 128$, 60 layers, 2 bytes per number (BF16). Then the numbers cached per token per layer are:
+
+$$
+\text{MHA: } 2 \cdot h \cdot d_k = 2 \cdot 128 \cdot 128 = 32{,}768
+$$
+
+$$
+\text{GQA-8: } 2 \cdot G \cdot d_k = 2 \cdot 8 \cdot 128 = 2{,}048
+$$
+
+$$
+\text{MLA: } d_c + d_R = 512 + 64 = 576
+$$
+
+$$
+\text{MQA: } 2 \cdot d_k = 2 \cdot 128 = 256
+$$
+
+MHA, GQA and MQA differ only in how many distinct key-value pairs they keep: $h$, $G$ or 1. MLA is the only one whose formula has no $h$ in it at all. Its cache does not grow with the number of heads, because heads get their keys and values from the latent instead of from stored copies.
+
+**What this means for one long conversation.** Multiply by 60 layers, 2 bytes, and 32K tokens:
+
+$$
+\text{MHA: } 128.9 \text{ GB} \qquad \text{GQA-8: } 8.05 \text{ GB} \qquad \text{MLA: } 2.26 \text{ GB} \qquad \text{MQA: } 1.01 \text{ GB}
+$$
+
+With MHA, the cache of a single 32K-token conversation does not fit on an 80 GB GPU, before counting a single weight. With MLA, the 128.9 GB that one MHA conversation needs would hold 57 of them, and an 80 GB GPU has room for about 35 (again before weights), with every head still keeping its own keys and values.
+
+<Lesson3 client:visible scene="cachePerToken" image={imgkv_13_cache_per_token} alt={"Horizontal bar chart on a log scale of numbers cached per token per layer, DeepSeek-V2 attention shape, 128 heads, head size 128, BF16: MHA 32,768 (3.75 MiB per token over 60 layers); GQA-8 2,048 (240 KiB, 16 times smaller); MLA 576 (67.5 KiB, 57 times smaller); MQA 256 (30 KiB, 128 times smaller)"} />
+
+<div class="fig-caption">
+
+*Numbers cached per token per layer, log scale. MLA sits between GQA-8 and MQA in size, but unlike both it does not share keys between heads.*
+
+</div>
+
+**What each one gives up for its size.** The size alone does not rank them: what matters is what each head can still see.
+
+| | Cached per token per layer | What each head gets | What it costs |
+|---|---|---|---|
+| **MHA** | 32,768 | its own key and value | the largest cache; decode does about 1 operation per byte read |
+| **GQA-8** | 2,048 | a key and value shared with the other 15 heads in its group | heads in a group cannot look for different things |
+| **MLA** | 576 | its own key and value, made from one shared 512-number latent, plus one shared 64-number position key | about 4 times GQA-8's decode arithmetic; two code paths; cache cannot be split across GPUs by heads; must be trained in |
+| **MQA** | 256 | one key and value shared by all 128 heads | heads crowd into one $d_k$-number key; the largest quality drop |
+
+**The whole lesson in one chain.**
+
+1. Generation runs one token at a time, and every new token attends to all earlier ones. Old keys and values never change, so they are cached instead of recomputed: that is the KV cache.
+2. Decode then reads the whole cache for every new token while doing little arithmetic on it, so it is limited by memory, and the cache size per token sets both how many conversations fit and how fast each step is.
+3. **MQA** shrinks the cache $h$ times by giving all heads one key and value, at a cost in quality.
+4. **GQA** shares within $G$ groups instead, a dial between MHA and MQA.
+5. **MLA** stops sharing and compresses instead: cache one 512-number latent per token and let each head read its own key and value out of it through a learned up-projection. At decode the up-projections are absorbed into the query and the output, so the cache is read as is, like MQA. Position needs a small separate rotated part (64 numbers, shared by heads), because RoPE would otherwise break the absorption. The result: 576 numbers per token per layer, 57 times less than MHA, with per-head keys and values.
+
+<NoteBox kind="recall">
+
+**Recall:** Per token per layer, with 128 heads of 128: MHA caches $2hd_k = 32{,}768$, GQA-8 $2Gd_k = 2{,}048$, MLA $d_c + d_R = 576$, MQA $2d_k = 256$. Over 60 layers and 32K tokens that is 128.9 GB, 8.05 GB, 2.26 GB and 1.01 GB. MHA, GQA and MQA trade cache for sharing between heads; MLA is the only one whose cache does not depend on the number of heads, because it compresses rather than shares, and pays for it with more decode arithmetic and a more complex implementation.
+
+</NoteBox>
+
+<Checkpoint q={"You double the number of heads at fixed head size. What happens to the cache per token of MHA, MQA and MLA?"}>
+MHA doubles, because it stores $2hd_k$. MQA stays at $2d_k$ and MLA at $d_c + d_R$: neither formula contains $h$.
+</Checkpoint>

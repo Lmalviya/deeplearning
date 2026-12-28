@@ -72,6 +72,17 @@ function isLearnFormat(/** @type {string | undefined} */ file) {
 	}
 }
 
+/** `concept_links: false` turns auto-linking off for a page; [[wiki]] and Markdown links still work. */
+function autoLinksOff(/** @type {string | undefined} */ file) {
+	if (!file) return false;
+	try {
+		const head = fs.readFileSync(file, 'utf8').split(/^---\s*$/m)[1] ?? '';
+		return /^concept_links:\s*false\b/m.test(head);
+	} catch {
+		return false;
+	}
+}
+
 /** @param {string} term @param {string} text */
 const missingNode = (term, text) => ({
 	type: 'conceptMissing',
@@ -88,6 +99,7 @@ export default function remarkConceptLinks() {
 		const slug = slugFromFile(filePath);
 		if (!slug) return;
 		const oncePerPage = isLearnFormat(filePath);
+		const noAuto = autoLinksOff(filePath);
 		const reg = loadRegistry();
 		const self = reg.byPath.get(slug)?.id;
 		const urlFor = (/** @type {string} */ p) => '/' + p.replace(/^\/|\/$/g, '') + '/';
@@ -127,7 +139,7 @@ export default function remarkConceptLinks() {
 
 		/** @param {string} text @returns {any[]} */
 		function autoLink(text) {
-			if (!reg.regex || !text) return [{ type: 'text', value: text }];
+			if (noAuto || !reg.regex || !text) return [{ type: 'text', value: text }];
 			/** @type {any[]} */
 			const out = [];
 			let last = 0;

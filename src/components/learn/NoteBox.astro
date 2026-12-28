@@ -1,0 +1,14 @@
+---
+/**
+ * A blockquote of the original note, styled by what it is. Adds no words of its own:
+ *   <NoteBox kind="recall">**Recall:** …</NoteBox>
+ * Everything except `meta` stays visible in quick-revise mode.
+ */
+import '../../styles/figures.css';
+interface Props {
+	kind: 'recall' | 'watch' | 'interview' | 'takeaway' | 'background' | 'meta' | 'quote';
+}
+const { kind } = Astro.props;
+---
+
+<aside class={`note-box note-box-${kind}`} data-qr-keep={['meta', 'background', 'quote'].includes(kind) ? undefined : ''}><slot /></aside>

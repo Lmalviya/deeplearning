@@ -1,0 +1,61 @@
+WEBVTT
+
+1
+00:00:03.500 --> 00:00:13.417
+Left: the 3-D space a layer writes into. Right: the multiplication concat × W_O. Head 1 gives 2 numbers, head 2 gives 1 number.
+
+2
+00:00:13.417 --> 00:00:22.267
+I write concat as a column here: its 1st number multiplies row 1 of W_O, its 2nd number row 2, its 3rd number row 3.
+
+3
+00:00:22.267 --> 00:00:28.767
+Each row of W_O is a vector in the 3-D space. Row 1 and row 2 belong to head 1.
+
+4
+00:00:28.767 --> 00:00:37.233
+Head 1's part = 1 × row 1 + 1 × row 2. On the left: put row 2's arrow at the tip of row 1's arrow.
+
+5
+00:00:37.233 --> 00:00:43.967
+Every mix of row 1 and row 2 lies on this plane. That plane is where head 1 writes: its 'directions'.
+
+6
+00:00:43.967 --> 00:00:52.117
+Change head 1's two numbers. On the right only rows 1 and 2 are used, so on the left the arrow moves but never leaves the plane.
+
+7
+00:00:52.117 --> 00:01:01.550
+Head 1 has only 2 numbers, so its part can only fill a 2-D plane. W_O cannot make it wider; the rows of W_O choose WHICH plane.
+
+8
+00:01:01.550 --> 00:01:09.400
+Head 2 has 1 number, so its part = 1 × row 3. It can only move along one line: row 3's direction.
+
+9
+00:01:09.400 --> 00:01:17.750
+The output is the SUM of the parts. On the right: add the rows of numbers. On the left: put head 2's arrow at the tip of head 1's arrow.
+
+10
+00:01:17.750 --> 00:01:27.150
+Reading by columns: output number j = concat · column j of W_O. On the left that is coordinate j of the aqua arrow.
+
+11
+00:01:27.150 --> 00:01:34.283
+Each output number mixes both heads, but each head's part still lies in its own directions: the plane or the line.
+
+12
+00:01:34.283 --> 00:01:42.300
+Without W_O, it is as if W_O were the identity matrix. Then row 1 and row 2 are just axes 1 and 2.
+
+13
+00:01:42.300 --> 00:01:50.133
+Head 1 can then only write into coordinates 1 and 2: the flat floor. Head 1 of EVERY layer would land in that same floor.
+
+14
+00:01:50.133 --> 00:01:57.583
+With W_O, each head of each layer learns its own rows, so it writes into its own plane and the results can stay apart.
+
+15
+00:01:57.583 --> 00:02:07.117
+Recap: a head with d_k numbers writes a mix of its own d_k rows of W_O. Those rows set where, in the residual stream, the head writes.

@@ -49,6 +49,8 @@ const practice = z
 const noteFields = z.object({
 	/** `learn`: relearn-first layout (no TL;DR / coverage / connections; Recall card at the end). */
 	format: z.enum(['classic', 'learn']).default('classic'),
+	/** Set to false to turn off automatic concept links (the page then has only hand-placed links). */
+	concept_links: z.boolean().default(true),
 	/** Recall card shown at the end of `learn` pages ("Test yourself"). */
 	recall: z
 		.object({

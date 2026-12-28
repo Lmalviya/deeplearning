@@ -1,386 +1,897 @@
 ---
-title: Scaled Dot-Product Attention
-description: A differentiable, soft dictionary lookup that lets every token pull information from every other token, weighted by relevance — the formula, why it divides by √dₖ, and what it costs.
-tags: [transformers, attention]
-level: intermediate
-prerequisites: [foundations/building-blocks/softmax]
-related: [transformers/attention/attention-masking, transformers/attention/multi-head-attention, transformers/attention/cross-attention, transformers/architecture/transformer, transformers/efficient-attention/flash-attention]
-created: 2026-12-01
-last_reviewed: 2026-12-02
-review_interval_days: 7
+title: 'Foundation: Scaled Dot-Product Attention'
+format: learn
+concept_links: false
 sidebar:
   order: 1
-tldr:
-  - "Attention is a **soft dictionary lookup**: a query is compared with every key, the scores go through a softmax, and the output is a weighted average of the values."
-  - "$\\mathrm{softmax}(QK^\\top/\\sqrt{d_k})V$. Scores have shape $(n_q, n_k)$; softmax runs **over keys (the last axis)**, so each query's row sums to 1."
-  - "Divide by $\\sqrt{d_k}$ because a dot product of two unit-variance $d_k$-vectors has variance $d_k$. Without it the softmax saturates and its gradients vanish."
-  - "$W_Q$ and $W_K$ must map into the same $d_k$-dim matching space; $W_V$ can use a different width $d_v$."
-  - "Cost: $O(N d^2)$ for projections plus $O(N^2 d)$ for scores and mixing. For a whole layer the $N^2$ part dominates only beyond about $N = 6d$ (≈ 24K tokens at $d = 4096$)."
-key_formulas:
-  - label: Scaled dot-product attention
-    tex: '\mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}+M\right)V'
-  - label: Why scale
-    tex: '\mathrm{Var}(q\cdot k)=d_k\ \Rightarrow\ \mathrm{Var}\!\left(\tfrac{q\cdot k}{\sqrt{d_k}}\right)=1'
-  - label: Cost of one self-attention layer
-    tex: 'O(N\,d^2+N^2\,d)'
-quick_gotchas:
-  - "Divide by √(per-head d_k), not √d_model."
-  - "Softmax over the key axis (last axis); check rows sum to 1."
-  - "Use K.transpose(-2, -1), not K.T, once batch and head axes exist."
-coverage:
-  covered: [definition, motivation, math, visual, code, cost, tradeoffs, failure-modes, interview]
-  added: [production]
-  thin: []
-sources:
-  - existing site page deep-learning/attention-mechanism.mdx (demo, merged)
-  - re/Attention_and_Position/kv_cache_reduce/Lesson_1_1.md (all)
-  - llm_basic/04_attention.ipynb § Self-Attention, § Step-by-Step Self-Attention Time Complexity
-references:
-  - title: Bahdanau, Cho & Bengio (2014). Neural Machine Translation by Jointly Learning to Align and Translate
-    url: https://arxiv.org/abs/1409.0473
-  - title: Luong, Pham & Manning (2015). Effective Approaches to Attention-based Neural Machine Translation
-    url: https://arxiv.org/abs/1508.04025
-  - title: Vaswani et al. (2017). Attention Is All You Need
-    url: https://arxiv.org/abs/1706.03762
-  - title: Jay Alammar. The Illustrated Transformer
-    url: https://jalammar.github.io/illustrated-transformer/
+level: intermediate
+prerequisites: [foundations/building-blocks/softmax]
+related: [transformers/attention/multi-head-attention, transformers/position/positional-encoding]
+created: 2026-12-22
+last_reviewed: 2026-12-22
 practice:
   recall:
-    - q: Why do we divide attention scores by √d_k?
-      a: "If q and k have independent unit-variance entries, Var(q·k) = d_k, so scores have standard deviation √d_k (8 for d_k = 64). Large scores saturate the softmax into near one-hot, where its Jacobian diag(p) − ppᵀ ≈ 0 and gradients vanish. Dividing by √d_k restores unit variance."
-    - q: What is the shape of the attention weights, and which axis sums to 1?
-      a: "For Q ∈ ℝ^(n_q×d_k) and K ∈ ℝ^(n_k×d_k), the weights are (n_q, n_k). Softmax runs over keys, the last axis, so each query row sums to 1."
-    - q: Must d_v equal d_k?
-      a: "No. Q and K must share d_k because they are dot-producted. V only enters the weighted sum, so it can have any width d_v; the output projection W_O maps d_v (× heads) back to d_model."
-    - q: What does W_K learn?
-      a: "A projection of each token into the matching space: the aspects of the token that make it worth finding for other tokens' queries. Two tokens that should attend to each other end up with a high dot product there."
-    - q: Derive the time complexity of one self-attention layer.
-      a: "Projections: N·d·d per matrix → O(N d²). Scores QKᵀ: N² dot products of length d → O(N² d). Softmax: O(N²). Weighted sum AV: O(N² d). Total O(N d² + N² d): projection-bound for short sequences, quadratic for long ones."
+    - q: 'Walk me through scaled dot-product attention for one sentence, with the shape at every step.'
+      type: concept
+      level: 1
+      a: |
+        **Project.** $X$ is $(N, d)$. Three learned matrices give $Q$ and $K$ of shape $(N, d_k)$ and $V$ of shape $(N, d_v)$.
+
+        **Score.** $QK^\top$ is $(N, N)$: one number per pair of tokens. Divide by $\sqrt{d_k}$, and add the mask if there is one.
+
+        **Mix.** Softmax over each row, then multiply by $V$. The output is $(N, d_v)$, and each row is a weighted average of the value rows.
+    - q: 'Show that the variance of $q \cdot k$ is $d_k$. Which assumptions do you need?'
+      type: calculate
+      level: 2
+      a: |
+        **Assume** every coordinate of $q$ and $k$ is independent, with mean 0 and variance 1.
+
+        **One term.** $q_i k_i$ has mean $0 \cdot 0 = 0$ and variance $\mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2] = 1$.
+
+        **The sum.** The $d_k$ terms are independent, so their variances add up to $d_k$, and the standard deviation is $\sqrt{d_k}$.
+    - q: '"We divide by $\sqrt{d_k}$, so the attention matrix is $d_k \times d_k$." What is wrong with this?'
+      type: trap
+      level: 1
+      a: |
+        Each score is a single number, made by summing $d_k$ products. So $d_k$ sets the **size** of a score, not the **shape** of the matrix.
+
+        The matrix has one score per pair of tokens, so it is $N \times N$. A $(d_k, d_k)$ matrix would be $Q^\top K$, which compares features, not tokens.
+    - q: 'Why does attention use separate keys and values instead of one vector for both?'
+      type: why
+      level: 1
+      a: |
+        Being a good match and having something useful to send are different jobs.
+
+        Separate $W_K$ and $W_V$ let the model learn who to attend to independently of what gets passed on.
   grill:
-    - q: Why divide by √d_k and not by d_k?
-      a: "√d_k is the standard deviation, so dividing by it gives unit variance. Dividing by d_k would shrink the scores to variance 1/d_k, making the softmax nearly uniform: every token gets roughly equal weight and the gradients degrade in the opposite way."
-    - q: The softmax already subtracts the max. Why isn't that enough?
-      a: "Subtracting a constant shifts all scores but leaves the gaps between them unchanged, and the softmax depends only on those gaps. It prevents overflow; it does not prevent saturation. Dividing by √d_k shrinks the gaps."
-    - q: Is attention's cost really dominated by N²?
-      a: "Only for long sequences. Per layer, projections cost ~4Nd² multiply-adds (Q, K, V, O) and the FFN ~8Nd², versus ~2N²d for scores and mixing. They are equal at N = 6d: about 4,600 tokens for d = 768 and 24,600 for d = 4,096. Below that, the dense matrix multiplies dominate."
-    - q: Can attention weights be negative?
-      a: "No. Raw scores can be any real number, but the softmax maps them into (0, 1) with each row summing to 1. Negative contributions can only come from negative entries in the value vectors."
-    - q: When can the softmax still saturate even with the √d_k scaling?
-      a: "The scaling assumes unit-variance q and k. If the norms of q and k grow during training (large learning rate, no normalisation of q/k), logits grow anyway and heads collapse to one-hot; this is why Pre-LN and QK-norm are used. Scaling also does nothing about a few very large outlier dimensions."
-  breakit:
-    - title: Training stalls after doubling the head size
-      symptoms: "Someone re-implements attention, divides scores by √d_model instead of the per-head √d_k... or forgets the scale entirely. Loss falls slowly, attention maps are nearly one-hot from the first steps, and gradients into W_Q and W_K are tiny."
-      postmortem: "Without the √d_k scale, scores have standard deviation √d_k (8 for 64-dim heads), the softmax saturates and its gradient vanishes. Fix: scores / sqrt(d_k) with the per-head d_k; assert that the score std at initialisation is about 1."
-      root_cause: Missing or wrong attention scaling.
+    - q: 'At initialization with $d_k = 512$, how large is a typical unscaled score? What if you divide by $d_k$ instead of $\sqrt{d_k}$?'
+      type: calculate
+      level: 2
+      a: |
+        **Unscaled:** about ±23, because $\sqrt{512} \approx 22.6$. The softmax saturates.
+
+        **Divided by $d_k$:** about ±0.04, because $22.6/512 \approx 0.044$. The gaps almost vanish, so every row is close to a uniform average and sharp attention is hard to express.
+    - q: 'A model has $d = 512$ and $d_k = 64$ per head. You freeze a randomly initialized $W_Q$ and train everything else. What does the head lose?'
+      type: scenario
+      level: 3
+      a: |
+        **What is fixed.** The query side reads $x$ through a 64-dimensional window and is blind to the other 448 directions. The trainable $W_K$ can't widen it.
+
+        **What that means.** Two tokens that differ only in a blind direction get the same query, and so the same attention.
+
+        **How bad.** Usually a small loss, not a total one: random weights rarely line up a needed difference exactly with a blind direction.
+    - q: 'You add a padding mask, and the loss becomes NaN on some batches. What do you check first?'
+      type: scenario
+      level: 2
+      a: |
+        **Check** for rows where every entry is masked, such as a row made entirely of padding.
+
+        **Why.** Every score in the row is $-\infty$, so the softmax computes $0/0$, and the NaN spreads through the network.
+
+        **Fix.** Use a large finite negative number instead of $-\infty$, or zero out those rows afterwards.
   runit:
-    - prompt: "For q, k with 64 independent standard-normal entries, estimate the standard deviation of q·k without scaling (1,000,000 samples)."
+    - prompt: 'Draw 20,000 random pairs $q, k$ with $d_k = 64$ and unit-variance coordinates. What is the standard deviation of $q \cdot k$?'
       code: |
         import numpy as np
         rng = np.random.default_rng(0)
         d_k = 64
-        q = rng.standard_normal((1_000_000, d_k))
-        k = rng.standard_normal((1_000_000, d_k))
-        s = (q * k).sum(1)
-        print(f"std raw {s.std():.3f}   std scaled {(s / np.sqrt(d_k)).std():.3f}")
-        print(round(s.std(), 1))
+        q = rng.standard_normal((20000, d_k))
+        k = rng.standard_normal((20000, d_k))
+        scores = (q * k).sum(axis=1)
+        print("scaled:", (scores / np.sqrt(d_k)).std())
+        print("raw:", scores.std())
       answer: 8
-      tolerance: 0.1
-      explain: "Var(q·k) = d_k = 64, so the std is √64 = 8; after dividing by √d_k it is 1."
-  explain:
-    prompt: Explain scaled dot-product attention to a new colleague in two minutes.
-    script: |
-      Attention lets each token build its representation from the other tokens, weighted by relevance. Each token is projected three ways: a query, what it is looking for; a key, what it offers for matching; and a value, the information it hands over.
-
-      For one token, we dot its query with every key to get a score per token, divide by the square root of the key width, and apply a softmax so the weights are positive and sum to one. The output is the weighted average of the values. Doing this for all tokens at once is two matrix multiplies: Q times K transpose, then the weights times V.
-
-      The square-root scaling matters because a dot product of random unit-variance vectors has variance equal to their length; without the scaling, scores get large, the softmax becomes nearly one-hot and gradients vanish.
-
-      The cost is quadratic in sequence length, because every pair of tokens gets a score. That is why long context needs tricks such as FlashAttention, sparse attention and the KV cache.
-changelog:
-  - date: 2026-12-02
-    summary: Rewrote the demo page with the attention lesson and notebook; corrected the additive-vs-dot-product claim and the variance derivation; added the projection-vs-quadratic crossover; moved masking, multi-head and cross-attention to their own pages.
-    sections: []
+      tolerance: 0.3
+      explain: 'The variance is $d_k = 64$, so the standard deviation is $\sqrt{64} = 8$. Dividing by $\sqrt{d_k}$ brings it back to about 1.'
 ---
 
-import Callout from '../../../../components/Callout.astro';
-import Added from '../../../../components/Added.astro';
-import SoftLookup from '../../../../components/SoftLookup.astro';
-import AttentionHeatmap from '../../../../components/AttentionHeatmap';
-import SoftmaxTemperature from '../../../../components/SoftmaxTemperature';
-import StepAnimation from '../../../../components/StepAnimation';
-import CodeRunner from '../../../../components/CodeRunner';
-import Exercise from '../../../../components/Exercise';
-import Calculator from '../../../../components/viz/Calculator';
-import Mermaid from '../../../../components/viz/Mermaid';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
-import sdpaCode from '../../../../snippets/attention/scaled_dot_product.py?raw';
-import starterCode from '../../../../snippets/attention/exercise_causal_starter.py?raw';
-import solutionCode from '../../../../snippets/attention/exercise_causal_solution.py?raw';
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import QA from '../../../../components/learn/QA.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Lesson1 from '../../../../components/figures/Lesson1';
+import img01_trophy_it_links from '../../../../assets/attention/01_trophy_it_links.png';
+import img02_rnn_vs_attention_paths from '../../../../assets/attention/02_rnn_vs_attention_paths.png';
+import img00_attention_history from '../../../../assets/attention/00_attention_history.png';
+import img07_hard_vs_soft_lookup from '../../../../assets/attention/07_hard_vs_soft_lookup.png';
+import img03_shapes_flow from '../../../../assets/attention/03_shapes_flow.png';
+import img09_two_paths from '../../../../assets/attention/09_two_paths.png';
+import img10_partner from '../../../../assets/attention/10_partner.png';
+import img11_window from '../../../../assets/attention/11_window.png';
+import img12_who_repairs from '../../../../assets/attention/12_who_repairs.png';
+import img06_causal_mask from '../../../../assets/attention/06_causal_mask.png';
+import img08_additive_vs_dot from '../../../../assets/attention/08_additive_vs_dot.png';
 
-## The problem
+<NoteBox kind="meta">
 
-Static embeddings give "bank" the same vector next to "river" and next to "money"; nothing lets a token's representation depend on its neighbours.
+*Builds on: token embeddings, matrix multiplication, [softmax](/foundations/building-blocks/softmax/)*
+*Papers: Bahdanau, Cho & Bengio (2014), "[Neural Machine Translation by Jointly Learning to Align and Translate](https://arxiv.org/abs/1409.0473)"; Vaswani et al. (2017), "[Attention Is All You Need](https://arxiv.org/abs/1706.03762)"*
 
-Recurrent networks (RNNs) tried, by reading tokens one at a time into a hidden state. That has two hard limits:
+</NoteBox>
 
-- **Sequential bottleneck.** Token 100 cannot be processed until tokens 1–99 are done, so training cannot be parallelised across the sequence.
-- **Fading information.** Everything must pass through one fixed-size hidden state, so early context fades over long sequences.
+## 1. The Problem: Meaning Depends on Context
 
-The same bottleneck crippled early translation models. A **seq2seq** encoder compressed the whole source sentence into one vector $c$, and the decoder translated from $c$ alone; quality collapsed on long sentences. [Bahdanau et al. (2014)](https://arxiv.org/abs/1409.0473) fixed it by keeping *all* encoder states and letting each decoding step compute a fresh weighted average of them:
+An embedding table gives every token one fixed vector. "bank" gets the same vector in "river bank" and in "bank loan", because the lookup happens before the model has seen any other word. Something later in the network has to **update each token's vector using the tokens around it**.
 
-$$
-e_{t,j}=a(s_{t-1},h_j),\qquad\alpha_{t,j}=\frac{\exp(e_{t,j})}{\sum_k\exp(e_{t,k})},\qquad c_t=\sum_j\alpha_{t,j}h_j
-$$
+Sometimes the needed context is far away. Take this sentence:
 
-That was the first attention. The Transformer made it the whole model.
+<NoteBox kind="quote">
 
-## The key idea
+*"The trophy didn't fit into the brown suitcase because **it** was too big."*
 
-Attention is a **soft, differentiable lookup**. A Python dict needs an exact key match and returns one value. Attention compares your request with *every* key, turns the similarities into weights, and returns a blend of *all* values in proportion to relevance. Because nothing is chosen outright, the whole operation has gradients and can be learned.
+</NoteBox>
 
-Imagine asking a librarian for "something about cats sitting on things". A good librarian compares your request with every shelf label, decides that *cats* is very relevant, *furniture* somewhat and *astronomy* not at all, and hands you books in that proportion. Your request is the **query**, shelf labels are **keys**, the books are **values**.
+To decide whether "it" means the trophy or the suitcase, the model must connect "it" with "trophy", "suitcase" and "big", which are spread across the sentence.
 
-<SoftLookup
-	query="“sat” (what did the sitting?)"
-	entries={[
-		{ key: 'the', value: 'article', weight: 0.12 },
-		{ key: 'cat', value: 'animal, subject', weight: 0.61 },
-		{ key: 'on', value: 'relation', weight: 0.09 },
-		{ key: 'mat', value: 'object, place', weight: 0.18 },
-	]}
-	result="mostly “cat”, a little “mat”"
-	caption="Weights come from query–key similarity and sum to 1. The output is the weighted mix of values, not a single winner."
-/>
+<Lesson1 client:visible scene="trophy" image={img01_trophy_it_links} alt={"The word \"it\" linking back to \"trophy\" and \"suitcase\" and forward to \"big\""} />
 
-## How it works
+<div class="fig-caption">
 
-### Queries, keys and values
+*The token "it" has to pull information from words 8 tokens back, 2 tokens back and 3 tokens ahead. Arrow thickness shows illustrative weights, not weights measured from a real model.*
 
-Each role is a learned linear projection of the input $X\in\mathbb R^{N\times d}$:
+</div>
 
-$$
-Q=XW_Q,\qquad K=XW_K,\qquad V=XW_V
-$$
+Recurrent networks (RNNs, LSTMs) tried to handle this by reading one token at a time and updating a single hidden state of fixed size. That causes two problems. First, everything the model knows about the past must squeeze through that one fixed-size vector, so early information fades or gets overwritten. Second, token 100 cannot be processed until tokens 1–99 are done, so training cannot run in parallel across positions.
 
-| Matrix | Shape | What it learns |
-| --- | --- | --- |
-| $W_Q$ | $d\times d_k$ | How to express "what I need" in a space built for matching |
-| $W_K$ | $d\times d_k$ | How to express "what I offer" in the **same** matching space |
-| $W_V$ | $d\times d_v$ | How to package the information handed over once matched |
+<Lesson1 client:visible scene="paths" image={img02_rnn_vs_attention_paths} alt={"RNN chain of sequential updates compared with attention's direct links between all tokens"} />
 
-Separating keys from values matters: what makes a token *findable* need not be what it *contributes*. A pronoun can be found by its grammatical role and still pass on the meaning of its referent.
+<div class="fig-caption">
 
-<Mermaid
-	client:visible
-	caption="One query against all keys; the softmax weights mix the values."
-	chart={`flowchart LR
-    Q["query qᵢ<br/>what am I looking for?"] --> S["scores qᵢ·kⱼ / √dₖ<br/>for every j"]
-    K["keys k₁…k_N<br/>what does each token offer?"] --> S
-    S --> W["softmax<br/>αᵢⱼ, sums to 1"]
-    W --> O["output oᵢ = Σⱼ αᵢⱼ vⱼ"]
-    V["values v₁…v_N<br/>what to hand over"] --> O`}
-/>
+*Left: in an RNN, information from token 1 reaches token 6 only after passing through 5 updates of the same fixed-size state. Right: in self-attention, every pair of tokens is connected directly, and all pairs are computed at once. The highlighted arc is token 1 → token 6 in a single step. The cost is that there are N² pairs ([section 10](#10-why-self-attention-cost-and-path-length)).*
 
-### The formula
+</div>
 
-$$
-\mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V
-$$
+The bottleneck was named explicitly in machine translation. Encoder-decoder models compressed the whole source sentence into one fixed-length vector. [Bahdanau et al. (2014)](https://arxiv.org/abs/1409.0473) argued that this vector is the bottleneck. Their fix let the decoder **soft-search** the source sentence for the positions relevant to each output word, with learned weights. That soft search was the first attention mechanism. [Vaswani et al. (2017)](https://arxiv.org/abs/1706.03762) then removed the recurrence entirely and built the whole model out of attention.
 
-| Step | Expression | Shape |
-| --- | --- | --- |
-| Scores | $S=QK^\top$ | $(n_q,d_k)\cdot(d_k,n_k)=(n_q,n_k)$ |
-| Scale | $S/\sqrt{d_k}$ | $(n_q,n_k)$ |
-| Weights | $A=\mathrm{softmax}(\cdot)$ along keys | $(n_q,n_k)$, rows sum to 1 |
-| Output | $AV$ | $(n_q,n_k)\cdot(n_k,d_v)=(n_q,d_v)$ |
+<Lesson1 client:visible scene="history" image={img00_attention_history} alt={"Two panels, each a diagram with its equations: (a) an encoder-decoder squeezing the sentence into one vector c; (b) Bahdanau attention scoring every encoder state against the previous decoder state and building a new context c_i per output word"} />
 
-Each output row is a convex combination of value vectors. Attention can only *mix* what the values already contain; the projections and the feed-forward layers around it create new features.
+<div class="fig-caption">
 
-In **self-attention**, $Q$, $K$ and $V$ all come from the same sequence, so every token updates itself from its own sentence: in "The bank by the river", the query for "bank" matches "river" and river's value flows into bank's new vector. Other sources for $K, V$ give [cross-attention](/transformers/attention/cross-attention/); hiding some keys gives [masked attention](/transformers/attention/attention-masking/); running several attentions in parallel gives [multi-head attention](/transformers/attention/multi-head-attention/).
+*Each numbered circle in a diagram matches the equation with the same number on its right. (a) Without attention, equation ② is the whole problem: $c = h_T$ is the only thing the decoder ever gets from the source, and equation ③ reads that same $c$ at every step. (b) Bahdanau attention replaces the single $c$ with a new $c_i$ per output word. It scores every encoder state $h_j$ against the **previous** decoder state $s_{i-1}$ ②, turns the scores into weights with a softmax ③, and takes the weighted sum of the $h_j$ ④. In Transformer words, $s_{i-1}$ is the query and the $h_j$ are both the keys and the values. [Luong et al. (2015)](https://arxiv.org/abs/1508.04025) later replaced the additive score ② with a plain dot product, and the Transformer (2017) scaled it by $1/\sqrt{d_k}$ and dropped the RNN.*
 
-### $d_v$ can differ from $d_k$
+</div>
 
-$QK^\top$ needs matching inner dimensions, so $Q$ and $K$ share $d_k$. $V$ only enters the weighted sum, so its width $d_v$ is free; the output projection $W_O$ maps it back to $d$ before the residual connection. The original Transformer used $d_{model}=512$, 8 heads, $d_k=d_v=64$: equal by choice, not by necessity.
+<NoteBox kind="recall">
 
-### Why divide by $\sqrt{d_k}$?
+**Recall:** Embeddings have no context. RNNs add context through one fixed-size state, read one token at a time. Attention lets every token pull information directly, and in parallel, from any other token, using learned relevance weights.
 
-Assume the entries of $q$ and $k$ are independent with mean 0 and variance 1 (roughly what good initialisation and normalisation give). Each product $q_ik_i$ then has
+</NoteBox>
+
+<Checkpoint q={"Token 100 needs a fact that only token 1 holds. Why is that hard for an RNN, and what does attention change?"}>
+In an RNN the fact has to survive every update of one fixed-size state in between, and those updates run one after another. Attention connects the two tokens directly, in one step, and computes all pairs at once.
+</Checkpoint>
+
+## 2. Building Attention Step by Step
+
+The formula is easier to accept if you build it yourself, fixing one problem at a time.
+
+**Attempt 1: average everything.** Replace each token with the average of all the tokens, $y_i = \frac{1}{n}\sum_j x_j$. Every token now carries context, but every token ends up with the **same** output, and every neighbour counts equally. "bank" should listen to "river", not to "the". The weights need to depend on content.
+
+**Attempt 2: weight the average by similarity.** Score each pair of tokens with a dot product and turn each row of scores into weights with softmax:
 
 $$
-\mathbb E[q_ik_i]=\mathbb E[q_i]\,\mathbb E[k_i]=0,\qquad\mathrm{Var}(q_ik_i)=\mathbb E[q_i^2]\,\mathbb E[k_i^2]-0=1\cdot1=1
+w_{ij} = \text{softmax}_j(x_i \cdot x_j), \qquad y_i = \sum_j w_{ij}\, x_j
 $$
 
-since $\mathbb E[q_i^2]=\mathrm{Var}(q_i)+\mathbb E[q_i]^2=1$. The $d_k$ terms are independent, so their variances add:
+Now the weights depend on content, but one vector $x$ is doing three different jobs, and that causes three problems:
+
+- **The scores are symmetric.** $x_i \cdot x_j = x_j \cdot x_i$, but "it" needing "trophy" does not mean "trophy" needs "it" just as much.
+- **The self-match tends to win.** $x_i \cdot x_i = \lVert x_i \rVert^2$ is often the largest score in its row. 
+- **What gets matched is also what gets sent.** The features used to decide *relevance* are the same ones that get *passed on*.
+
+**The fix: give each job its own learned projection.** That fix is exactly Q, K and V.
+
+<NoteBox kind="recall">
+
+**Recall:** Plain average gives the same output for everyone. Raw similarity is symmetric, mostly self-matching, and mixes up matching with sending. Three learned projections give the three jobs to three different vectors.
+
+</NoteBox>
+
+<Checkpoint q={"You score tokens with the raw dot product $x_i \\cdot x_j$. Name the three problems, and the one change that fixes them."}>
+The scores are symmetric, the self-match tends to win, and the features used for matching are also the ones that get sent. Giving each job its own learned projection (Q, K and V) fixes all three.
+</Checkpoint>
+
+## 3. The Core Intuition: A Soft, Differentiable Lookup
+
+A Python dict is a **hard lookup**: you give a key, it either matches or it doesn't, and you get exactly one value back. Attention is the **soft** version of the same thing.
+
+| Role | Question it answers | Comes from |
+|---|---|---|
+| **Query** $q_i$ | What context would help me update my meaning *here*? | $x_i W_Q$ |
+| **Key** $k_j$ | What do I offer for matching? | $x_j W_K$ |
+| **Value** $v_j$ | If I'm picked, what do I send? It's the payload, mixed in by weight and added to the asker's vector. | $x_j W_V$ |
+
+The query is phrased as "update my meaning" because that is the point of attention: "bank" searches the context so that its vector can change ([§1](#1-the-problem-meaning-depends-on-context)). "Here" matters because the same word asks different things in different sentences and in different layers. In a real Transformer, the attention output is **added** to the token's vector through the [residual connection](/foundations/building-blocks/residual-connections/), $x_i \leftarrow x_i + \text{Attention}(x)_i$. So the value is the *change* a relevant token contributes to the token that asked.
+
+*These roles are intuitions for learning, not descriptions of what trained attention heads actually do. Real heads are much harder to interpret than "nouns look for adjectives".*
+
+The query is compared with **every** key. The scores become weights that sum to 1, and the output is a **weighted blend of all the values**. The weights are a smooth function of the inputs, so the whole lookup is differentiable and can be trained by [gradient descent](/foundations/optimization/sgd-and-momentum/).
+
+<Lesson1 client:visible scene="lookup" image={img07_hard_vs_soft_lookup} alt={"Hard dict lookup returning one value, compared with attention's soft lookup: scores, softmax weights, weighted values, and their sum"} />
+
+<div class="fig-caption">
+
+*Left: a dict returns exactly one value, so each weight is 0 or 1 and there is no gradient to learn from. Right: one query $q = [1, 0.5]$ is scored against four keys with $q \cdot k_j / \sqrt{2}$. The softmax turns the scores into weights $0.30, 0.21, 0.42, 0.07$, which sum to 1. Each value is scaled by its weight, and the scaled values are summed to give the output $[0.72, 0.63]$. The best-matching key ($[1,1]$) gets the most weight, but every key contributes something. Every number in the figure is computed, not made up.*
+
+</div>
+
+**Why are keys and values separate?** Matching and contributing are different jobs. A token can be an excellent match for a query (high $q \cdot k$) while the useful thing it sends is a quite different feature vector. Separate $W_K$ and $W_V$ let the network learn *who to attend to* separately from *what to send*.
+
+**A common misconception:** Q, K and V are **not** three copies of the input. They are three different learned views of it.
+
+<Checkpoint q={"What makes attention a *soft* lookup, and why does that matter for training?"}>
+Every key gets some weight, and the output blends all the values. The weights change smoothly with the inputs, so gradients can flow. A hard lookup has weights of 0 or 1 and gives no gradient to learn from.
+</Checkpoint>
+
+## 4. The Full Formula and Shapes
 
 $$
-\mathrm{Var}(q\cdot k)=d_k\quad\Rightarrow\quad\mathrm{std}(q\cdot k)=\sqrt{d_k}
+\text{Attention}(Q,K,V)=\text{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right)V
 $$
 
-With $d_k=64$ the raw scores have standard deviation 8, so gaps of 10–20 between logits are routine. The softmax becomes almost one-hot: scores $[0.1, 0.2, 3.0]$ give $[0.05, 0.05, 0.90]$, but $[1, 2, 30]$ give essentially $[0, 0, 1]$. The softmax Jacobian $\mathrm{diag}(p)-pp^\top$ is then nearly zero, gradients stop flowing into $W_Q$ and $W_K$, and learning stalls. Dividing by $\sqrt{d_k}$ (using $\mathrm{Var}(aX)=a^2\mathrm{Var}(X)$) gives unit variance for any head size: in effect, it fixes the softmax [temperature](/foundations/building-blocks/softmax/).
+$M$ is an optional mask ([section 7](#7-masking-a-preview)); without one, $M = 0$. The paper describes the whole operation as mapping "a query and a set of key-value pairs to an output", where "the output is computed as a weighted sum of the values".
 
-<Callout variant="corrected" title="A slip in the variance derivation" source="Standard probability identity">
-My lesson justifies $\mathrm{Var}(q_ik_i)=1$ with "because $\mathbb E[k_i]^2=\mathrm{Var}(q_i)=1$". The step that is needed is $\mathbb E[q_i^2]=\mathrm{Var}(q_i)+\mathbb E[q_i]^2=1$ (and the same for $k_i$); $\mathbb E[k_i]^2$ is 0. The conclusion is unchanged.
-</Callout>
+**Self-attention, step by step.** The input is one sentence of $N$ tokens, each a $d$-dim embedding, so $X$ has shape $(N, d)$. The example column uses $N = 4$, $d = 8$, $d_k = d_v = 8$.
 
-- **Why not divide by $d_k$?** That over-corrects to variance $1/d_k$: the softmax becomes nearly uniform and every token gets about equal weight.
-- **Why isn't subtracting the max (inside softmax) enough?** Subtracting a constant shifts the scores but keeps the gaps, and softmax depends only on gaps. It prevents overflow, not saturation.
+| Step | Operation | Shape | Example | Note |
+|---|---|---|---|---|
+| 0 | $X$ | $(N, d)$ | $(4, 8)$ | one row per token |
+| 1 | $W_Q,\ W_K$ | $(d, d_k)$ | $(8, 8)$ | **first dimension is always $d$**, to match $X$’s columns |
+| 1 | $W_V$ | $(d, d_v)$ | $(8, 8)$ | $d_v$ is free |
+| 2 | $Q = XW_Q,\ K = XW_K$ | $(N, d_k)$ | $(4, 8)$ | one query and one key per token; same width $d_k$, or $QK^\top$ is undefined |
+| 2 | $V = XW_V$ | $(N, d_v)$ | $(4, 8)$ | one value per token |
+| 3 | $S = QK^\top$ | $(N, d_k)\cdot(d_k, N) = (N, N)$ | $(4, 4)$ | **one score per pair of tokens**; $d_k$ is summed away |
+| 4 | $S / \sqrt{d_k}$ | $(N, N)$ | $(4, 4)$ | $\sqrt{d_k}$ is **one number** (here $\sqrt{8} \approx 2.83$), so the shape is unchanged |
+| 5 | $A = \text{softmax}(\cdot)$ per row | $(N, N)$ | $(4, 4)$ | **row $i$ is a probability distribution over the tokens** |
+| 6 | $AV$ | $(N, N)\cdot(N, d_v) = (N, d_v)$ | $(4, 8)$ | row $i$ = weighted average of the value rows |
 
-<SoftmaxTemperature
-	client:visible
-	logits={[2.0, 1.0, 0.5, 0.2, -0.5, -1.0]}
-	labels={['mat', 'rug', 'sofa', 'floor', 'moon', 'idea']}
-	caption="Dividing by √dₖ is choosing a temperature. Low temperature (unscaled, large scores) behaves like argmax: saturated, vanishing gradients. High temperature is nearly uniform: no information."
-/>
+<NoteBox kind="watch">
 
-### Additive vs dot-product scoring
+**Watch out:** "we divide by $\sqrt{d_k}$, so the attention matrix must be $d_k \times d_k$" is a common mistake. Each score $S_{ij} = q_i \cdot k_j = \sum_{m=1}^{d_k} q_{i,m} k_{j,m}$ is a **single number**, made by summing $d_k$ products. So $d_k$ controls the **size** of each score (its variance is $d_k$, [section 5](#5-why-we-divide-by-d_k-the-full-derivation)), not the **shape** of the matrix. Attention needs one score for every pair of tokens, which is $N \times N$. A $(d_k, d_k)$ matrix would be $Q^\top K$, which compares feature dimensions with each other, not tokens, so it can't say which word attends to which.
 
-| Type | Score | Notes |
-| --- | --- | --- |
-| Additive (Bahdanau) | $v^\top\tanh(W_1q+W_2k)$ | A small MLP per pair; extra parameters |
-| Dot-product (Luong) | $q\cdot k$ | One matrix multiply for all pairs |
-| Scaled dot-product | $q\cdot k/\sqrt{d_k}$ | Dot-product plus the variance fix |
+</NoteBox>
 
-Scaled dot-product won: matrix multiplies are what GPUs do best, there are no extra parameters, and the scaling removes the large-$d_k$ problem.
+<NoteBox kind="watch">
 
-<Callout variant="corrected" title="When additive attention was better" source="Vaswani et al. (2017), §3.2.1">
-My lesson's table says additive attention is better "when $d_k$ is small; good for low-resource". The paper says the opposite regime: for **small** $d_k$ the two perform similarly, and additive attention outperforms **unscaled** dot-product attention for **large** $d_k$, because large dot products saturate the softmax. That observation is exactly why the $1/\sqrt{d_k}$ scale was introduced.
-</Callout>
+**Watch out:** writing the projections as $(d_k, d_k)$ only works when $d_k = d$. In [multi-head attention](/transformers/attention/multi-head-attention/) $d_k = d/h$ (the original paper uses $512/8 = 64$), so $W_Q$ is $(512, 64)$, not $(64, 64)$.
 
-### Cost
+</NoteBox>
 
-For $X\in\mathbb R^{N\times d}$:
+**The general case: two different lengths.** In cross-attention, the queries come from one sequence (a decoder of length $L_q$), and the keys and values come from another (an encoder of length $L_k$). Every $N$ in the table becomes $L_q$ on the query side and $L_k$ on the key/value side. The scores become $(L_q, L_k)$, and the output is $(L_q, d_v)$: one output per query. In batched code, batch and head dimensions are added at the front.
 
-1. Projections $Q, K, V$ (and the output $W_O$): each $N\cdot d\cdot d$ → $O(Nd^2)$.
-2. Scores $QK^\top$: $N^2$ dot products of length $d$ → $O(N^2d)$.
-3. Scale, mask, softmax: a few operations per entry → $O(N^2)$.
-4. Weighted sum $AV$: $(N\times N)(N\times d)$ → $O(N^2d)$.
+<Lesson1 client:visible scene="shapes" image={img03_shapes_flow} alt={"Self-attention shapes drawn as row vectors: X times W_Q, W_K, W_V gives Q, K, V; Q times K transpose gives the 4x4 score matrix S; scaling and softmax give A; A times V gives the output"} />
+
+<div class="fig-caption">
+
+*The table above, drawn as matrices. Each strip is one row vector, so each token is one row.*
+
+*Step 1: the same $X$ $(4, 8)$ is multiplied by three different matrices $W_Q, W_K, W_V$ $(8, 8)$. The rows of each $W$ match the columns of $X$. This gives one query, one key and one value row per token.*
+
+*Step 2: transposing $K$ turns each key into a column, so $QK^\top$ is $(4, 8)\cdot(8, 4) = (4, 4)$, one score per pair of tokens. Dividing by $\sqrt{8} \approx 2.83$ and applying the softmax keep the shape $(4, 4)$. Each row of $A$ sums to 1, and darker cells are larger weights. Finally $A \cdot V$ gives the output $(4, 8)$, where each row is a weighted mix of the value rows.*
+
+*The numbers come from a real run with random $X$ and $W$.*
+
+</div>
+
+Reading the formula step by step:
+
+1. **$QK^\top$.** Entry $(i,j)$ is $q_i \cdot k_j = \sum_m q_{i,m} k_{j,m}$. The dot product is large when the two vectors point in similar directions and have large magnitudes.
+2. **$\div \sqrt{d_k}$.** Keeps the scores at unit scale ([section 5](#5-why-we-divide-by-d_k-the-full-derivation)).
+3. **$+M$.** Blocks positions that must not be seen ([section 7](#7-masking-a-preview)).
+4. **softmax over the key axis.**
+   $$
+   \alpha_{ij} = \frac{\exp(s_{ij})}{\sum_r \exp(s_{ir})}
+   $$
+   Each row sums to 1. The softmax is taken **per query (per row)**, not over the whole matrix.
+5. **$\times V$.** Each output row is $\text{out}_i = \sum_j \alpha_{ij} v_j$. The weights are non-negative and sum to 1, so this is a **convex combination**: each output lies inside the region spanned by the value vectors. Attention mixes existing information; creating new features is the job of the MLP that follows.
+
+**Why a dot product rather than something else?** It is one matrix multiply, and GPUs are extremely good at those ([section 8](#8-additive-vs-dot-product-attention)).
+
+<NoteBox kind="recall">
+
+**Recall:** Scores are $QK^\top$ with shape $(L_q, L_k)$. Scale them, mask them, apply softmax per row, then multiply by V. Q and K must share $d_k$; V's width is free. The output is a convex mix of the values.
+
+</NoteBox>
+
+<Checkpoint q={"$N = 10$ tokens, $d = 512$, $d_k = 64$. What are the shapes of $W_Q$, $Q$ and $QK^\\top$?"}>
+$W_Q$ is $(512, 64)$, $Q$ is $(10, 64)$ and $QK^\top$ is $(10, 10)$: one score per pair of tokens.
+</Checkpoint>
+
+## 5. Why We Divide by √d_k: The Full Derivation
+
+This is one of the most common interview questions. The paper's reasoning is: "We suspect that for large values of $d_k$, the dot products grow large in magnitude, pushing the softmax function into regions where it has extremely small gradients. To counteract this effect, we scale the dot products by $\frac{1}{\sqrt{d_k}}$."
+
+The section answers three questions in order: what actually goes wrong ([5.1](#51-the-real-problem-big-gaps-between-scores)), why it gets worse as $d_k$ grows ([5.2](#52-why-the-gaps-grow-with-dk)–[5.3](#53-what-the-variance-of-a-score-means)), and why dividing by exactly $\sqrt{d_k}$ fixes it ([5.4](#54-the-math-proving-the-spread-is-dk)–[5.6](#56-what-the-scaling-does-and-does-not-do)).
+
+### 5.1 The real problem: big gaps between scores
+
+The softmax is applied to one **row** of scores: one query compared with every key. It depends only on the **gaps** between the scores in that row, not on where they sit:
+
+| Scores in one row | Softmax | What happened |
+|---|---|---|
+| [1, 2, 3] | [0.09, 0.25, 0.67] | soft: gaps of 1 |
+| [1, 2, 3] − 5 = [−4, −3, −2] | **[0.09, 0.25, 0.67]**, identical | every score moved down, gaps unchanged |
+| [10, 20, 30] | **[0, 0, 1]** | **saturated**: gaps of 10 |
+| [10, 20, 30] − std (8.16) | [0, 0, 1] | subtracting doesn't change the gaps, so it doesn't help |
+| [10, 20, 30] ÷ std (8.16) | [0.06, 0.21, 0.73] | dividing **shrinks the gaps**, so the softmax is soft again |
+
+The ranking is the same in every row, because the third score is always the largest. What changes is how **confident** the softmax is, and that depends only on the size of the gaps.
+
+**Why saturation is bad.** The [softmax gradient](/foundations/building-blocks/softmax/) is
 
 $$
-\text{Total}=O(Nd^2+N^2d),\qquad\text{memory for the weights: }O(N^2)\text{ per head}
+\frac{\partial \alpha_i}{\partial s_j} = \alpha_i(\delta_{ij} - \alpha_j)
 $$
 
-Short sequences are projection-bound; long sequences hit the quadratic wall. Compared with an RNN at $O(Nd^2)$, attention costs more in $N$ but connects any two tokens in one step and parallelises completely.
+When one weight $\alpha$ is ≈1 and the rest are ≈0, every entry of this gradient is ≈0. Almost no learning signal reaches the scores, so learning which tokens to attend to slows down badly.
 
-<Added>
-<Calculator
-	client:visible
-	title="Where a Transformer layer's compute goes"
-	inputs={[
-		{ id: 'N', label: 'Sequence length N', min: 128, max: 1000000, value: 8192, log: true },
-		{ id: 'd', label: 'Model width d', min: 256, max: 16384, value: 4096, log: true },
-	]}
-	outputs={[
-		{ label: 'Projections Q,K,V,O: 8Nd² FLOPs', expr: '8*N*d*d', format: 'flops' },
-		{ label: 'Scores + mixing: 4N²d FLOPs', expr: '4*N*N*d', format: 'flops' },
-		{ label: 'FFN (4d hidden): 16Nd² FLOPs', expr: '16*N*d*d', format: 'flops' },
-		{ label: 'Share of the quadratic part', expr: '4*N*N*d/(8*N*d*d + 4*N*N*d + 16*N*d*d)', format: 'pct', main: true },
-	]}
-	caption="FLOPs = 2 × multiply-adds. The N² part equals the rest of the layer at N = 6d: 24,576 tokens for d = 4,096. At 8K tokens it is a quarter of the layer; at 128K it is over 80%."
-/>
-</Added>
+<NoteBox kind="takeaway">
 
-That cost drives much of modern LLM engineering: [FlashAttention](/transformers/efficient-attention/flash-attention/) computes exact attention without storing the $N\times N$ matrix (memory $O(N)$, compute still $O(N^2d)$); sparse, sliding-window and linear attention trade exactness for sub-quadratic cost; and the [KV cache](/transformers/efficient-attention/kv-cache/) avoids recomputing keys and values during generation, at the price of memory.
+**Takeaway:** saturation is caused by large gaps between scores. Subtracting a number from every score never fixes it, because the gaps stay the same. Only dividing shrinks the gaps.
 
-## A worked example
+</NoteBox>
 
-Three tokens with $d_k=d_v=2$, from my lesson, with already-projected vectors:
+### 5.2 Why the gaps grow with *d*<sub>*k*</sub>
+
+One score is one dot product, and a dot product **adds up $d_k$ products**: $q \cdot k = q_1k_1 + q_2k_2 + \dots + q_{d_k}k_{d_k}$. The more terms are added, the further the total can land from 0.
+
+Take the simplest vectors, where every coordinate is +1 or −1. Then $q \cdot k$ = (number of coordinates where $q$ and $k$ agree) − (number where they disagree). I ran one query against 5 keys:
+
+| $d_k$ | the 5 scores | softmax, raw | softmax, ÷ $\sqrt{d_k}$ |
+|---|---|---|---|
+| 4 | 0, 2, −4, 0, 0 | 0.10, 0.71, 0.00, 0.10, 0.10 | 0.17, 0.46, 0.02, 0.17, 0.17 |
+| 64 | −4, 4, 10, 6, −6 | 0.00, 0.00, **0.98**, 0.02, 0.00 | 0.07, 0.20, 0.42, 0.25, 0.06 |
+| 512 | 30, −12, 4, 10, −20 | **1.00**, 0.00, 0.00, 0.00, 0.00 | 0.50, 0.08, 0.16, 0.21, 0.05 |
+
+These are the same kind of vectors every time. No coordinate is large; only the **length** changed. More terms gives bigger gaps, which gives a saturated softmax. Dividing by $\sqrt{d_k}$ (2, 8 and 22.6 here) brings the gaps back to a similar size for every $d_k$.
+
+### 5.3 What "the variance of a score" means
+
+The derivation below computes the variance of **one** dot product. That can feel strange, because a single number has no spread.
+
+Think of a die. One roll gives a single number, but "the spread of a die" still makes sense: it describes what you would see over many rolls.
+
+A row of scores works the same way. Before training, $q$ and $k$ come from random weights, so each score $q_i \cdot k_j$ in the row is like one roll from the same random process. "The variance of one score is $d_k$" therefore means that **the scores in a row will typically spread over about $\pm\sqrt{d_k}$**, and that spread is exactly the size of the gaps the softmax sees. (For one fixed query, the variance across its row equals $\lVert q\rVert^2$, which averages $d_k$.)
+
+So:
+
+```text
+the d_k coordinates of q and k        spread ≈ ±1        (our assumption)
+        │  one dot product adds up d_k products → ONE score
+        ▼
+the N scores in one row of S          spread ≈ ±√d_k     (what the softmax sees)
+        │  ÷ √d_k
+        ▼
+the same row, rescaled                spread ≈ ±1        → softmax stays soft
+```
+
+### 5.4 The math: proving the spread is √*d*<sub>*k*</sub>
+
+<details class="note-box note-box-background">
+<summary>
+
+### 📘 Background: expectation and variance (read this first if they're rusty)
+
+</summary>
+
+**Expectation $\mathbb{E}[X]$ is the long-run average.** Draw a random quantity $X$ many times and average the results. For a discrete $X$, it is
+$$
+\mathbb{E}[X] = \sum_x x \cdot P(X = x)
+$$
+*Example: a fair coin $X \in \{-1, +1\}$, each with probability $\tfrac12$. Then $\mathbb{E}[X] = -1\cdot\tfrac12 + 1\cdot\tfrac12 = 0$.* "Mean" is another word for expectation.
+
+**Variance $\text{Var}(X)$ is the average squared distance from the mean.** It measures how spread out $X$ is:
+$$
+\text{Var}(X) = \mathbb{E}\big[(X - \mathbb{E}[X])^2\big]
+$$
+**Standard deviation** is $\text{std}(X) = \sqrt{\text{Var}(X)}$. It is in the same units as $X$, so it is the "typical size of a swing" around the mean.
+*Coin example: $X$ is always exactly 1 away from its mean 0, so $\text{Var}(X) = 1$ and $\text{std}(X) = 1$.* "Mean 0, variance 1" means "centred on zero, with typical swings of about ±1".
+
+**Independent** means knowing one variable tells you nothing about the other. For example, the 3rd coordinate of $q$ says nothing about the 5th coordinate, or about any coordinate of $k$.
+
+**The five properties this derivation uses:**
+
+| # | Property | When it holds | In plain words |
+|---|---|---|---|
+| P1 | $\mathbb{E}[X + Y] = \mathbb{E}[X] + \mathbb{E}[Y]$ | always | the average of a sum is the sum of the averages |
+| P2 | $\mathbb{E}[XY] = \mathbb{E}[X]\,\mathbb{E}[Y]$ | $X, Y$ independent | for independent variables, the average of a product is the product of the averages |
+| P3 | $\text{Var}(X) = \mathbb{E}[X^2] - \mathbb{E}[X]^2$, so $\mathbb{E}[X^2] = \text{Var}(X) + \mathbb{E}[X]^2$ | always | a shortcut form of the variance definition |
+| P4 | $\text{Var}(X + Y) = \text{Var}(X) + \text{Var}(Y)$ | $X, Y$ independent | the spreads of independent variables add (variances add, standard deviations **don't**) |
+| P5 | $\text{Var}(aX) = a^2\,\text{Var}(X)$ for a constant $a$ | always | scaling a variable by $a$ scales its spread by $\lvert a\rvert$, so its variance by $a^2$ |
+
+**Why P4 gives $\sqrt{n}$ and not $n$.** Add up $n$ independent coins of ±1. You might expect the total to be about $n$ in size, but the +1s and −1s partly cancel. By P4 the variance is $n$, so the typical size is only $\sqrt{n}$.
+*Check with $n = 4$, listing every outcome: the sum is $-4, -2, 0, 2, 4$ with probabilities $\tfrac{1}{16}, \tfrac{4}{16}, \tfrac{6}{16}, \tfrac{4}{16}, \tfrac{1}{16}$. So $\mathbb{E}[\text{sum}^2] = \tfrac{16 + 4\cdot4 + 0 + 4\cdot4 + 16}{16} = 4 = n$, and the typical size is $\sqrt{4} = 2$, not 4.*
+This is exactly what happens inside a dot product.
+
+</details>
+
+**Setup.** Assume every coordinate $q_i$ and $k_i$ is independent, with mean 0 and variance 1, like the coin above. This is roughly the situation at [initialization](/foundations/optimization/weight-initialization/).
+
+**Step 1: the dot product is a sum of $d_k$ terms.**
+$$
+q \cdot k = \sum_{i=1}^{d_k} q_i k_i
+$$
+Call each term $z_i = q_i k_i$. To find the spread of the sum, first find the mean and variance of one term $z_i$ (Step 2), then add them up (Step 3).
+
+**Step 2: each term $z_i = q_i k_i$ has mean 0 and variance 1.**
+
+*Mean.* $q_i$ and $k_i$ are independent, so by **P2**:
+$$
+\mathbb{E}[q_i k_i] = \mathbb{E}[q_i]\,\mathbb{E}[k_i] = 0 \cdot 0 = 0
+$$
+
+*Variance.* Use **P3** on $z_i$:
+$$
+\text{Var}(q_i k_i) = \mathbb{E}[(q_i k_i)^2] - \big(\mathbb{E}[q_i k_i]\big)^2 = \mathbb{E}[q_i^2\, k_i^2] - 0^2
+$$
+$q_i^2$ and $k_i^2$ are also independent, because squaring doesn't create a dependence. So by **P2**, $\mathbb{E}[q_i^2 k_i^2] = \mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2]$. Each factor comes from **P3** rearranged:
+$$
+\mathbb{E}[q_i^2] = \text{Var}(q_i) + \mathbb{E}[q_i]^2 = 1 + 0 = 1, \qquad \mathbb{E}[k_i^2] = 1
+$$
+Together:
+$$
+\text{Var}(q_i k_i) = 1 \cdot 1 = 1
+$$
+*Coin check: if $q_i, k_i \in \{\pm1\}$, the product $q_i k_i$ is again a ±1 coin, which has mean 0 and variance 1. ✓*
+
+**Step 3: add the $d_k$ terms.** The terms $z_1, \dots, z_{d_k}$ use different coordinates, so they are independent. By **P4**, their variances add:
+$$
+\text{Var}(q \cdot k) = \sum_{i=1}^{d_k} \text{Var}(q_i k_i) = \underbrace{1 + 1 + \dots + 1}_{d_k \text{ times}} = d_k \quad\Rightarrow\quad \text{std}(q\cdot k) = \sqrt{d_k}
+$$
+*By **P1**, the mean of the sum is $0 + \dots + 0 = 0$, so the scores stay centred on zero. Only their spread grows.*
+
+So the spread of the scores **grows with the head dimension**: with $d_k = 64$, a typical score is about ±8; with $d_k = 512$, about ±23. This is the coin effect from the background box with $n = d_k$, and it is exactly the growth of the gaps seen in [5.2](#52-why-the-gaps-grow-with-dk).
+
+### 5.5 The fix: divide by √*d*<sub>*k*</sub>
+
+Divide every score by the constant $\sqrt{d_k}$. By **P5** with $a = 1/\sqrt{d_k}$, the variance is multiplied by $a^2 = 1/d_k$:
+$$
+\text{Var}\!\left(\frac{q\cdot k}{\sqrt{d_k}}\right) = \frac{d_k}{d_k} = 1
+$$
+
+Now the scores in a row have variance 1 whatever $d_k$ is, so the gaps the softmax sees have the same typical size at $d_k = 4$, $64$ or $512$.
+
+### 5.6 What the scaling does and does not do
+
+- **It fixes the spread, not the mean.** The mean is already 0, because $q$ and $k$ have mean 0, and $0 / \sqrt{d_k}$ is still 0. The mean wouldn't matter anyway, since shifting every score leaves the softmax unchanged ([5.1](#51-the-real-problem-big-gaps-between-scores)).
+- **"Std = 1" is a typical size, not a limit.** After scaling, the scores are *typically* within about ±1, but not every score. Some will be 2 or −2.5; for roughly normal scores, about a third land outside ±1.
+- **It keeps the ranking and the relative differences.** Every score is divided by the same number, so the best-matching key still scores highest, and the gaps within a row still differ (that difference is the information). Only the overall scale shrinks.
+- **It sets the starting point, not a permanent cap.** The analysis assumes random $q$ and $k$, which is the situation at initialization. During training the model can still learn larger scores where it wants sharp attention. The scaling just makes sure training **starts** with a soft softmax that passes gradients.
+
+<NoteBox kind="interview">
+
+**Interview note: "Why √d_k and not d_k?"** The *standard deviation* is what grows, and it grows like $\sqrt{d_k}$, so dividing by $\sqrt{d_k}$ brings it back to 1. Dividing by $d_k$ over-corrects: the scores would shrink like $1/\sqrt{d_k}$, every row would approach a uniform average, and the model would struggle to express sharp attention.
+
+</NoteBox>
+
+<NoteBox kind="interview">
+
+**Interview note: "Why not subtract instead?"** Subtracting moves every score in a row by the same amount, so the **gaps** stay the same, and the softmax depends only on the gaps. Subtracting the standard deviation from [10, 20, 30] still gives [0, 0, 1], while dividing by it gives [0.06, 0.21, 0.73] ([5.1](#51-the-real-problem-big-gaps-between-scores)). The softmax code does subtract the row max, but only to prevent overflow; it doesn't change the output. Dividing is what prevents saturation.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** The softmax depends only on the gaps between scores in a row. A dot product adds up $d_k$ products, so $\text{Var}(q\cdot k) = d_k$ and the scores spread over about $\pm\sqrt{d_k}$. Large gaps make the softmax one-hot, and a one-hot softmax has ≈0 gradient. Dividing by $\sqrt{d_k}$ brings the variance back to 1, keeping the ranking but shrinking the gaps. Subtracting does nothing.
+
+</NoteBox>
+
+<Checkpoint q={"One row of scores is [30, 10, 20]. Does subtracting 20 from each score soften the softmax? Does dividing each by 10?"}>
+Subtracting does nothing: the gaps are still 10 and 20, so the softmax stays about [1, 0, 0]. Dividing gives [3, 1, 2], and the softmax becomes about [0.67, 0.09, 0.24].
+</Checkpoint>
+
+## 6. What if some projections are frozen? One method for every combination
+
+"Freeze $W_Q$ and train the rest", "freeze only $W_V$", "freeze $W_Q$ and $W_K$"... Four matrices give 16 combinations. Instead of studying each one, this section builds three rules that answer all of them.
+
+**Freezing** a matrix means it keeps its current values (random if training from scratch, pretrained if fine-tuning) and gets no updates. Gradients still **pass through** it to the layers before, so the matrix stops learning but its neighbours don't.
+
+### 6.1 Where the two paths come from
+
+**The score.** Write the query and key in terms of the token vectors and multiply them out:
 
 $$
-Q=\begin{bmatrix}1&0\\0.8&0.6\\0.3&0.9\end{bmatrix},\quad K=\begin{bmatrix}1&0\\0.9&0.4\\0.1&1\end{bmatrix},\quad V=\begin{bmatrix}0.5&0\\0&1\\0.3&0.7\end{bmatrix}
+\text{score}_{ij} = q_i \cdot k_j = (x_i W_Q)(x_j W_K)^\top = x_i\, \underbrace{W_Q W_K^\top}_{M_{QK}}\, x_j^\top
 $$
 
-| | scores $/\sqrt2$ → | The | cat | sat | weights → | The | cat | sat | output |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| The | | 0.707 | 0.636 | 0.071 | | 0.406 | 0.379 | 0.215 | (0.268, 0.529) |
-| cat | | 0.566 | 0.679 | 0.481 | | 0.329 | 0.369 | 0.302 | (0.255, 0.580) |
-| sat | | 0.212 | 0.445 | 0.658 | | 0.262 | 0.330 | 0.408 | (0.253, 0.616) |
+- $W_Q$ and $W_K$ never act alone. They only ever appear as the product $M_{QK}$, a $d \times d$ table.
+- $M_{QK}$ answers one question: **which features of the asking token should match which features of the other token.**
+- So $M_{QK}$ decides **where each token looks**. This is the **score path**.
 
-Every row of weights sums to 1, and with such small scores the weights are fairly flat. Each output is a blend of all three values; "sat" leans on its own value most.
+**The output.** Do the same with the values and the output matrix:
 
-A larger example, with $d_k=4$, step by step:
+$$
+\text{written}_i = \Big(\sum_j \alpha_{ij}\, v_j\Big) W_O = \sum_j \alpha_{ij}\; x_j\, \underbrace{W_V W_O}_{M_{OV}}
+$$
 
-<StepAnimation
-	client:visible
-	tokens={['the', 'cat', 'sat']}
-	Q={[[1, 0, 1, 0], [0, 2, 0, 1], [0.5, 1, 0, 1.5]]}
-	K={[[1, 0, 1, 0], [0, 1, 0, 1], [1, 1, 0, 0]]}
-	V={[[1, 0], [0, 1], [0.5, 0.5]]}
-	steps={[
-		{ title: 'Project inputs', caption: 'Each token has a query (what it looks for), a key (what it offers) and a value (what it passes on). Q and K must share the width dₖ = 4.' },
-		{ title: 'Score with Q·Kᵀ', caption: 'Every query is dotted with every key, giving one score per (query, key) pair. Transposing K turns (3×4) into (4×3), so the product is 3×3.' },
-		{ title: 'Scale by √dₖ', caption: 'Divide every score by √4 = 2. This keeps the score variance near 1, so the softmax does not saturate as d_k grows.' },
-		{ title: 'Softmax each row', caption: 'Softmax runs along the key axis, so each query row becomes a probability distribution that sums to 1 (see the Σ column).' },
-		{ title: 'Weight the values', caption: 'Each output row is the weighted average of the value rows. “sat” takes about half of its output from “cat”.' },
-	]}
-/>
+- $W_V$ and $W_O$ also only appear as a product, $M_{OV}$.
+- $M_{OV}$ answers: **which features get copied from the tokens being looked at.**
+- So $M_{OV}$ decides **what gets written**. This is the **value path**.
 
-And on your own sentence, with small fixed random projections (a toy model, not a trained one): rows always sum to 1, and similar tokens get similar rows.
+| Path | Learned table | Decides | Output |
+|---|---|---|---|
+| score path | $M_{QK} = W_Q W_K^\top$ | **where** to look | attention weights (a *decision*) |
+| value path | $M_{OV} = W_V W_O$ | **what** to write | a *vector* added to the token |
 
-<AttentionHeatmap
-	client:visible
-	sentence="the cat sat on the mat because it was tired"
-	caption="Self-attention weights. Rows are queries and columns are keys. Toy weights: hash-seeded embeddings plus sinusoidal positions, projected by fixed random W_Q and W_K."
-/>
+[Elhage et al. (2021)](https://transformer-circuits.pub/2021/framework/index.html) call these the QK circuit and the OV circuit.
 
-## Angles
+<Lesson1 client:visible scene="twoPaths" image={img09_two_paths} alt={"One attention head drawn as two paths: the score path x → W_Q, W_K → q·k → softmax, and the value path x → W_V → weighted sum → W_O → residual; side boxes rewrite each path as one matrix, M_QK and M_OV"} />
 
-<Tabs syncKey="angles">
-<TabItem label="🧠 Intuition">
-A soft dictionary: the query asks, every key answers how well it matches, and the values are mixed in proportion. Learning shapes the three projections so that the right tokens find each other.
-</TabItem>
-<TabItem label="📐 Math">
-Each output row $o_i=\sum_j\alpha_{ij}v_j$ lies in the convex hull of the values. The weights are a softmax of bilinear similarities $x_i^\top W_QW_K^\top x_j/\sqrt{d_k}$: the matrix $W_QW_K^\top$ (rank ≤ $d_k$) defines what "similar" means for this head.
-</TabItem>
-<TabItem label="💾 Cost">
-$O(Nd^2+N^2d)$ time and $O(N^2)$ memory per head if the weight matrix is materialised. At inference, generating token $t$ with a KV cache costs $O(td)$ for attention instead of recomputing all $t^2$ scores.
-</TabItem>
-<TabItem label="🏭 Production">
-Never hand-roll attention in production: use `torch.nn.functional.scaled_dot_product_attention`, which dispatches to FlashAttention or memory-efficient kernels and handles causal masks and dropout. Hand-written versions are for learning and testing.
-</TabItem>
-<TabItem label="🎤 Interview">
-Expect: derive the √d_k scaling; give the shapes; explain why Q and K share $d_k$ but V need not; derive $O(Nd^2+N^2d)$ and say when each term dominates; contrast with RNNs (parallel, one-step paths between any two tokens).
-</TabItem>
-</Tabs>
+<div class="fig-caption">
 
-## Code
+*One head, two paths. The score path (top) turns $W_Q, W_K$ into attention weights. Those weights flow down into the value path (bottom), which mixes the values and writes the result through $W_O$.*
 
-Scaled dot-product attention from scratch, with shapes printed and a worked example. Edit and press **Run** (the first run downloads Python and NumPy, about 10 seconds).
+</div>
 
-<CodeRunner client:visible code={sdpaCode} title="scaled_dot_product.py" />
+### 6.2 Only the product is learned
 
-<Exercise
-	client:visible
-	title="Implement a causal mask"
-	starter={starterCode}
-	solution={solutionCode}
-	hints={[
-		'Token $i$ may see keys $j \\le i$. Which triangle of an $n \\times n$ matrix is that?',
-		'`np.tril(np.ones((n, n), dtype=bool))` builds the lower triangle, diagonal included.',
-		'Apply it to the **scores**, before the softmax: `np.where(mask, scores, -np.inf)`. Masking after the softmax leaves rows that no longer sum to 1.',
-	]}
->
-	Complete `causal_mask(n)` and use it inside `causal_attention` so that token $i$ can only attend to tokens $0, \dots, i$. Press **Run** until the tests pass. More on masks in [attention masking](/transformers/attention/attention-masking/).
-</Exercise>
+Because only the product matters, many different pairs give the same model. Take any invertible $d_k \times d_k$ matrix $A$:
 
-## Trade-offs and comparisons
+$$
+(W_Q A)(W_K A^{-\top})^\top = W_Q\, A A^{-1}\, W_K^\top = W_Q W_K^\top
+$$
 
-| | RNN | Self-attention |
-| --- | --- | --- |
-| Cost per layer | $O(Nd^2)$ | $O(Nd^2+N^2d)$ |
-| Parallel over the sequence | No | Yes |
-| Path between distant tokens | $O(N)$ steps | 1 step |
-| Memory of the past | Fixed-size state | Everything (KV cache grows with $N$) |
+- The queries $x_i W_Q A$ and keys $x_j W_K A^{-\top}$ are **different vectors**.
+- But every score, and so every attention weight, is **the same**.
+- So asking "what does $W_Q$ learn?" on its own has no answer. Only the product is learned, and there are endless ways to split it into two factors.
 
-## Gotchas and failure modes
+The same holds for $W_V$ and $W_O$.
 
-<Callout variant="gotcha" title="Forgetting the 1/√dₖ scaling">
-The code still runs and the shapes are right, which is why this bug survives. With $d_k=64$ the logits have standard deviation about 8, the softmax saturates and training becomes slow or unstable. Divide by `np.sqrt(d_k)` with the **per-head** $d_k$, not $d_{model}$.
-</Callout>
+### 6.3 Rule 1: freeze one matrix, and its partner learns the rest
 
-<Callout variant="gotcha" title="Transposing the wrong axes of K">
-You need $(\dots,n_q,d_k)\cdot(\dots,d_k,n_k)$. With batch and head axes, `K.T` reverses **all** axes; use `np.swapaxes(K, -1, -2)` or `K.transpose(-2, -1)`. When $n=d_k$ the wrong transpose silently produces a square matrix of the right shape.
-</Callout>
+Suppose $W_Q$ is frozen, and training wants the score table to become $M_{\text{wanted}}$. The partner just has to satisfy
 
-<Callout variant="gotcha" title="Softmax over the wrong axis">
-The normaliser runs over **keys**, the last axis, so each query's weights sum to 1. Softmax over `axis=0` still gives numbers in [0, 1]; check `weights.sum(-1) ≈ 1`.
-</Callout>
+$$
+W_Q\, W_K^\top = M_{\text{wanted}} \quad\Rightarrow\quad W_K^\top = W_Q^{-1}\, M_{\text{wanted}}
+$$
+
+- The trainable matrix learns **"the inverse of the frozen matrix, times what we want"**. Gradient descent finds it by itself.
+- The order doesn't matter. If $W_K$ is frozen instead, $W_Q = M_{\text{wanted}}\, (W_K^\top)^{-1}$.
+- The same applies on the value path: $W_O = W_V^{-1} M_{\text{wanted}}$, or $W_V = M_{\text{wanted}}\, W_O^{-1}$.
+- **Condition:** the frozen matrix must have an inverse, so it must be square ($d_k = d$). A random square matrix almost always has one, so in that case **freezing one matrix of a pair costs nothing.**
+
+<Lesson1 client:visible scene="partner" image={img10_partner} alt={"Left: three different (W_Q, W_K) pairs all producing the same M_QK; right: a frozen W_Q and a trainable W_K still reaching any wanted M_QK"} />
+
+<div class="fig-caption">
+
+*Left: different pairs, one product ([6.2](#62-only-the-product-is-learned)). Right: with $W_Q$ frozen, the trainable $W_K$ still reaches any wanted table (Rule 1).*
+
+</div>
+
+### 6.4 Rule 2: if *d*<sub>*k*</sub> &lt; *d*, the frozen matrix sees through a fixed window
+
+In multi-head attention every head has $d_k = d/h < d$, so $W_Q$ is $d \times d_k$. It is **not square and has no inverse**, so Rule 1 breaks. Here is what is lost:
+
+1. $q = x\,W_Q$ squeezes $d$ features into $d_k$ numbers. Some directions in $x$ are mapped to zero. Call the directions that survive the query's **window**.
+2. Two tokens that differ **only** in a blind direction get the **same query**.
+3. A score is query · key, so the same query gives the same score against **every** key.
+4. So those two tokens always get **identical attention**, whatever the trainable $W_K$ learns.
+
+The key side can tell keys apart, but a score needs both sides. **A trainable partner can't widen a frozen matrix's window.**
+
+The example in the figure:
+- "it" and "they" differ only in a *plural* feature.
+- The frozen $W_Q$ has a zero *plural* row, so both tokens get the query $[1, 0]$.
+- So the rule "it → trophy, they → keys" can never be learned.
+
+<Lesson1 client:visible scene="window" image={img11_window} alt={"Tokens \"it\" and \"they\" differ only in a \"plural\" feature; a frozen 3×2 W_Q has a zero plural row, so both get the identical query and therefore identical attention whatever W_K learns; bottom: a square W_Q and a random W_Q both keep the queries different"} />
+
+<div class="fig-caption">
+
+*Top: a zero row hides "plural", so "it" and "they" get the same query and the same attention. Bottom: a square $W_Q$ hides nothing, and a random $3\times2$ $W_Q$ happens to keep this difference.*
+
+</div>
+
+**How much this costs in practice:**
+- With $d = 512$ and $d_k = 64$, a frozen $W_Q$ is blind to 448 of 512 directions.
+- But random weights rarely line up a needed difference *exactly* with a blind direction, so the loss is **small, not total**.
+- The zero-row example is the worst case.
+
+### 6.5 Rule 3: if a whole path is frozen, help comes from other layers, and the two paths need opposite help
+
+When **both** matrices of a path are frozen, there is no partner left.
+
+**A frozen score path can only be repaired from below.**
+
+- Layer $L$’s weights are $\text{softmax}(x\, M_{QK}\, x^\top)$. They depend on only two things: the fixed $M_{QK}$, and the input $x$.
+- **Nothing after the softmax can change them.** Suppose the fixed scores pick the wrong token. The value path then receives
+  $$
+  0.9\cdot v_{\text{suitcase}} + 0.1\cdot v_{\text{trophy}}
+  $$
+  and any later map still sees mostly *suitcase*. The value path decides *what to write about* the picked tokens, not *which* tokens are picked.
+- **What can help is anything that changes $x$ before layer $L$:**
+  - trainable **embeddings**;
+  - **earlier layers, including their value paths**. Through the residual $x \leftarrow x + \text{attention output}$, layer $L-1$’s value path can write features into $x$ that the fixed $M_{QK}$ of layer $L$ can use.
+- **A later layer can take over the job, but can't repair it.** The residual *adds* instead of replacing, so every token still carries its own information. Layer $L+1$’s trainable attention can redo the lookup itself. Layer $L$’s pattern stays wrong, and the model pays one layer of capacity.
+
+**A frozen value path is repaired from above.**
+
+- Its output is a **vector**: $x_j\, M_{OV}$ with a fixed $M_{OV}$.
+- A trainable map $W'$ applied later can undo it, with the same equation as Rule 1:
+  $$
+  M_{OV}\, W' = M_{\text{wanted}} \;\Rightarrow\; W' = M_{OV}^{-1}\, M_{\text{wanted}}
+  $$
+- So layer $L+1$, every later layer and the readout can all repair it.
+- **The same window caveat as Rule 2.** One head's $M_{OV}$ has [rank](/foundations/math/svd-low-rank/) $d_v < d$, so it has no exact inverse. Later layers can only recover what passed through its window. The residual stream still holds the original token, so the model doesn't lose that information; only this head's contribution is limited.
+- The score path of the same layer **can't**. It only chooses *where* to look and never touches the vectors being written.
+
+**Why the directions are opposite:**
+- A **decision** (which tokens to read) can only be changed through its inputs, so a frozen score path is repaired from **below**.
+- A **vector** can be fixed by whatever reads it later, so a frozen value path is repaired from **above**.
+
+<Lesson1 client:visible scene="repairs" image={img12_who_repairs} alt={"Two layer stacks. Left: the score path of layer L is frozen; the embeddings and layer L−1's value path repair it from below; layer L's own value path and layer L+1 cannot change its weights, though layer L+1 can redo the lookup. Right: the value path of layer L is frozen; layer L+1 and the readout repair it from above; layer L's score path cannot"} />
+
+<div class="fig-caption">
+
+*Green arrows can repair, red arrows can't, blue takes over the job. Left: a frozen score path, repaired from below. Right: a frozen value path, repaired from above.*
+
+</div>
+
+### 6.6 The method in one table
+
+| What is frozen | Who can fill the gap | Who cannot |
+|---|---|---|
+| one of $W_Q, W_K$ | its partner, which learns $W_Q^{-1} M_{\text{wanted}}$: fully if $d_k = d$, up to the window if $d_k < d$ | — |
+| both $W_Q, W_K$ | **below**: embeddings, earlier layers (including their value paths). A later layer can redo the job. | the value path of the same layer |
+| one of $W_V, W_O$ | its partner | — |
+| both $W_V, W_O$ | **above**: later layers, the readout | the score path of the same layer |
+
+**To answer any combination:**
+1. Group the frozen matrices by path.
+2. If a path still has a trainable partner, use Rule 1 (or Rule 2 if $d_k < d$).
+3. If a whole path is frozen, look **below** for a score path and **above** for a value path (Rule 3).
+4. Last, ask what the frozen values are. *Random* frozen weights are a scrambled start the rest of the model must work around. *Pretrained* frozen weights are already useful, so ask whether the trainable matrices are the ones the new task needs to change.
+
+<NoteBox kind="recall">
+
+**Recall:** A head is two learned tables: $M_{QK} = W_Q W_K^\top$ (where to look) and $M_{OV} = W_V W_O$ (what to write). Only the products are learned. If one matrix of a pair is frozen, its partner learns $W^{-1}_{\text{frozen}} M_{\text{wanted}}$. That is complete when $d_k = d$; when $d_k < d$, tokens that differ only outside the frozen window get the same query, and so the same attention. If a whole score path is frozen, only layers **below** can change its pattern, and later layers can only take over its job. If a whole value path is frozen, layers **above** undo it.
+
+</NoteBox>
+
+<Checkpoint q={"$W_Q$ and $W_K$ of layer $L$ are both frozen, and its attention picks the wrong tokens. Can layer $L$’s own $W_V$ fix that? Can layer $L+1$?"}>
+Neither can change layer $L$’s weights, because nothing after the softmax can. Layer $L+1$ can redo the lookup itself. Only what changes the input $x$ can repair the pattern: the embeddings and earlier layers.
+</Checkpoint>
+
+## 7. Masking (a Preview)
+
+### The problem: a model that can read the answer
+
+A language model is trained to [predict the next word](/pretraining/objectives/causal-language-modeling/). During training it sees the whole sentence at once, so in "The cat sat", the token *cat* could simply attend to *sat* and copy it. Training would look perfect, and the model would be useless at generation time, when the future doesn't exist yet.
+
+The fix has to act **before** the softmax. After the softmax, every token already has some weight, and the future token's information is already mixed in.
+
+### The trick: add −∞ before the softmax
+
+$$
+\text{weights} = \text{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right), \qquad M_{ij} = \begin{cases} 0 & \text{allowed} \\ -\infty & \text{blocked} \end{cases}
+$$
+
+- Adding $0$ leaves a score unchanged.
+- Adding $-\infty$ makes it $-\infty$, and $e^{-\infty} = 0$, so that token gets **exactly zero** weight.
+- The softmax re-normalises over the allowed tokens only, so each row **still sums to 1**.
+
+<Lesson1 client:visible scene="mask" image={img06_causal_mask} alt={"Causal masking in three steps on \"The cat sat\": the score matrix, the mask with −∞ above the diagonal, and the softmax weights, which are zero above the diagonal and sum to 1 in each row"} />
+
+<div class="fig-caption">
+
+*The worked example from [section 9](#9-worked-example-trace-it-by-hand). "The" can only see itself (weight 1.00), "cat" splits between "The" and itself, and "sat" sees all three.*
+
+</div>
+
+### Two masks you'll meet
+
+| Mask | Blocks | Why |
+|---|---|---|
+| **Causal** (decoder self-attention) | every future position, $j > i$ | so the model can't copy the token it must predict |
+| **Padding** | `<pad>` tokens added to make a batch the same length | so real tokens don't waste attention on filler |
+
+<NoteBox kind="watch">
+
+⚠️ **Pitfall: a row with nothing allowed.** If every entry in a row is $-\infty$ (for example, a row made entirely of padding), the softmax computes $0/0$ = **NaN**, and the NaN spreads through the network. Implementations use a large finite negative number (the most negative value the dtype can hold) instead of $-\infty$, or zero such rows afterwards.
+
+</NoteBox>
+
+<Checkpoint q={"Why add −∞ before the softmax instead of setting the future weights to zero afterwards?"}>
+Before the softmax, a blocked score becomes exactly zero weight and the allowed tokens share the full 1. Zeroing afterwards is too late: the future scores already shaped the other weights, and the row no longer sums to 1.
+</Checkpoint>
+
+## 8. Additive vs Dot-Product Attention
+
+<Lesson1 client:visible scene="scoring" image={img08_additive_vs_dot} alt={"Three score functions as small computation graphs: additive w^T tanh(W1 q + W2 k) with extra parameters, dot product q·k, scaled dot product q·k/√d_k, with their trade-offs"} />
+
+<div class="fig-caption">
+
+*Three ways to score a (query, key) pair, in the order they appeared. **Additive** (Bahdanau, 2014) runs a small neural network on every pair. It has its own parameters, and the $N \times N$ pairs can't be computed as one matrix multiply. **Dot product** (Luong, 2015) is a single $QK^\top$ multiply with no parameters, but its scores spread as $\pm\sqrt{d_k}$, so the softmax saturates at large $d_k$ ([section 5](#5-why-we-divide-by-d_k-the-full-derivation)). **Scaled dot product** (Vaswani, 2017) keeps the single matrix multiply and divides by $\sqrt{d_k}$ to remove the saturation. It is the only one of the three with no weakness in the table, which is why it won.*
+
+</div>
+
+<Checkpoint q={"What is the weakness of the additive score, what is the weakness of the plain dot product, and which one does scaling remove?"}>
+Additive runs a small network with its own parameters on every pair, so it can't be one matrix multiply. The plain dot product saturates the softmax at large $d_k$. Scaling removes the second weakness and keeps the single matrix multiply.
+</Checkpoint>
+
+## 9. Worked Example (Trace It by Hand)
+
+Take three tokens with $d_k = 2$, and set $K = Q$ so the arithmetic is easy:
+
+```python
+import numpy as np
+
+def softmax(x):
+    x = x - x.max(axis=-1, keepdims=True)   # subtract max: numerical stability only
+    e = np.exp(x)
+    return e / e.sum(axis=-1, keepdims=True)
+
+def attention(Q, K, V, mask=None):
+    d_k = Q.shape[-1]
+    scores = Q @ K.T / np.sqrt(d_k)          # (L_q, L_k)
+    if mask is not None:
+        scores = scores + mask               # -inf where not allowed
+    weights = softmax(scores)                # each row sums to 1
+    return weights @ V, weights              # (L_q, d_v)
+
+Q = np.array([[1., 0.], [0., 1.], [1., 1.]])
+K = Q.copy()
+V = np.array([[1., 0.], [0., 10.], [5., 5.]])
+
+out, w = attention(Q, K, V)
+```
+
+<Checkpoint q={"Trace the first query, [1, 0], by hand with no mask. What are its three weights and its output row?"}>
+The scores are $[1, 0, 1]/\sqrt2 \approx [0.71, 0, 0.71]$ and the weights are about $[0.40, 0.20, 0.40]$. The output is $0.40\,[1, 0] + 0.20\,[0, 10] + 0.40\,[5, 5] \approx [2.41, 3.98]$.
+</Checkpoint>
+
+## 10. Why Self-Attention: Cost and Path Length
+
+Going from a 4k to a 128k context makes the input 32× longer, but the attention cost grows about **1000×**. To see why, count the cost of each step. Then look at what attention gives in return, because the price only makes sense next to the benefit.
+
+### Where the cost comes from
+
+For an input $X$ of $N$ tokens, each of width $d$:
+
+| Step | Shapes | Cost | Grows with $N$ like |
+|---|---|---|---|
+| projections $Q, K, V$ | $(N\times d)\cdot(d\times d_k)$, three times | $O(N\,d\,d_k)$ | $N$ |
+| scores $QK^\top$ | $(N\times d_k)\cdot(d_k\times N)$ | $O(N^2 d_k)$ | $N^2$ |
+| softmax | $N$ rows of $N$ | $O(N^2)$ | $N^2$ |
+| weights $\cdot V$ | $(N\times N)\cdot(N\times d_v)$ | $O(N^2 d_v)$ | $N^2$ |
+
+With $d_k, d_v \propto d$, the total is
+
+$$
+O(\underbrace{N d^2}_{\text{projections}} + \underbrace{N^2 d}_{\text{attention}})
+$$
+
+The two terms swap places at $N = d$:
+- **Short contexts ($N < d$):** the projections cost more, and the cost grows only linearly with length.
+- **Long contexts ($N > d$):** the $N^2 d$ term takes over. That's where the 32² ≈ 1000× comes from.
+- **Memory** is quadratic too, because the $N \times N$ weight matrix has to be stored. FlashAttention avoids storing it, but the compute stays quadratic.
+
+So attention is expensive precisely because every token is compared with every other token. That same all-pairs comparison is what it buys.
+
+### What you get for the price
+
+The paper ([Table 1](https://arxiv.org/abs/1706.03762)) compares one layer of each type. $k$ is the convolution kernel width:
+
+| Layer type | Compute per layer | Sequential steps | Longest path between two tokens |
+|---|---|---|---|
+| Self-attention | $O(N^2 \cdot d)$ | $O(1)$ | $O(1)$ |
+| Recurrent | $O(N \cdot d^2)$ | $O(N)$ | $O(N)$ |
+| Convolutional | $O(k \cdot N \cdot d^2)$ | $O(1)$ | $O(\log_k N)$ |
+
+- **Sequential steps $O(1)$:** every pair is scored at once, so the layer is fully parallel. An RNN must wait for token 99 before it can process token 100.
+- **Path length $O(1)$:** any token reaches any other token in one step (the RNN-vs-attention figure in [section 1](#1-the-problem-meaning-depends-on-context)). In an RNN, information from token 1 passes through $N$ updates to reach token $N$.
+- **The trade:** an RNN is cheaper per layer when $N < d$, but it is sequential and has long paths. Attention pays $N^2$ to get parallel training and direct access between all tokens, and that was the reason the Transformer replaced recurrence.
+
+<NoteBox kind="recall">
+
+**Recall:** Self-attention costs $O(N d^2 + N^2 d)$ compute and $O(N^2)$ memory. Projections dominate below $N = d$, and the $N^2$ attention term dominates above it, which makes long context expensive. In return you get full parallelism and a one-step path between any two tokens, where an RNN runs sequentially with an $O(N)$ path.
+
+</NoteBox>
+
+<Checkpoint q={"The context grows from 4k to 128k tokens. How much more does the attention term cost, and why?"}>
+About 1000×. The input is 32× longer, and the attention term grows with $N^2$: $32^2 = 1024$.
+</Checkpoint>
+
+## 11. Properties and Limits (What Comes Next)
+
+- **No sense of order.** Shuffle the input tokens and the outputs are shuffled the same way and otherwise unchanged (attention is *permutation-equivariant*). "dog bites man" and "man bites dog" look the same to it. Position must be added separately → **[positional encodings](/transformers/position/positional-encoding/)**.
+- **One attention pattern per layer.** A single softmax row can't focus on the syntactically related word and the semantically related word at the same time → **[multi-head attention](/transformers/attention/multi-head-attention/)**. Multi-head attention is about expressiveness, **not** cost.
+- **Weights must sum to 1.** A token has to put its attention *somewhere*, even when nothing is relevant. In trained models this produces "[attention sinks](/transformers/long-context-attention/attention-sinks/)", a topic for long context.
+- **Quadratic cost.** The $N \times N$ score matrix → **[KV cache, MQA/GQA/MLA](/transformers/attention/kv-cache-mqa-gqa-mla/)**, [sparse](/transformers/long-context-attention/sparse-attention/) and [linear attention](/transformers/long-context-attention/linear-attention/), and **[FlashAttention](/transformers/attention/flash-attention/)**. FlashAttention never stores the full $N \times N$ matrix, so memory drops from $O(N^2)$ to $O(N)$, but compute stays $O(N^2)$.
+
+<Checkpoint q={"You shuffle the input tokens of a self-attention layer with no positional information. What happens to the outputs?"}>
+They are shuffled in the same way and are otherwise unchanged. The layer has no sense of order, so position has to be added separately.
+</Checkpoint>
+
+## 12. Interview Q&A
+
+<QA q={"Q: Why do we divide by √d_k?"}>
+
+A dot product of two $d_k$-dimensional vectors with unit-variance entries has variance $d_k$, so its std is $\sqrt{d_k}$. Large scores push the softmax to one-hot, where its gradient $\alpha_i(\delta_{ij}-\alpha_j)$ is ≈0. Dividing by $\sqrt{d_k}$ brings the variance back to 1.
+
+</QA>
+
+<QA q={"Q: Why √d_k and not d_k?"}>
+
+It is the standard deviation that grows like $\sqrt{d_k}$. Dividing by $d_k$ over-corrects, which pushes the weights toward uniform and makes sharp attention hard to express.
+
+</QA>
+
+<QA q={"Q: Why not just use X·Xᵀ? Why separate W_Q and W_K?"}>
+
+$x_i \cdot x_j$ is symmetric, and the self-match $\lVert x_i\rVert^2$ is often the largest score in its row. Separate projections let "what I need" differ from "what I offer", so attention can be asymmetric.
+
+</QA>
+
+<QA q={"Q: Can d_v ≠ d_k?"}>
+
+Yes. Q and K must share $d_k$ because they are combined by a dot product. V only appears in the final weighted sum, so $d_v$ can be any size. $W_O$ maps the result back to $d_{model}$.
+
+</QA>
+
+<QA q={"Q: What does W_K learn?"}>
+
+A projection into the matching space. It learns which aspects of a token make it useful to be found by other tokens' queries.
+
+</QA>
+
+<QA q={"Q: Do W_Q and W_K have a meaning on their own?"}>
+
+No. Only the product $W_Q W_K^\top$ affects the model: $W_Q A$ and $W_K A^{-\top}$ give identical scores for any invertible $A$. The same holds for $W_V W_O$.
+
+</QA>
+
+<QA q={"Q: What happens if you freeze W_Q and train only W_K and W_V?"}>
+
+Little or nothing is lost. The trainable $W_K$ can still shape $W_Q W_K^\top$, which is fully free when $d_k = d$; with $d_k < d$ the query side just reads $x$ through a fixed window. Freezing both $W_Q$ and $W_K$ is the costly case, because the attention pattern then can't learn, and nothing after the softmax can fix it. Only earlier layers, by changing $x$, can.
+
+</QA>
+
+<QA q={"Q: In LoRA, why adapt W_q and W_v rather than W_q and W_k?"}>
+
+$W_q$ and $W_k$ are both on the score path; $W_q$ and $W_v$ cover both paths, where the pattern is chosen and what is written. With the same budget, [Hu et al. (2021)](https://arxiv.org/abs/2106.09685) found $W_q$ + $W_v$ better than $W_q$ + $W_k$.
+
+</QA>
+
+<QA q={"Q: What happens without the √d_k scaling?"}>
+
+At large $d_k$ the softmax saturates: one or two tokens get almost all the weight, gradients become tiny, and learning slows. The paper also reports that additive attention beat unscaled dot-product attention at large $d_k$.
+
+</QA>
+
+<QA q={"Q: Additive vs dot-product attention?"}>
+
+Their theoretical complexity is similar. Dot-product is much faster in practice (one matrix multiply) and has no extra parameters. Additive attention only wins against the *unscaled* version at large $d_k$, and scaling removes that advantage.
+
+</QA>
+
+<QA q={"Q: What is the computational bottleneck of attention?"}>
+
+The $(N, N)$ score matrix: $O(N^2 d)$ compute and $O(N^2)$ memory. FlashAttention removes the memory problem by never storing that matrix. The compute stays quadratic.
+
+</QA>
+
+<QA q={"Q: Is attention permutation-invariant or permutation-equivariant?"}>
+
+Self-attention without positional information is **equivariant**: permuting the inputs permutes the outputs in the same way. That is why [positional encodings](/transformers/position/positional-encoding/) are needed.
+
+</QA>
+
+<QA q={"Q: What happens if a softmax row is fully masked?"}>
+
+Every entry is $\exp(-\infty) = 0$, so the softmax computes $0/0$ = NaN. Implementations use a large finite negative number instead of $-\infty$, or zero out such rows afterwards.
+
+</QA>
+
+## Sources
+
+- Vaswani et al. (2017), *Attention Is All You Need*, §3.2, §3.2.1 (including the footnote with the variance argument), §4 and Table 1: https://arxiv.org/abs/1706.03762
+- Bahdanau, Cho & Bengio (2014), *Neural Machine Translation by Jointly Learning to Align and Translate*: https://arxiv.org/abs/1409.0473
+- Luong, Pham & Manning (2015), *Effective Approaches to Attention-based Neural Machine Translation*, §3 (dot/general/concat scores; path $h_t \to a_t \to c_t \to \tilde h_t$): https://arxiv.org/abs/1508.04025
+- Elhage et al. (2021), *A Mathematical Framework for Transformer Circuits* (QK and OV circuits; Q, K, V as intermediate results of $W_Q^\top W_K$ and $W_O W_V$): https://transformer-circuits.pub/2021/framework/index.html
+- Hu et al. (2021), *LoRA*, §7.1 and Table 5 (which weight matrices to adapt): https://arxiv.org/abs/2106.09685
+- You, Sun & Iyyer (2020), *Hard-Coded Gaussian Attention for Neural Machine Translation*: https://arxiv.org/abs/2005.00742
+- Tay et al. (2020), *Synthesizer: Rethinking Self-Attention in Transformer Models* (Table 2, fixed random attention): https://arxiv.org/abs/2005.00743
+- Shen et al. (2021), *Reservoir Transformers*: https://arxiv.org/abs/2012.15045
+- 3Blue1Brown, *Attention in transformers, step-by-step* (queries as questions, keys as answers): https://www.3blue1brown.com/lessons/attention
+- Raschka, *Understanding and Coding Self-Attention From Scratch* (code-first shapes, $d_v \neq d_k$): https://sebastianraschka.com/blog/2023/self-attention-from-scratch.html
+- The numbers in the tables and the worked example come from scripts run for this note; the freezing experiment is `experiments/freeze_exp.py` (PyTorch).

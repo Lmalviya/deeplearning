@@ -1,0 +1,744 @@
+---
+title: 'FlashAttention: Exact Attention Without Storing the N×N Matrix'
+format: learn
+concept_links: false
+sidebar:
+  order: 4
+  label: 'FlashAttention'
+level: advanced
+prerequisites: [transformers/attention/scaled-dot-product-attention, transformers/attention/multi-head-attention]
+related: [transformers/attention/kv-cache-mqa-gqa-mla, transformers/long-context-attention/sparse-attention]
+created: 2026-12-22
+last_reviewed: 2026-12-22
+practice:
+  recall:
+    - q: 'Explain FlashAttention in one minute. What changes, and what stays the same?'
+      type: concept
+      level: 1
+      a: |
+        **Same:** the formula, the output and the order of the arithmetic, $O(N^2 d)$.
+
+        **Changes:** the $N \times N$ matrices $S$ and $P$ never go to HBM. One kernel makes the scores tile by tile in SRAM, folds each tile into a running max, a running sum and a running output, and then drops it.
+
+        **Result:** far less HBM traffic, and $O(N)$ extra memory instead of $O(N^2)$.
+    - q: 'FlashAttention does more arithmetic in training than standard attention. Why is it still faster?'
+      type: why
+      level: 2
+      a: |
+        Attention is limited by memory traffic, not by arithmetic.
+
+        The backward pass recomputes the scores, which adds operations. But it replaces reading $N \times N$ matrices from HBM, and that reading was the slow part.
+    - q: '"FlashAttention is an approximation, like sparse or linear attention." What is wrong?'
+      type: trap
+      level: 1
+      a: |
+        FlashAttention computes every score and gives the exact softmax output. It changes where the numbers are kept, not the math.
+
+        Sparse and linear attention skip or change scores, so their results differ. Block-sparse FlashAttention also skips tiles, so that variant is approximate.
+    - q: 'Standard attention with $N = 8192$ stores $P$ in 16-bit for each of 16 heads. How much memory is that for one sequence in one layer?'
+      type: calculate
+      level: 1
+      a: |
+        One head: $8192^2 \times 2$ bytes $= 128$ MiB.
+
+        Sixteen heads: $2$ GiB. Doubling $N$ would make it 8 GiB.
+  grill:
+    - q: 'Derive how two tiles of one softmax row are merged when only the max and the sum of each tile are kept.'
+      type: concept
+      level: 3
+      a: |
+        **State of tile 1:** $m$ and $\ell = \sum e^{s - m}$. **Tile 2:** $\tilde m$ and $\tilde\ell = \sum e^{s - \tilde m}$.
+
+        **Shared shift.** Take $m_{\text{new}} = \max(m, \tilde m)$. Since $e^{s-m} \cdot e^{m - m_{\text{new}}} = e^{s - m_{\text{new}}}$, each sum moves to the new shift with one factor.
+
+        **Merge.** $\ell_{\text{new}} = e^{m - m_{\text{new}}}\,\ell + e^{\tilde m - m_{\text{new}}}\,\tilde\ell$. The running output takes the same factors, and is divided by $\ell$ at the end.
+    - q: 'You turn on FlashAttention and training memory drops, but the step time hardly changes. What could explain it?'
+      type: scenario
+      level: 3
+      a: |
+        **Attention may not be the bottleneck.** With short sequences, the MLP layers, data loading or communication can take most of the step.
+
+        **The kernel may be small or poorly used.** With few heads and sequences, one thread block per head leaves many SMs idle.
+
+        **Check.** Profile the step, look at the share of attention, and repeat with a longer sequence. The gain should grow with $N$.
+    - q: 'Why did FlashAttention-2 swap the loops? What was wrong with keys and values on the outside?'
+      type: why
+      level: 2
+      a: |
+        **Before.** Each query block was visited once per key block, and its $O$, $m$ and $\ell$ went back to HBM after every visit.
+
+        **After.** A thread block keeps one query block and its running state in SRAM while it sweeps over all keys, and writes the output once.
+
+        **Bonus.** Query blocks are independent, so they can run on different SMs at the same time.
+  runit:
+    - prompt: 'Scores $[1, 2, 4, 3]$ arrive in two tiles of two, with values $v = [10, 0, 5, 5]$. Carry only $m$, $\ell$ and the running output. What is the final output?'
+      code: |
+        import numpy as np
+        s = np.array([1., 2., 4., 3.])
+        v = np.array([10., 0., 5., 5.])
+        m, l, o = -np.inf, 0.0, 0.0
+        for a in range(0, 4, 2):                 # one tile at a time
+            st, vt = s[a:a+2], v[a:a+2]
+            mt = st.max()
+            p = np.exp(st - mt)
+            new = max(m, mt)
+            l = np.exp(m - new) * l + np.exp(mt - new) * p.sum()
+            o = np.exp(m - new) * o + np.exp(mt - new) * (p @ vt)
+            m = new                              # the tile is now dropped
+        print("tiled:", round(o / l, 3))
+        w = np.exp(s - s.max()); w /= w.sum()
+        print("all at once:", round(w @ v, 3))
+      answer: 4.725
+      tolerance: 0.01
+      explain: 'Both ways give the same number. The weights of the first tile were never stored; one factor on the running output corrected them when the bigger max 4 arrived.'
+---
+
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Lesson4 from '../../../../components/figures/Lesson4';
+import imgfa_00_gpu_system from '../../../../assets/attention/fa_00_gpu_system.png';
+import imgfa_00b_memory_ladder from '../../../../assets/attention/fa_00b_memory_ladder.png';
+import imgfa_00c_tiled_matmul from '../../../../assets/attention/fa_00c_tiled_matmul.png';
+import imgfa_01_standard_attention from '../../../../assets/attention/fa_01_standard_attention.png';
+import imgfa_01c_softmax_needs_row from '../../../../assets/attention/fa_01c_softmax_needs_row.png';
+import imgfa_02a_online_softmax from '../../../../assets/attention/fa_02a_online_softmax.png';
+import imgfa_02c_kernel_loop from '../../../../assets/attention/fa_02c_kernel_loop.png';
+import imgfa_04_block_sparse from '../../../../assets/attention/fa_04_block_sparse.png';
+import imgfa_05_fa2_partition from '../../../../assets/attention/fa_05_fa2_partition.png';
+import imgfa_06_fa3_pingpong from '../../../../assets/attention/fa_06_fa3_pingpong.png';
+
+<NoteBox kind="meta">
+
+*Builds on: [scaled dot-product attention](/transformers/attention/scaled-dot-product-attention/) (softmax over the $N \times N$ score matrix), [multi-head attention](/transformers/attention/multi-head-attention/)*
+*Papers: Dao, Fu, Ermon, Rudra & Ré (2022), "[FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness](https://arxiv.org/abs/2205.14135)"; Milakov & Gimelshein (2018), "[Online normalizer calculation for softmax](https://arxiv.org/abs/1805.02867)"; NVIDIA (2020), [A100 datasheet](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf) and [Ampere architecture whitepaper](https://developer.nvidia.com/blog/nvidia-ampere-architecture-in-depth/)*
+
+</NoteBox>
+
+FlashAttention computes exactly the same thing as ordinary attention, $\text{softmax}(QK^\top/\sqrt{d})\,V$, with the same output numbers. It does not change the math. It changes **where the numbers are kept while the math runs, and how often they travel inside the GPU**. That is why it is up to several times faster and uses far less memory. To see where that speed comes from, we first need a picture of the machine attention runs on.
+
+## 1. The machine: a CPU, a GPU, and the memories inside the GPU
+
+### The parts
+
+A training or inference server has two processors that work together. The running example throughout this lesson is NVIDIA's A100, the GPU used in the FlashAttention paper.
+
+**CPU and CPU RAM.** The CPU runs the program, the training loop or the serving code. It decides what has to be computed next, but it does not do the heavy math itself. Its own memory, the CPU RAM (also called host memory), holds things like the dataset before they are sent to the GPU. CPU and GPU are connected by a cable-like link called **PCIe**.
+
+**The GPU** has three levels of memory and the units that do the arithmetic:
+
+- **HBM** (high bandwidth memory) is the GPU's main memory: 40 or 80 GB on an A100. It is the number printed on the box, and people call it **VRAM**, **GPU memory** or **global memory**. They are the same thing. Every tensor of a model lives here: the weights, the activations, and, for attention, the matrices $Q$, $K$, $V$ and everything computed from them. When a program "runs out of GPU memory", HBM is what is full.
+- **L2 cache**, 40 MB, sits between HBM and the compute units and is shared by all of them. The hardware fills it automatically, so ordinary programs don't manage it the way they manage SRAM. In this lesson it is just a stop on the way between HBM and the chip.
+- **SMs** (streaming multiprocessors) are where the work happens. An A100 has **108 SMs**, and each one is a small, complete processor with its own arithmetic units and its own private memory.
+
+**Inside one SM** there are three things:
+
+- **Compute units.** 4 **Tensor Cores**, special circuits that do one thing very fast: multiply small blocks of matrices. And 64 **CUDA cores** for everything else: additions, maximums, exponentials.
+- **Registers**, 256 KB: the numbers the compute units are working on at this very moment.
+- **SRAM**, 192 KB: a small, fast memory built into the SM. It serves as a cache and as **shared memory**, a workspace the program itself controls (up to 164 KB of the 192 KB). This is where a block of data is placed so the SM's compute units can use it again and again without going back to HBM.
+
+The FlashAttention paper groups registers and shared memory together as **on-chip SRAM**: fast memory inside the SM. HBM sits outside the SMs and is called **off-chip**. From now on this lesson uses just these two words: **HBM** for the big memory every tensor lives in, and **SRAM** for the small memory inside each SM.
+
+<Lesson4 client:visible scene="gpuSystem" image={imgfa_00_gpu_system} alt={"The system: a CPU and its RAM on the left, connected by PCIe to a GPU. Inside the GPU: HBM (40 or 80 GB), a 40 MB L2 cache shared by all SMs, a grid of SMs (108 in total), and a zoom into one SM showing 4 Tensor Cores and 64 CUDA cores as compute units, 256 KB of registers and 192 KB of SRAM. Numbered arrows: 1 data copied from CPU RAM to HBM over PCIe; 2 the CPU sends a launch command to the SMs; 3 data loaded from HBM through L2 into an SM; 4 data moved from SRAM to registers to the compute units and results back; 5 results written from the SM back to HBM"} />
+
+<div class="fig-caption">
+
+*An A100 system. Sizes are from NVIDIA's datasheet and whitepaper. The numbered arrows are the path data takes in every GPU computation, explained step by step below.*
+
+</div>
+
+### What a kernel is
+
+A program cannot tell the GPU "multiply these matrices" in one go. It has to start a **kernel**: a function that runs on the GPU. The CPU **launches** the kernel by sending a short command that says which function to run and where in HBM its inputs and outputs are. The command contains no data.
+
+The GPU then splits the work into many small pieces called **thread blocks**. Each thread block is given to one SM, and the SM works on it with many threads at once. A thread block can use its SM's SRAM as its private workspace. An SM can run a few blocks at the same time. When there are more blocks than the SMs can hold, which is the usual case, each SM picks up a new block as soon as it finishes one.
+
+Every kernel has the same life:
+
+1. **load** its piece of the input from HBM into SRAM and registers;
+2. **compute** on it with the compute units;
+3. **write** its piece of the output back to HBM.
+
+The most important rule for this lesson: **when a kernel finishes, everything in SRAM is lost.** SRAM is only a workspace. The output of one kernel reaches the next kernel in exactly one way: it is written to HBM by the first and read back from HBM by the second.
+
+### Following the data, step by step
+
+Take a tiny job: a vector $x$ of 1,000,000 numbers, and we want $z = 2x + 1$. Suppose the program does it as two separate operations, $y = 2x$ and then $z = y + 1$. Each operation is one kernel. The numbers match the arrows in the figure:
+
+1. **CPU RAM → HBM.** $x$ is copied over PCIe into the GPU's HBM. This happens once; afterwards the data stays on the GPU.
+2. **Launch kernel 1** ($y = 2x$). The CPU sends the command. The GPU cuts $x$ into thread blocks of, say, 1,024 numbers each: 977 blocks, spread over the 108 SMs.
+3. **HBM → SRAM.** Each SM loads its block of $x$ from HBM, through L2, into its SRAM and registers.
+4. **Compute.** The compute units multiply each number by 2.
+5. **SRAM → HBM.** Each SM writes its block of $y$ back to HBM. When all 977 blocks are done, kernel 1 ends and the SRAM is free again.
+
+Then **kernel 2** ($z = y + 1$) is launched and runs steps 3–5 again: it **reads $y$ back from HBM**, adds 1, and writes $z$ to HBM. Only if the CPU needs the result is $z$ copied back over PCIe. During training most results never leave the GPU.
+
+Look at what happened to $y$. It was computed inside the SMs, sent out to HBM, and immediately brought back into the SMs, only because the work was split into two kernels and SRAM is emptied in between. A single kernel that computed $2x + 1$ in one go would load $x$ once and write $z$ once, and $y$ would never leave the chip. Whether that round trip matters depends on how fast each part of the machine is, which is the next question.
+
+<NoteBox kind="recall">
+
+**Recall:** The CPU runs the program and launches kernels; the GPU does the math. Inside the GPU, HBM (the 40–80 GB "VRAM") holds every tensor, and each of the 108 SMs has its own compute units and a small SRAM (192 KB). A kernel loads its inputs from HBM into SRAM, computes, and writes its outputs back to HBM. SRAM is emptied when a kernel ends, so any result passed between two kernels makes a round trip through HBM.
+
+</NoteBox>
+
+<Checkpoint q={"Two kernels run one after the other, and the second needs the result of the first. Where does that result go in between, and why?"}>
+To HBM. SRAM is emptied when a kernel ends, so the first kernel writes the result to HBM and the second reads it back.
+</Checkpoint>
+
+## 2. How big and how fast each part is
+
+[Section 1](#1-the-machine-a-cpu-a-gpu-and-the-memories-inside-the-gpu) left a question open: does the round trip of $y$ through HBM cost much? To answer it we need two numbers for every part of the machine: how much it holds (**size**) and how many bytes per second it can deliver to the compute units (**bandwidth**, the speed of a memory).
+
+| Part | Size | Speed | Good at | Weak at |
+|---|---|---|---|---|
+| Tensor Cores (compute) | — | 312 trillion 16-bit operations/s | matrix multiply | nothing else |
+| CUDA cores (compute) | — | 19.5 trillion 32-bit operations/s | add, max, exp, anything | 16 times slower than Tensor Cores |
+| SRAM | 192 KB per SM, 21 MB in total | about 19 TB/s | sits next to the compute units | tiny, private to one SM, emptied when a kernel ends |
+| L2 cache | 40 MB | about 7.2 TB/s | shared by all SMs, automatic | the program does not manage it; far too small for big tensors |
+| HBM | 40 GB (or 80 GB) | 1.6 TB/s (2.0 TB/s on the 80 GB card) | holds everything; keeps data between kernels | 12 times slower than SRAM |
+| PCIe link to the CPU | — | 0.064 TB/s | connects the CPU | 24 times slower than HBM |
+
+The compute and HBM numbers are from NVIDIA's datasheet for the A100 (40 GB, SXM). The SRAM speed is the FlashAttention paper's estimate. The L2 speed comes from the whitepaper's 5,120 bytes per clock cycle at the 1.41 GHz boost clock. When this lesson needs one HBM speed, it uses the 40 GB card's 1,555 GB/s.
+
+<Lesson4 client:visible scene="ladder" image={imgfa_00b_memory_ladder} alt={"Two horizontal bar charts on log scales, sharing the row labels SRAM (all 108 SMs), L2 cache, HBM and the PCIe link. Left, size: SRAM 21 MB (192 KB per SM), L2 40 MB, HBM 40 GB. Right, bandwidth: SRAM about 19 TB/s, L2 7.2 TB/s, HBM 1.6 TB/s, PCIe 0.064 TB/s"} />
+
+<div class="fig-caption">
+
+*Every level trades size for speed. The memory you can fill with a whole model (HBM) is the slow one; the fast one (SRAM) holds a few hundred kilobytes per SM.*
+
+</div>
+
+<NoteBox kind="recall">
+
+**Recall:** HBM is big (40–80 GB) but about 12 times slower than SRAM, and SRAM is fast but tiny (192 KB per SM) and emptied after every kernel. The Tensor Cores can do about 200 operations in the time HBM delivers one byte. A kernel with fewer operations per byte than that is memory-bound: its time is the bytes moved divided by HBM bandwidth. For memory-bound work, the way to go faster is to move fewer bytes, for example by fusing kernels so in-between results never round-trip through HBM.
+
+</NoteBox>
+
+<Checkpoint q={"A kernel does 10 operations for every byte it loads from HBM. Is it limited by compute or by memory on the A100?"}>
+By memory. The Tensor Cores can do about 200 operations in the time HBM delivers one byte, so they spend most of the time waiting.
+</Checkpoint>
+
+## 3. How a matrix multiply runs on this machine
+
+Take two matrices, $A$ of shape $M \times K$ and $B$ of shape $K \times N$, and compute $C = AB$, of shape $M \times N$. Each number $C_{ij}$ is the dot product of row $i$ of $A$ and column $j$ of $B$: $K$ multiplications and $K$ additions. $K$, the dimension that is summed over, is called the **inner dimension**. The figure follows the whole job on the machine, with toy $6 \times 6$ matrices cut into $2 \times 2$ blocks.
+
+<Lesson4 client:visible scene="matmul" image={imgfa_00c_tiled_matmul} alt={"Six numbered steps. 1: A and B are copied from CPU RAM to HBM. 2: in HBM, C is split into 3 by 3 tiles, one thread block per tile, spread over the SMs. Tile C23 needs row strip 2 of A (blocks A21, A22, A23) and column strip 3 of B (blocks B13, B23, B33). Below, the SM running tile C23 goes through three panels, k = 1, 2, 3. In each, 3: one A block and one B block are loaded from HBM into SRAM, and 4: the Tensor Cores multiply them and add the result into the C tile, which gets darker each time. 5: move to the next k. After k = 3, C23 = A21 B13 + A22 B23 + A23 B33 is complete, and 6: the finished tile is written to HBM once"} />
+
+<div class="fig-caption">
+
+*One matrix multiply, step by step. Toy size: $6 \times 6$ matrices, $2 \times 2$ blocks ($T = 2$). A real kernel uses blocks of about $128 \times 128$.*
+
+</div>
+
+1. **CPU RAM → HBM.** $A$ and $B$ are copied to the GPU once.
+2. **Split the output into tiles.** The kernel cuts $C$ into $T \times T$ tiles (here $3 \times 3 = 9$ tiles) and gives each tile to one thread block. The thread blocks are spread over the SMs and run at the same time.
+3. **Load one pair of blocks.** Tile $C_{23}$ needs all of row strip 2 of $A$ and all of column strip 3 of $B$, but not at once. Its thread block loads the first pair, $A_{21}$ and $B_{13}$, from HBM into its SM's SRAM.
+4. **Multiply and add.** The Tensor Cores multiply $A_{21}$ by $B_{13}$ and add the result into the $C$ tile, which stays on chip.
+5. **Next pair.** Steps 3–4 repeat with $A_{22}$ and $B_{23}$, then $A_{23}$ and $B_{33}$. After the last pair, $C_{23} = A_{21}B_{13} + A_{22}B_{23} + A_{23}B_{33}$ is complete.
+6. **Write back.** The finished tile is written to HBM, once.
+
+**Why blocks make it fast.** In step 4, each number of $A_{21}$ is multiplied with every column of $B_{13}$, so it is **used $T$ times after one load** from HBM. Without blocks, if every output number fetched its own row and column from HBM, a $1024 \times 1024 \times 1024$ multiply would move 4.3 GB for 2.1 billion operations, 0.5 operations per byte. With $T = 128$, an A block and a B block together are $2 \times 128 \times 128$ 16-bit numbers = 64 KB, which fits in an SM's SRAM. Other thread blocks in the same row strip need the same A blocks, but for matrices of this size those repeat reads are mostly served by the 40 MB L2 cache. HBM traffic gets close to the **best case: every number of $A$ and $B$ read once, every number of $C$ written once.**
+
+<NoteBox kind="recall">
+
+**Recall:** A matrix multiply is fast on a GPU because of tiling: blocks of $A$ and $B$ are loaded into SRAM once and each number is reused $T$ times, so HBM traffic approaches "read each input once, write each output once". Even then, the operations per byte are limited by the inner dimension $K$. With a large $K$ (1,024) a multiply is compute-bound; with a small $K$ (64) and a big output, it is memory-bound, because writing the output alone costs more time than the arithmetic.
+
+</NoteBox>
+
+Attention's first step, $S = QK^\top$, multiplies a $1024 \times 64$ matrix by a $64 \times 1024$ one: exactly the second row of the table.
+
+<Checkpoint q={"Why does cutting $A$ and $B$ into blocks reduce the HBM traffic, although the arithmetic stays the same?"}>
+Each number of a loaded block is used $T$ times while it sits in SRAM. Without blocks, every output number would fetch its own row and column from HBM again.
+</Checkpoint>
+
+## 4. How standard attention runs on this machine
+
+Now follow attention through the same machine. From here to the end of the lesson we use one fixed example, the GPT-2 medium benchmark from the FlashAttention paper:
+
+- sequence length $N = 1024$ tokens;
+- head dimension $d = 64$;
+- 16 heads, and a batch of 64 sequences;
+- every number stored in 16 bits (2 bytes).
+
+Attention runs separately for each head of each sequence, so one layer has $64 \times 16 = 1024$ independent attention computations. We follow **one head** first. For one head, $Q$, $K$ and $V$ are each $N \times d = 1024 \times 64$, and attention computes three things:
+
+$$
+S = \frac{QK^\top}{\sqrt d} \qquad (1024 \times 64)(64 \times 1024) = 1024 \times 1024
+$$
+
+$$
+P = \text{softmax}(S) \text{ row by row} \qquad 1024 \times 1024
+$$
+
+$$
+O = PV \qquad (1024 \times 1024)(1024 \times 64) = 1024 \times 64
+$$
+
+$S$ holds one score for every pair of tokens, $P$ turns each row of scores into weights that sum to 1, and $O$ is the output: for each token, a weighted mix of the value vectors.
+
+The standard implementation, which the paper calls Algorithm 0, runs each of these lines as its **own kernel**. The figure shows the three kernels on the machine.
+
+<Lesson4 client:visible scene="standard" image={imgfa_01_standard_attention} alt={"HBM on top holds Q, K, V (N by d, 128 KiB each), S and P (N by N, 2 MiB each) and O (N by d). Below, three kernel panels run one after another on the SMs. Kernel 1 multiplies a Q block by a K block transposed into an S tile and writes it to HBM. Kernel 2 reads whole rows of S, computes the softmax and writes rows of P to HBM. Kernel 3 multiplies P blocks by V blocks into an O tile and writes it to HBM. Four thick red arrows mark S written, S read, P written and P read. A note says P stays in HBM until the backward pass"} />
+
+<div class="fig-caption">
+
+*Standard attention as three kernels. Toy size in the drawing: $N = 8$, $d = 2$; the sizes under each matrix are for one head of the running example.*
+
+</div>
+
+1. **$Q$, $K$, $V$ are already in HBM.** Earlier matrix multiplies of the layer produced them. Each is $1024 \times 64$ numbers, 128 KiB.
+2. **Kernel 1 computes $S$.** It is a tiled matrix multiply, exactly as in [the last section](#3-how-a-matrix-multiply-runs-on-this-machine): each thread block loads blocks of $Q$ and $K$, makes one tile of $S$, and writes it to HBM. When the kernel ends, all of $S$ is in HBM: $1024 \times 1024$ numbers, 2 MiB.
+3. **Kernel 2 computes $P = \text{softmax}(S)$.** It reads $S$ back from HBM a few rows at a time. For each row it finds the largest score, takes the exponentials, adds them up and divides, so the row becomes weights that sum to 1. It needs whole rows, because each row's maximum and sum depend on all 1,024 scores in it. It writes all of $P$, another 2 MiB, to HBM.
+4. **Kernel 3 computes $O = PV$.** Another tiled matrix multiply: it reads $P$ and $V$ block by block and writes $O$, 128 KiB, to HBM.
+5. **In training, $P$ stays in HBM.** The backward pass needs $P$ to compute the gradients, so it is kept until then. In the paper's words: "Standard attention implementations materialize the matrices S and P to HBM, which takes $O(N^2)$ memory."
+
+Look at the sizes in the figure. The inputs and the output, $Q$, $K$, $V$ and $O$, are 128 KiB each. The two matrices in between, $S$ and $P$, are 2 MiB each, **16 times larger** than any input, because they are $N \times N$ while the inputs are $N \times d$ and $N/d = 1024/64 = 16$. And each of them crosses between HBM and the chip twice (the red arrows): $S$ is written by kernel 1 and read by kernel 2, $P$ is written by kernel 2 and read by kernel 3. The paper adds that the problem is "exacerbated by other elementwise operations applied to the attention matrix, such as masking applied to S or dropout applied to P".
+
+<NoteBox kind="recall">
+
+**Recall:** For one head of the running example ($N = 1024$, $d = 64$), standard attention runs three kernels: $S = QK^\top/\sqrt d$, then the softmax, then $O = PV$. Each kernel writes its result to HBM and the next one reads it back. The in-between matrices $S$ and $P$ are $N \times N$, 2 MiB each, 16 times larger than the inputs, and each makes a round trip through HBM. In training, $P$ also stays in HBM for the backward pass.
+
+</NoteBox>
+
+The next step is to put numbers on this: for the whole layer of the running example, how much time and how much memory does standard attention cost?
+
+<Checkpoint q={"$N$ grows from 1,024 to 4,096 at $d = 64$. How large is $P$ compared with $Q$ now?"}>
+$N/d = 4096/64 = 64$ times larger. $P$ grew 16 times and $Q$ only 4 times.
+</Checkpoint>
+
+## 5. What standard attention costs: time and memory
+
+A kernel's time has two parts: the time to do its arithmetic and the time to move its bytes to and from HBM. Whichever is larger sets the time. So for each kernel we count both, first for one head, then for the whole layer.
+
+### Time: count the arithmetic and the bytes
+
+**One head**, with $N = 1024$, $d = 64$ and 2 bytes per number. An $N \times d$ matrix is 128 KiB; an $N \times N$ matrix is 2 MiB.
+
+| Kernel | Shapes | Cost of one output entry | Entries | Arithmetic | HBM traffic |
+|---|---|---|---|---|---|
+| 1: $S = QK^\top/\sqrt d$ | $(N \times d)(d \times N) = N \times N$ | dot product of length $d$: $2d$ | $N^2$ | $2N^2d = 134$ M | $Q$, $K$ in + $S$ out: 2.25 MiB |
+| 2: softmax | $N \times N \to N \times N$ | about 5 per score | $N^2$ | $5N^2 = 5$ M | $S$ in + $P$ out: 4 MiB |
+| 3: $O = PV$ | $(N \times N)(N \times d) = N \times d$ | dot product of length $N$: $2N$ | $Nd$ | $2N^2d = 134$ M | $P$, $V$ in + $O$ out: 2.25 MiB |
+| total | | | | 274 M | 8.5 MiB |
+
+A dot product of length $d$ is $d$ multiplications and $d$ additions, hence $2d$. The softmax does 5 operations on each score $s_{ij}$ of row $i$:
+
+1. **compare** it with the largest score seen so far in the row, to find the row max $m_i$;
+2. **subtract** the max: $s_{ij} - m_i$ (this keeps the exponential from overflowing);
+3. take the **exponential**: $e^{s_{ij} - m_i}$;
+4. **add** it to the row sum: $\ell_i = \sum_j e^{s_{ij} - m_i}$;
+5. **divide** by the sum: $P_{ij} = e^{s_{ij} - m_i} / \ell_i$.
+
+**From one head to the whole layer.** The layer has 1,024 heads, so multiply both totals by 1,024: 280 billion operations and 9.1 GB of HBM traffic. At the A100's peak speeds the arithmetic takes about 1.2 ms, and moving the bytes takes about 5.9 ms ($9.1 \text{ GB} / 1{,}555 \text{ GB/s}$). The memory traffic is five times the arithmetic, so the layer is **memory-bound**. And 8 of every 8.5 MiB moved is $S$ and $P$, so 94% of that traffic exists only because the two $N \times N$ matrices go to HBM and back.
+
+Memory tells the same story. $P$ takes $N^2$ numbers per head, 2 MiB, so 2 GiB for the layer, and in training it must stay in HBM until the backward pass. Because it is $N^2$, doubling the sequence length makes it 4 times larger.
+
+<NoteBox kind="recall">
+
+**Recall:** For one layer of the running example, standard attention does 280 billion operations (about 1.2 ms at peak) but moves 9.1 GB through HBM (about 5.9 ms), so it is memory-bound in every kernel. 94% of those bytes are the $N \times N$ matrices $S$ and $P$ being written and read back. Memory is $O(N^2)$ too: $P$ takes 2 GiB per layer and must be kept for training, and it grows 4 times for every doubling of the sequence length.
+
+</NoteBox>
+
+So the arithmetic is not the problem. The problem is the $N \times N$ matrices that travel to HBM and back. The next section looks at why the standard implementation has to put them there.
+
+<Checkpoint q={"Someone doubles the arithmetic speed of the GPU but keeps the same HBM. How much faster does standard attention get in the running example?"}>
+Hardly at all. The arithmetic takes about 1.2 ms and the memory traffic about 5.9 ms, so the traffic sets the time.
+</Checkpoint>
+
+## 6. The bottleneck: why S and P end up in HBM
+
+The usual fix for memory-bound work is **kernel fusion**: combine several kernels into one, so that results in between stay on chip and never go to HBM. If one kernel read $Q$, $K$, $V$ once and wrote $O$ once, the layer would move 0.54 GB instead of 9.1 GB. So why doesn't the standard implementation do that? Three things stand in the way.
+
+**1. $S$ does not fit on chip.** One head's $S$ is 2 MiB; an SM's SRAM is 192 KB. A kernel can only ever hold a tile of $S$, never the whole matrix.
+
+**2. The softmax needs the whole row.** Look at the [five softmax steps](#time-count-the-arithmetic-and-the-bytes) again. Step 1 needs the max $m_i$ over **all $N$** scores of row $i$, and step 4 needs the sum $\ell_i$ over **all $N$** of them. Step 5, the one that produces a weight, divides by $\ell_i$. So no weight in a row is final until every score of that row has been computed.
+
+<Lesson4 client:visible scene="needsRow" image={imgfa_01c_softmax_needs_row} alt={"A query block Q_i multiplied by four key blocks K_1 to K_4 gives a row strip of S split into four tiles. Tile 1 is computed and sits in SRAM; tiles 2 to 4 are dashed, not made yet. A red bar under the whole strip says softmax steps 1 and 4 need all of it: the row max and the row sum over all N scores. A box below says no weight in tile 1 is final yet, so kernel 1 must park the tile in HBM, and that keeping the whole strip on chip would take 256 KiB, more than the 192 KB of SRAM"} />
+
+<div class="fig-caption">
+
+*A thread block of kernel 1 holds one tile of a row strip of $S$. The softmax of that row needs scores that do not exist yet.*
+
+</div>
+
+Now combine 1 and 2. A thread block that has just made tile 1 of a row strip cannot finish the softmax of those rows, because tiles 2, 3 and 4 do not exist yet. It also cannot keep tile 1 waiting in SRAM, because the full strip does not fit: 64 query rows × 1,024 scores × 4 bytes (scores are kept in 32-bit for accuracy) is 256 KiB, more than the 192 KB of SRAM, and it grows with $N$ (1 MiB at $N = 4096$). The only place big enough to park the tiles is HBM. That is kernel 1 writing $S$. Kernel 2 then reads whole rows back to do the softmax.
+
+**3. Training needs $P$ for the backward pass.** Even if the forward pass could avoid storing $P$, the gradients with respect to $Q$, $K$ and $V$ are computed from $P$, so standard training keeps it. The paper makes the same point about fusion in general: "in the context of model training, the intermediate values still need to be written to HBM to save for the backward pass, reducing the effectiveness of naive kernel fusion."
+
+So a fix has to answer three questions:
+
+1. Can a row's softmax be computed **one tile at a time**, without ever holding the whole row?
+2. Can the output $O$ be built up the same way, so that the weights $P$ never have to be stored?
+3. Can the backward pass get what it needs **without a stored $P$**?
+
+<NoteBox kind="recall">
+
+**Recall:** Fusing attention into one kernel would cut the traffic from 9.1 GB to 0.54 GB, but three things block it. $S$ is far too big for SRAM. The softmax needs each row's max and sum over all $N$ scores before any weight is final, so a tile of $S$ cannot be finished on its own and is parked in HBM. And training needs $P$ for the backward pass, so it is stored anyway.
+
+</NoteBox>
+
+<Checkpoint q={"Why can't kernel 1 finish the softmax for its tile before writing it out?"}>
+Each weight is divided by the sum over the whole row, and depends on the row max. The other tiles of the row do not exist yet, and the full row strip does not fit in SRAM.
+</Checkpoint>
+
+## 7. Building the fix, step by step
+
+We now answer the three questions one at a time. Each answer is a small idea; put together, they are FlashAttention.
+
+### Step 1: softmax one tile at a time
+
+The first question: can a row's softmax be computed without ever holding the whole row? The problem is steps 1 and 4 of the softmax, the row max $m$ and the row sum $\ell$, which need all $N$ scores. The idea: **compute a max and a sum for each tile on its own, and fix them up when the next tile arrives.**
+
+The fix-up rests on one rule of exponentials:
+
+$$
+e^{s - m_{\text{old}}} \cdot e^{m_{\text{old}} - m_{\text{new}}} = e^{s - m_{\text{new}}}
+$$
+
+A number that was shifted by an old, too-small max is corrected by **one multiplication**, by $e^{m_{\text{old}} - m_{\text{new}}}$. And because the sum $\ell$ adds up such numbers, the whole sum is corrected by the same single multiplication. So for each row we only need to keep two numbers, a **running max** $m$ and a **running sum** $\ell$. When a new tile arrives with its own max $\tilde m$ and its own sum $\tilde \ell$ (computed from its scores alone):
+
+$$
+m_{\text{new}} = \max(m,\ \tilde m)
+$$
+
+$$
+\ell_{\text{new}} = e^{\,m - m_{\text{new}}}\ \ell \;+\; e^{\,\tilde m - m_{\text{new}}}\ \tilde\ell
+$$
+
+Each part is rescaled to the new max, then the two are added. Whichever part already had the larger max gets the factor $e^0 = 1$.
+
+**An example.** One row with four scores, $s = [1, 2, 4, 3]$, arriving as two tiles of two scores each:
+
+<Lesson4 client:visible scene="onlineSoftmax" image={imgfa_02a_online_softmax} alt={"Worked example on one row of four scores split into two tiles. Panel 1, tile 1 = [1, 2]: own max 2, shifted exponentials [0.368, 1], own sum 1.368; keep only m = 2 and l = 1.368. Panel 2, tile 2 = [4, 3]: own max 4, shifted exponentials [1, 0.368], own sum 1.368; the new max is bigger, so tile 1 was shifted by 2 instead of 4. Panel 3, merge: new max 4; tile 1 is multiplied by e^(2-4) = 0.135 and tile 2 by 1, giving [0.050, 0.135, 1, 0.368]; new sum 0.135 × 1.368 + 1.368 = 1.553; dividing gives the weights [0.032, 0.087, 0.644, 0.237], exactly softmax([1, 2, 4, 3])"} />
+
+<div class="fig-caption">
+
+*Two tiles merged with only their max and sum. The result is the exact softmax, not an approximation.*
+
+</div>
+
+1. **Tile 1** $= [1, 2]$. Its max is 2. The shifted exponentials are $e^{1-2} = 0.368$ and $e^{2-2} = 1$, and their sum is $\ell = 1.368$. Keep $m = 2$, $\ell = 1.368$.
+2. **Tile 2** $= [4, 3]$. Its own max is $\tilde m = 4$, its shifted exponentials are $1$ and $0.368$, and its own sum is $\tilde\ell = 1.368$.
+3. **Merge.** The new max is $\max(2, 4) = 4$. Tile 1 was shifted by 2 instead of 4, so its numbers are too big by $e^2$; multiply them by $e^{2-4} = 0.135$. Tile 2 already used 4, so its factor is 1. The new sum is $0.135 \times 1.368 + 1 \times 1.368 = 1.553$.
+
+Dividing the corrected exponentials $[0.050, 0.135, 1, 0.368]$ by 1.553 gives $[0.032, 0.087, 0.644, 0.237]$, exactly the softmax of $[1, 2, 4, 3]$ computed in one go. Tile 1 was handled before anyone knew a bigger score was coming, and two numbers per row were enough to correct it afterwards. This trick is known as **online softmax**; the FlashAttention paper cites [Milakov & Gimelshein (2018)](https://arxiv.org/abs/1805.02867) for it.
+
+The same merge works for any number of tiles: after each tile, $m$ and $\ell$ are the correct max and sum of every score seen so far. So step 1 of the softmax (the max) and step 4 (the sum) no longer need the whole row.
+
+But look at what the example still kept: the exponentials of tile 1, so they could be corrected and divided at the end. For a real row that is $N$ numbers, a row of $P$ again. The next step removes the need to keep them.
+
+<NoteBox kind="recall">
+
+**Recall:** A row's softmax can be built tile by tile. For each row keep a running max $m$ and a running sum $\ell$. When a tile arrives with its own max $\tilde m$ and sum $\tilde\ell$, the new max is the larger one, and each sum is rescaled by $e^{\text{its max} - \text{new max}}$ before adding. The result is exact, and only two numbers per row are carried between tiles.
+
+</NoteBox>
+
+<Checkpoint q={"A row has running state $m = 5$, $\\ell = 2$. A new tile arrives with $\\tilde m = 3$, $\\tilde\\ell = 1.5$. What are the new $m$ and $\\ell$?"}>
+$m = 5$ stays. The old sum keeps the factor 1, and the new one is scaled by $e^{3-5} = 0.135$: $\ell = 2 + 0.135 \times 1.5 \approx 2.20$.
+</Checkpoint>
+
+### Step 2: carry the output, not the weights
+
+Step 1 leaves a question. Once a tile's max and sum have been folded into $m$ and $\ell$, what happens to the tile itself? Its exponentials are not final yet: a bigger max may still come, and every weight still has to be divided by the final $\ell$. If the kernel kept them to fix later, it would have to park them in HBM, which is a full $N \times N$ matrix again, and reload them for every correction. That would save nothing.
+
+The way out: attention does not need the weights. It needs the **output**, and for one row the output is a weighted sum of value vectors:
+
+$$
+o = \sum_j w_j\, v_j
+$$
+
+So while a tile is still in SRAM, the kernel turns it straight into **its share of the output**: its exponentials times its rows of $V$. It adds that share into a **running output** $\tilde o$, then **drops** the tile's scores and exponentials. They are never written to HBM and never loaded again.
+
+What about the corrections? When a bigger max arrives, every old weight needs the same factor $e^{m_{\text{old}} - m_{\text{new}}}$. All the old shares are already added together inside $\tilde o$, and multiplying a sum by a factor multiplies every term in it, so **one multiplication of $\tilde o$ corrects all the old tiles at once**. The update for a new tile is the same shape as the update of $\ell$:
+
+$$
+\tilde o_{\text{new}} = e^{\,m - m_{\text{new}}}\ \tilde o \;+\; e^{\,\tilde m - m_{\text{new}}} \sum_{j \in \text{tile}} e^{\,s_j - \tilde m}\, v_j
+$$
+
+The division by $\ell$ waits until the end of the row: $o = \tilde o / \ell$.
+
+So nothing from a finished tile has to be kept. Between tiles, each row carries only:
+
+| Carried | Size per row | In the running example |
+|---|---|---|
+| running max $m$ | 1 number | 1 |
+| running sum $\ell$ | 1 number | 1 |
+| running output $\tilde o$ | $d$ numbers | 64 |
+
+<NoteBox kind="takeaway">
+
+**Key point: the running state is small enough to sit in SRAM next to the tile.**
+That is **66 numbers per row, instead of a row of $N = 1024$ scores, and it does not grow with $N$.** For a block of 64 query rows it is $64 \times 66 = 4{,}224$ numbers, about 17 KB even in 32-bit, which fits easily in the 192 KB of SRAM. The full row strip it replaces would be $64 \times 1024$ scores, 256 KiB, which does not fit. This answers the second question: the output is built tile by tile, and **$P$ is never stored**.
+
+</NoteBox>
+
+Small also means cheap to move. In the paper's kernel, the running state of a query block is in fact written back to HBM between visits, for a reason that comes from the order of the loops (next step). Even then, what crosses to HBM is $m$, $\ell$ and $O$: $N \times d + 2N$ numbers, never $N \times N$.
+
+<NoteBox kind="recall">
+
+**Recall:** A tile is never kept. While it is in SRAM, its exponentials are multiplied by its rows of $V$ and added into a running output $\tilde o$; then its scores and exponentials are dropped. When a bigger max arrives, one multiplication of $\tilde o$ by $e^{m_{\text{old}} - m_{\text{new}}}$ corrects every earlier tile at once, because they are all inside that sum. Each row carries only $m$, $\ell$ and $\tilde o$ ($d + 2$ numbers), and divides $\tilde o$ by $\ell$ once at the end.
+
+</NoteBox>
+
+The two ideas so far work on one row. The next step puts them into a real kernel: blocks of queries against blocks of keys and values, on the SMs.
+
+<Checkpoint q={"A bigger max arrives in the last tile of a row. The scores of the earlier tiles are gone. Why is the output still exact?"}>
+Every earlier weight needs the same correction factor, and all of them are already added together in $\tilde o$. Multiplying $\tilde o$ once by $e^{m_{\text{old}} - m_{\text{new}}}$ corrects them all.
+</Checkpoint>
+
+### Step 3: the real kernel
+
+Steps 1 and 2 handled one row at a time. A real kernel handles a **block of query rows** against a **block of keys and values** at once, so that the work is matrix multiplies the Tensor Cores can run.
+
+**Cutting into blocks.** $Q$ is cut into blocks of $B_r$ rows, and $K$ and $V$ into blocks of $B_c$ rows. $O$, $m$ and $\ell$ are cut like $Q$, so query block $Q_i$ has its own $O_i$, $m_i$ and $\ell_i$. The paper picks the block sizes from the SRAM size $M$ (counted in numbers):
+
+$$
+B_c = \left\lceil \frac{M}{4d} \right\rceil, \qquad B_r = \min\left(\left\lceil \frac{M}{4d} \right\rceil,\ d\right)
+$$
+
+This keeps each of $K_j$, $V_j$, $Q_i$, $O_i$ and the score tile $S_{ij}$ ($B_r \times B_c$) at about a quarter of SRAM or less. For the running example, 192 KB holds $M = 98{,}304$ 16-bit numbers and $d = 64$, so $B_c = 384$ and $B_r = 64$: each score tile is $64 \times 384$. With $N = 1024$ there are 3 key/value blocks and 16 query blocks, so $3 \times 16 = 48$ tiles per head.
+
+**The loop.** The figure follows one tile, $i = 3$, $j = 2$, through the kernel:
+
+<Lesson4 client:visible scene="kernelLoop" image={imgfa_02c_kernel_loop} alt={"HBM on top holds K, V, Q, O and the vectors m and l, each cut into four row blocks, with K2, V2, Q3, O3, m3 and l3 highlighted. To the right, a 4 by 4 grid shows the order in which the tiles of S are visited: down each column (inner loop over i) and column by column (outer loop over j); tiles 1 to 6 are done and tile 7 (i = 3, j = 2) is current. Below, in the SRAM of one SM: 1, K2 and V2 are loaded once for the whole column; 2, Q3, O3, m3 and l3 are loaded; 3, the score tile S32 = Q3 K2-transpose is computed; 4, its row max, exponentials and row sums; 5, the merge updates m3, l3 and O3; 6, O3, m3 and l3 are written back to HBM and the score tile is dropped; 7, the kernel moves to the next i with the same K2 and V2, and after the last i to the next j"} />
+
+<div class="fig-caption">
+
+*The FlashAttention kernel (the paper's Algorithm 1) at toy size: 4 query blocks and 4 key/value blocks. The tiles of $S$ are visited one by one and never stored.*
+
+</div>
+
+1. **Outer loop, over key/value blocks $j$:** load $K_j$ and $V_j$ into SRAM. They stay there while the inner loop runs over every query block.
+2. **Inner loop, over query blocks $i$:** load $Q_i$ and its running state $O_i$, $m_i$, $\ell_i$ from HBM.
+3. **Scores:** $S_{ij} = Q_i K_j^\top$ on the Tensor Cores, $(B_r \times d)(d \times B_c) = B_r \times B_c$, here $64 \times 384$.
+4. **Tile statistics**, for each of the $B_r$ rows: the tile's max $\tilde m$, its exponentials $\tilde P = \exp(S_{ij} - \tilde m)$, and their sum $\tilde\ell$.
+5. **Merge**, exactly Steps [1](#step-1-softmax-one-tile-at-a-time) and [2](#step-2-carry-the-output-not-the-weights) for all $B_r$ rows at once: the new running max and sum, and the output updated with $\tilde P V_j$, $(B_r \times B_c)(B_c \times d) = B_r \times d$.
+6. **Write back** $O_i$, $m_i$, $\ell_i$ to HBM. Drop $S_{ij}$ and $\tilde P$: they are never written anywhere.
+7. **Next query block**, with the same $K_j$ and $V_j$. After the last query block, move to the next $j$.
+
+**Step 5 in the paper's form.** The paper stores $O_i$ already divided by $\ell_i$, so that the $O_i$ sitting in HBM is always the correct attention output over the keys seen so far. To update it, multiply back by the old $\ell_i$ (which gives the running output $\tilde o$ of Step 2), rescale, add the new tile's share, and divide by the new sum:
+
+$$
+m_i^{\text{new}} = \max(m_i,\ \tilde m), \qquad \ell_i^{\text{new}} = e^{\,m_i - m_i^{\text{new}}}\ \ell_i + e^{\,\tilde m - m_i^{\text{new}}}\ \tilde\ell
+$$
+
+$$
+O_i \leftarrow \text{diag}(\ell_i^{\text{new}})^{-1}\Big(\text{diag}(\ell_i)\ e^{\,m_i - m_i^{\text{new}}}\ O_i \;+\; e^{\,\tilde m - m_i^{\text{new}}}\ \tilde P\, V_j\Big)
+$$
+
+$\text{diag}(\ell_i)$ only means "multiply each row by its own $\ell$": every query row has its own max and sum.
+
+**Why the running state goes back to HBM.** The outer loop is over keys and values, so before query block $i$ sees $K_{j+1}$, the kernel has to work through all the other query blocks with $K_j$. Their running states cannot all stay in one SM's SRAM, so each $O_i$, $m_i$, $\ell_i$ is written back after its tile and read again for the next $j$. This is the price of this loop order: $K$ and $V$ are read from HBM **once**, while $Q$, $O$, $m$ and $\ell$ are read (and $O$, $m$, $\ell$ written) **once per key/value block**, 3 times in the running example. All of these are $N \times d$ or $N$ in size, never $N \times N$.
+
+<Checkpoint q={"Which of $K_j$, $V_j$, $Q_i$, $O_i$ and $S_{ij}$ are written to HBM by the kernel, and which are only read or dropped?"}>
+Only $O_i$ is written back (with $m_i$ and $\ell_i$). $K_j$, $V_j$ and $Q_i$ are only read. The score tile $S_{ij}$ is made in SRAM and dropped.
+</Checkpoint>
+
+### This is FlashAttention
+
+Put the three steps together and you have the FlashAttention forward pass: **one kernel** that computes attention tile by tile, with the softmax done by running max and sum ([Step 1](#step-1-softmax-one-tile-at-a-time)) and the output carried along instead of the weights ([Step 2](#step-2-carry-the-output-not-the-weights)). Scaling by $1/\sqrt d$, masking and dropout are applied to each tile inside the same kernel, so they add no extra passes either.
+
+It computes **exactly** standard attention, not an approximation. The paper's Theorem 1: it "returns $O = \text{softmax}(QK^\top)V$ with $O(N^2 d)$ FLOPs and requires $O(N)$ additional memory beyond inputs and output." The arithmetic is the same order as before, since every score is still computed once. The extra memory is just $m$ and $\ell$, two numbers per query row, instead of the $N \times N$ matrices $S$ and $P$.
+
+<NoteBox kind="recall">
+
+**Recall:** The FlashAttention kernel cuts $Q$ into blocks of $B_r$ rows and $K$, $V$ into blocks of $B_c$ rows, sized to fit SRAM ($64$ and $384$ in the running example). The outer loop loads each $K_j$, $V_j$ once; the inner loop loads each $Q_i$ with its $O_i$, $m_i$, $\ell_i$, computes the score tile, merges it in, writes $O_i$, $m_i$, $\ell_i$ back and drops the tile. No $N \times N$ matrix ever reaches HBM, the result is exact, and the only extra memory is $O(N)$ for $m$ and $\ell$.
+
+</NoteBox>
+
+Two of the three questions are answered. The third is training: the backward pass needs $P$, and $P$ was never stored.
+
+### Step 4: the backward pass without a stored P
+
+**What the backward pass computes.** In training, after the forward pass, the gradient of the loss with respect to the attention output arrives from the layer above: $dO$, an $N \times d$ matrix. Attention has to turn it into the gradients of its inputs, $dQ$, $dK$ and $dV$. The formulas, in the form the paper uses (Appendix B.2), with the shapes for one head:
+
+$$
+dV = P^\top dO \qquad (N \times N)^\top (N \times d) = N \times d
+$$
+
+$$
+dP = dO\, V^\top \qquad (N \times d)(d \times N) = N \times N
+$$
+
+$$
+dS_{ij} = P_{ij}\,(dP_{ij} - D_i), \qquad D_i = \sum_j P_{ij}\, dP_{ij}
+$$
+
+$$
+dQ = dS\, K, \qquad dK = dS^\top Q \qquad \text{(each also scaled by } 1/\sqrt d\text{)}
+$$
+
+$P$ appears in the first and third lines, so every tile of the backward pass needs the matching tile of $P$. Standard attention simply reads the stored $P$ back from HBM, and makes two more $N \times N$ matrices, $dP$ and $dS$, on the way. FlashAttention never stored $P$, and has to solve two problems.
+
+**Problem 1: where does a tile of $P$ come from? Recompute it.** From the forward pass FlashAttention keeps only the output $O$ and, for every query row, the **final** max $m$ and the **final** sum $\ell$. During the forward pass those were running values; at the end they are the true max and sum of the whole row. So any tile of $P$ can be rebuilt exactly from $Q$ and $K$:
+
+$$
+S_{ij} = Q_i K_j^\top, \qquad P_{ij} = \exp(S_{ij} - m_i)\, /\, \ell_i
+$$
+
+What this saves: standard attention keeps $P$ for the backward pass, 2 GiB per layer of the running example. FlashAttention keeps $m$ and $\ell$, two numbers per query row, which is 8 MiB per layer even in 32-bit: 256 times less. ($O$ is the layer's output, which is kept for the next layer anyway.)
+
+**Problem 2: $D_i$ is a sum over a whole row.** $D_i = \sum_j P_{ij}\, dP_{ij}$ runs over all $N$ keys, the same kind of whole-row dependency that blocked the forward pass. It disappears with one substitution. Since $dP = dO\,V^\top$, each entry is $dP_{ij} = do_i \cdot v_j$, and the sum regroups:
+
+$$
+D_i = \sum_j P_{ij}\,(do_i \cdot v_j) = do_i \cdot \Big(\sum_j P_{ij}\, v_j\Big) = do_i \cdot o_i
+$$
+
+The bracket is just row $i$ of the output, $o_i$. So $D_i$ is a dot product of two vectors of length $d$, taken from $dO$ and $O$, both $N \times d$. No row of $P$ is needed.
+
+$dK_j$ and $dV_j$ belong to the key block of the outer loop, so they collect their sums in SRAM and leave once. $dQ_i$ belongs to the query block, which changes at every inner step, so like $O_i$ in the forward pass it goes back to HBM after each tile.
+
+**Dropout.** In training, [dropout](/foundations/regularization/dropout/) zeroes random entries of $P$, and the backward pass must use exactly the same random mask. Storing the mask would be another $N \times N$ matrix (1 GiB per layer of the running example, even at one byte per entry). Instead, the paper saves the **state of the random number generator** from the forward pass and regenerates the same mask, tile by tile, in the backward pass.
+
+**The cost: more arithmetic.** Recomputing $S$ means $QK^\top$ is computed a second time, so the backward pass does more FLOPs than the standard one. It is still faster, because attention is memory-bound and the recomputation replaces reading $N \times N$ matrices from HBM. In the paper's words: "even with more FLOPs, our recomputation speeds up the backward pass due to reduced HBM accesses."
+
+<NoteBox kind="recall">
+
+**Recall:** The backward pass needs $P$, and FlashAttention recomputes it tile by tile instead of storing it: from the forward pass it keeps only $O$ and each row's final max $m$ and sum $\ell$, so $P_{ij} = \exp(Q_i K_j^\top - m_i)/\ell_i$ is exact. The softmax gradient's row sum $D_i$ becomes $do_i \cdot o_i$, a dot product of length $d$. The loop is the same as the forward pass, $P$, $dP$ and $dS$ exist only as tiles in SRAM, and dropout's mask is regenerated from a saved random state. This costs extra FLOPs but saves far more HBM traffic.
+
+</NoteBox>
+
+That answers the third question, and completes FlashAttention: forward and backward, exact, with no $N \times N$ matrix in HBM.
+
+<Checkpoint q={"What must the forward pass keep so that the backward pass can rebuild any tile of $P$?"}>
+The final max $m$ and final sum $\ell$ of every query row. With $Q$ and $K$, $P_{ij} = \exp(Q_iK_j^\top - m_i)/\ell_i$ is exact.
+</Checkpoint>
+
+## 8. Limits, and block-sparse FlashAttention
+
+FlashAttention removes the $N \times N$ traffic, but it does not change everything. Its limits, the first one from the algorithm itself and the other three from the paper's own Section 5:
+
+1. **The arithmetic is still quadratic.** Every score is still computed, so the work is $O(N^2 d)$, and the backward pass adds the recomputation on top. FlashAttention makes each operation cheaper to feed, not fewer. Approximate methods that skip most scores grow more slowly: in the paper's benchmark their runtimes "begin to cross over with FlashAttention at sequences between 512 and 1024", and beyond that some of them are faster (at the cost of not being exact).
+2. **One hand-written kernel per variant.** Every change to attention (a new mask, a new score function) needs a new CUDA kernel, written in "a considerably lower-level language" with "significant engineering effort", and it "may also not be transferrable across GPU architectures."
+3. **One GPU only.** The IO analysis covers moving data between HBM and SRAM on one GPU. Splitting attention across several GPUs adds transfers between GPUs, which the paper leaves open.
+4. **Only attention.** Attention is the most memory-hungry part of a Transformer, but "every layer in a deep network touches GPU HBM". The other layers are left as they were.
+
+### Block-sparse FlashAttention
+
+The first limit has a partial answer in the paper itself. If some score tiles are not needed, the kernel can skip them entirely:
+
+<Lesson4 client:visible scene="blockSparse" image={imgfa_04_block_sparse} alt={"Two 4 by 4 grids of score tiles. Left, FlashAttention visits all 16 tiles. Right, block-sparse FlashAttention visits only the 10 tiles a block mask keeps, along a band around the diagonal, and skips the other 6: they are never loaded and never computed. Text on the right: 1, a block mask fixed before training says which tiles to keep; 2, the loop is Algorithm 1 but skipped tiles are never loaded or computed; 3, traffic and arithmetic both shrink by the fraction s of kept tiles, and the result is approximate"} />
+
+<div class="fig-caption">
+
+*Block-sparse FlashAttention: the same loop, with the masked tiles left out. The mask here is illustrative.*
+
+</div>
+
+1. **A block mask.** Before training, a mask with one entry per tile says which tiles of $S$ to keep. Scores in a dropped tile are treated as $-\infty$, so their weights are 0.
+2. **The same loop, minus the dropped tiles.** The algorithm "is identical to Algorithm 1, except we skip zero blocks": a dropped tile is never loaded and never computed.
+3. **Less work, by the fraction kept.** If $s$ is the fraction of tiles kept, the HBM accesses become $\Theta(Nd + N^2 d^2 s / M)$ (the paper's Proposition 4): the big term is multiplied by $s$, and so is the arithmetic.
+
+This is no longer exact attention. Each query sees only the keys in its kept tiles, so it is an approximation, like the [sparse attention](/transformers/long-context-attention/sparse-attention/) methods it competes with. In the paper it is 2 to 4 times faster than FlashAttention, 2.8 times faster than standard attention on the long-range arena benchmark "while performing on par with standard attention", and it gave the first Transformer to beat chance on Path-256, a task with sequences of 64K (63.1% accuracy).
+
+<NoteBox kind="recall">
+
+**Recall:** FlashAttention still does $O(N^2 d)$ arithmetic, so approximate methods overtake it in speed beyond about 512 to 1,024 tokens. It needs a hand-written CUDA kernel for every attention variant, its analysis covers one GPU, and it speeds up attention only. Block-sparse FlashAttention skips the tiles a fixed block mask drops, cutting traffic and arithmetic by the fraction kept, $\Theta(Nd + N^2 d^2 s / M)$, at the cost of being approximate.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** FlashAttention is exact attention made IO-aware. It never writes the $N \times N$ matrices to HBM: online softmax and a carried output let one kernel process the score matrix tile by tile in SRAM, and the backward pass recomputes $P$ from $m$ and $\ell$ instead of storing it. The arithmetic stays $O(N^2 d)$, HBM accesses fall from $\Theta(Nd + N^2)$ to $\Theta(N^2 d^2 / M)$, and the extra memory falls from $O(N^2)$ to $O(N)$.
+
+</NoteBox>
+
+<Checkpoint q={"Does FlashAttention make very long sequences cheap?"}>
+It makes the memory linear, but not the work. Every score is still computed, so the arithmetic is still $O(N^2 d)$. Block-sparse FlashAttention cuts it by skipping tiles, but is no longer exact.
+</Checkpoint>
+
+## Later versions: FlashAttention-2 and FlashAttention-3
+
+*Standalone section, kept apart from the lesson above until we decide where it goes.*
+
+FlashAttention-1 fixed the memory traffic. Once the $N \times N$ matrices stopped going to HBM, a new question appeared: **are the Tensor Cores actually busy?** They were not. Both later versions keep FlashAttention-1's idea unchanged (tiles, online softmax, recomputation in the backward pass, exact result, $O(N)$ extra memory) and work on keeping the arithmetic units busy.
+
+Three GPU terms are needed here. A **warp** is a group of 32 threads that run the same instruction together. A **thread block** is a group of warps (usually 4 or 8) that runs on one SM and shares that SM's SRAM. A **warp group** is 4 warps.
+
+### FlashAttention-2 (Dao, 2023): better use of the A100
+
+**The problem it found.** FlashAttention-1's forward pass reaches only 30–50% of the A100's peak FLOP rate, and the backward pass 25–35%, while a well-tuned matrix multiply reaches 80–90%. The paper traces this to how the work is split between thread blocks and between warps.
+
+<Lesson4 client:visible scene="partition" image={imgfa_05_fa2_partition} alt={"Left: FlashAttention-1, a 4 by 4 grid of score tiles numbered 1 to 16 column by column, all done by one thread block. Middle: FlashAttention-2, the same grid where each row of tiles has its own color and its own thread block, running on different SMs at the same time, each going left to right. Right: what changes: 1, loops swapped, so a block keeps Q_i and its O_i, m_i, l_i in SRAM for the whole row and writes O_i once; 2, rows are independent, so they run in parallel; 3, divide by l once at the end"} />
+
+<div class="fig-caption">
+
+*FlashAttention-2 changes who does which tiles, and in what order. The math per tile is the same.*
+
+</div>
+
+1. **Swap the loops.** The outer loop is now over **query blocks** and the inner loop over key/value blocks. A thread block loads $Q_i$ once, keeps $O_i$, $m_i$ and $\ell_i$ in SRAM while it sweeps across all of $K$ and $V$, and writes $O_i$ to HBM once at the end. This removes the write-back of the running state that [Step 3](#step-3-the-real-kernel) explained: what Step 2's "Key point" box described (the state of a query block sitting in SRAM next to the tile) is exactly what FlashAttention-2 does.
+2. **Fewer non-matmul operations.** On the A100, matrix multiplies on the Tensor Cores run at 312 TFLOPS, but other arithmetic only at 19.5 TFLOPS, so "each non-matmul FLOP is 16× more expensive than a matmul FLOP." FlashAttention-2 therefore keeps the un-divided running output (the $\tilde o$ of Step 2) and divides by $\ell$ **once at the end**, instead of dividing and multiplying back at every tile as FlashAttention-1's update rule does. For the backward pass it saves one number per row, the **logsumexp** $L = m + \log \ell$, instead of both $m$ and $\ell$, since $\exp(S_{ij} - L_i) = \exp(S_{ij} - m_i)/\ell_i$. (For the example row, $L = 4 + \ln 1.553 = 4.440$, and $e^{2 - 4.440} = 0.087$, the same weight as before.)
+3. **Parallelize over the sequence too.** FlashAttention-1 uses one thread block per (sequence, head) pair. That is fine for the running example ($64 \times 16 = 1{,}024$ blocks for 108 SMs), but for long sequences the batch is small: one 16K-token sequence with 16 heads gives only 16 blocks, so 92 of the 108 SMs sit idle. With the loops swapped, each query block is independent, so FlashAttention-2 gives each one its own thread block: $16 \times 128 = 2{,}048$ blocks for the same input (with $B_r = 128$). The backward pass is split over key/value blocks instead, with the partial sums of $dQ$ added together through atomic adds in HBM.
+4. **Split the work between warps differently.** Inside a thread block, FlashAttention-1 gives each warp a slice of $K$ and $V$; each warp then holds only part of every output row, so the warps must write partial results to SRAM, wait for each other, and add them up. FlashAttention-2 gives each warp a slice of $Q$ instead: each warp computes its own output rows completely, with no communication between warps.
+5. **Skip tiles a causal mask removes.** With a [causal mask](/transformers/attention/scaled-dot-product-attention/#7-masking-a-preview) (each token sees only earlier ones), tiles that lie entirely above the diagonal are skipped, about half of them for long sequences, giving a 1.7–1.8× speedup over no mask. Only tiles on the diagonal need the mask applied.
+
+**Results.** About 2× faster than FlashAttention-1 (1.7–3.0× in the benchmarks), up to 73% of the A100's peak in the forward pass (230 TFLOPs/s) and up to 63% in the backward pass. Training GPT-style models end to end: up to 225 TFLOPs/s per A100, 72% model FLOPs utilization, and 1.3× faster than with FlashAttention-1.
+
+<NoteBox kind="recall">
+
+**Recall:** FlashAttention-2 keeps the algorithm and changes the work split. Outer loop over query blocks, so the running state stays in SRAM and $O_i$ is written once. Divide by $\ell$ only at the end and save only the logsumexp $L = m + \log\ell$, because non-matmul FLOPs cost 16× more on an A100. One thread block per query block, so long sequences with small batches still fill all SMs. Warps split $Q$, not $K$ and $V$, so they need no communication. About 2× faster than FlashAttention-1, up to 73% of peak.
+
+</NoteBox>
+
+### FlashAttention-3 (Shah, Bikshandi, Zhang, Thakkar, Ramani & Dao, 2024): using the H100
+
+**The problem it found.** On the newer H100 GPU, FlashAttention-2 reaches only about 35% of peak, against 80–90% for matrix multiplies. The H100 has hardware that FlashAttention-2's design does not use:
+
+- a **copy unit (TMA)** that moves tiles between HBM and SRAM by itself, while the threads do other work;
+- **asynchronous Tensor Cores**: a warp can start a matrix multiply and keep working while it runs;
+- **8-bit numbers ([FP8](/foundations/numerics/fp8/))**, which the Tensor Cores multiply at twice the 16-bit rate.
+
+Making use of these is hard because the steps of attention depend on each other: the softmax needs the result of $QK^\top$, and the second multiply needs the softmax's result. FlashAttention-3 has three ideas:
+
+1. **Producer and consumer warps.** Some warps only load: they ask the copy unit to bring the next $K_j$, $V_j$ tiles into a ring of buffers in SRAM. The other warps only compute on tiles that have already arrived. Loading the next tile now happens **at the same time** as computing on the current one. The H100 also lets the kernel move registers from the loading warps (which need few) to the computing warps.
+2. **Hide the softmax behind the matrix multiplies.** On the H100, matrix multiplies run at 989 TFLOPS, but the exponential runs on a separate, much slower unit at 3.9 TFLOPS, about 256 times slower. For $d = 128$ there are 512 matmul FLOPs per score but only one exponential, so the exponentials alone can take about half as long as all the matrix multiplies. While the softmax runs, the Tensor Cores would wait. Two fixes:
+
+   <Lesson4 client:visible scene="pingpong" image={imgfa_06_fa3_pingpong} alt={"Two timelines. A: one group of warps alternates matmul and softmax, and the Tensor Cores are idle during every softmax. B: ping-pong: two warp groups offset by one step, so while group 1 does its softmax, group 2 uses the Tensor Cores, and the other way round; the Tensor Cores are always busy"} />
+
+   <div class="fig-caption">
+
+   *Ping-pong scheduling, idealized: the paper notes that in practice the schedule "is not as clean as depicted".*
+
+   </div>
+
+   - **Ping-pong between two warp groups:** while warp group 1 does its softmax, warp group 2 uses the Tensor Cores, then they swap. This took one benchmark from 570 to 620–640 TFLOPs/s.
+   - **Overlap inside one warp group:** start the multiply $\tilde P V_j$ for tile $j$, and without waiting for it, compute the softmax of the next tile $j + 1$. This costs extra registers to hold the next score tile.
+
+   Together with the producer/consumer split, these took the same benchmark from 570 to 661 TFLOPs/s.
+3. **FP8, with care for accuracy.** FP8 doubles the multiply speed, but with only 3 mantissa bits it is coarse, and large models have **outliers**: a few values far larger than the rest. With one scale factor per tensor, an outlier forces a large scale and the small values lose precision. Two fixes:
+   - **Block quantization:** one scale per $B_r \times d$ or $B_c \times d$ block instead of one per tensor. The kernel works in blocks anyway, so this costs nothing.
+   - **Incoherent processing:** multiply $Q$ and $K$ by the same random orthogonal matrix $M$ before rounding to FP8. Since $MM^\top = I$, $(QM)(KM)^\top = QK^\top$: the scores do not change. But each entry of $QM$ is a random mix of all entries in its row of $Q$, so an outlier is spread across all $d$ entries. (In a small illustration with one outlier channel 50 times larger than the rest, the largest value of $Q$ was 27.5 times its typical size; after the rotation, 3.0 times.) $M$ is built from a Hadamard matrix and random signs, so the multiply costs $O(d \log d)$, and it can be fused into the [rotary embedding](/transformers/position/rope/) step before attention.
+
+   These two reduce the FP8 error 2.6 times compared with standard per-tensor FP8.
+
+**Results.** On the H100 in 16-bit: 1.5–2.0× faster than FlashAttention-2 in the forward pass and 1.5–1.75× in the backward pass, up to 740 TFLOPs/s (75% of peak). In FP8: close to 1.2 PFLOPs/s. The 16-bit version has the same numerical error as FlashAttention-2. The paper's stated limits: the work targets Hopper GPUs, inference is not yet optimized, and the effect of FP8 attention on large-scale training is not yet understood.
+
+<NoteBox kind="recall">
+
+**Recall:** FlashAttention-3 targets the H100's asynchronous hardware. Producer warps load tiles through the copy unit while consumer warps compute. The slow exponentials are hidden behind matrix multiplies, by ping-pong between two warp groups and by overlapping the softmax of the next tile with the multiply of the current one. FP8 doubles the multiply speed, and block quantization plus a random orthogonal rotation of $Q$ and $K$ cut its error 2.6×. 1.5–2× faster than FlashAttention-2, up to 75% of peak.
+
+</NoteBox>
+
+### The three versions side by side
+
+| | FlashAttention-1 (2022) | FlashAttention-2 (2023) | FlashAttention-3 (2024) |
+|---|---|---|---|
+| Problem attacked | HBM traffic of $S$ and $P$ | idle SMs and warps, non-matmul work | idle Tensor Cores on the H100 |
+| Core idea | tiling, online softmax, recomputation | swap loops, parallelize over the sequence, split $Q$ across warps | overlap loading, softmax and multiplies; FP8 |
+| Loop order | outer over $K$, $V$ | outer over $Q$ | outer over $Q$ |
+| Saved for backward | $O$, $m$, $\ell$ | $O$, $L = m + \log \ell$ | $O$, $L$ |
+| Exact | yes | yes | yes (FP8 version rounds its inputs to 8 bits) |
+| GPU, share of peak | A100, 25–50% | A100, up to 73% | H100, up to 75% (FP16) |
+
+<Checkpoint q={"One long sequence with few heads runs on a GPU with 108 SMs. Why does FlashAttention-2 help here even more than usual?"}>
+FlashAttention-1 makes one thread block per head, so most SMs sit idle. FlashAttention-2 gives each query block its own thread block, which fills the SMs.
+</Checkpoint>
+
+## Sources
+
+- Dao, Fu, Ermon, Rudra & Ré (2022), *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*, NeurIPS 2022. Section 2.1: GPU memory hierarchy (HBM and on-chip SRAM, SRAM bandwidth estimate), execution model of a kernel, compute-bound vs memory-bound, kernel fusion and why training limits it; the term IO-awareness is from the title and Section 1. Section 2.2 and Algorithm 0: the standard implementation and its $O(N^2)$ memory. Fig. 2: the GPT-2 medium benchmark shape used as the running example,. Theorem 2: $\Theta(Nd + N^2)$ HBM accesses for standard attention against $\Theta(N^2 d^2 / M)$ for FlashAttention. Section 3.3, Proposition 4 and Algorithm 5: block-sparse FlashAttention; Section 4 (long-range arena, Path-256) and Fig. 3 (crossover with approximate attention between 512 and 1024 tokens). Section 5: limitations (a CUDA kernel per variant, single GPU, IO-awareness beyond attention). Section 3.1: softmax decomposition with the statistics $m$ and $\ell$ (tiling), Algorithm 1 (block sizes, loop order, update rule) and Theorem 1; Appendix B.3, Algorithm 2: scaling, masking and dropout inside the kernel. Appendix B.2 and B.4, Algorithm 4: backward pass, the identity $D_i = do_i \cdot o_i$, saving the random generator state for dropout; Section 3.1 on recomputation. https://arxiv.org/abs/2205.14135
+- Dao (2023), *FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning*, arXiv 2307.08691. Abstract and Section 1: 25–40% of peak and the three changes; Section 3.1: un-scaled output, logsumexp, causal-mask block skipping; Section 3.2: parallelism over sequence length, loop swap (credited to the Triton implementation by Phil Tillet), atomic adds for $dQ$; Section 3.3: split-K vs split-Q across warps; Section 4: benchmarks and end-to-end results.
+- Shah, Bikshandi, Zhang, Thakkar, Ramani & Dao (2024), *FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision*, arXiv 2407.08608. Section 1: 35% utilization of FlashAttention-2 on H100 and the three ideas; Section 2.2: TMA, asynchronous WGMMA, warp groups, FP8; Section 3.1: warp specialization and ping-pong scheduling (989 vs 3.9 TFLOPS); Section 3.2: two-stage GEMM-softmax pipelining; Section 3.3: block quantization and incoherent processing; Section 4: benchmarks, ablation (570 to 661 TFLOPs/s), 2.6× lower FP8 error; Section 5: limitations.
+- Milakov & Gimelshein (2018), *Online normalizer calculation for softmax*. Cited by the FlashAttention paper (Section 3.1) for the softmax decomposition. https://arxiv.org/abs/1805.02867
+- NVIDIA (2020), *NVIDIA A100 Tensor Core GPU datasheet*: HBM size and bandwidth, Tensor Core throughput, PCIe and NVLink bandwidth. https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf
+- NVIDIA (2020), *NVIDIA A100 Tensor Core GPU Architecture* whitepaper, and the blog post *NVIDIA Ampere Architecture In-Depth*: 108 SMs, 64 FP32 CUDA cores and 4 Tensor Cores per SM, 256 KB register file, 192 KB combined L1/shared memory (up to 164 KB shared), 40 MB L2, L2 read bandwidth 5,120 bytes/clock, 1,410 MHz boost clock. https://developer.nvidia.com/blog/nvidia-ampere-architecture-in-depth/

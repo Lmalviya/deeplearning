@@ -1,0 +1,12 @@
+---
+/** One question from the note's own Interview Q&A: <QA q="Q: Why …?">answer</QA> */
+interface Props {
+	q: string;
+}
+const { q } = Astro.props;
+---
+
+<details class="qa-card" data-qr-keep>
+	<summary>{q}</summary>
+	<div class="qa-body"><slot /></div>
+</details>
