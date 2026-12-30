@@ -4,7 +4,7 @@ description: A long-document encoder built from three sparse pieces — sliding 
 tags: [transformers, attention, long-context, encoders]
 level: intermediate
 prerequisites: [transformers/long-context-attention/sparse-attention, nlp/encoder-models/bert]
-related: [transformers/long-context-attention/sliding-window-attention, transformers/long-context-attention/linformer, transformers/position/learned-pe]
+related: [transformers/long-context-attention/sliding-window-attention, transformers/long-context-attention/linformer, transformers/position/positional-encoding]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -74,7 +74,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## The problem
 
-[BERT](/nlp/encoder-models/bert/)-style encoders read 512 tokens. Long documents (legal contracts, papers, books) need thousands, but full bidirectional attention is $O(N^2)$ and the 512-row [position table](/transformers/position/learned-pe/) ends there. Splitting the document into chunks loses cross-chunk context.
+[BERT](/nlp/encoder-models/bert/)-style encoders read 512 tokens. Long documents (legal contracts, papers, books) need thousands, but full bidirectional attention is $O(N^2)$ and the 512-row [position table](/transformers/position/positional-encoding/) ends there. Splitting the document into chunks loses cross-chunk context.
 
 ## The key idea
 

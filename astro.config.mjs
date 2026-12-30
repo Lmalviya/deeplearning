@@ -56,6 +56,10 @@ export default defineConfig({
 		'/fine-tuning/sft/exposure-bias-and-repetition/': '/post-training/failure-modes/exposure-bias-and-repetition/',
 		'/fine-tuning/failure-modes/exposure-bias-and-repetition/': '/post-training/failure-modes/exposure-bias-and-repetition/',
 		'/fine-tuning/foundations/full-fine-tuning/': '/fine-tuning/peft/peft-overview/',
+		'/transformers/position/sinusoidal-pe/': '/transformers/position/positional-encoding/',
+		'/transformers/position/learned-pe/': '/transformers/position/positional-encoding/',
+		'/transformers/position/alibi/': '/transformers/position/relative-position-and-alibi/',
+		'/transformers/position/relative-position-bias/': '/transformers/position/relative-position-and-alibi/',
 	},
 	markdown: {
 		processor: unified({

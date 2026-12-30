@@ -1,210 +1,703 @@
 ---
-title: Why Positional Encoding
-description: Self-attention has no notion of order. Why that is, the two places position can be injected (absolute vs relative), what a good encoding needs, and how the methods evolved from sinusoids to RoPE.
-tags: [transformers, positional-encoding]
-level: intermediate
-prerequisites: [transformers/attention/scaled-dot-product-attention]
-related: [transformers/position/sinusoidal-pe, transformers/position/learned-pe, transformers/position/relative-position-bias, transformers/position/alibi, transformers/position/rope, transformers/position/rope-extensions]
-created: 2026-12-02
-last_reviewed: 2026-12-02
-review_interval_days: 14
+title: 'Position: Why the Transformer Needs It, and How Adding It Works'
+format: learn
+concept_links: false
 sidebar:
   order: 1
-tldr:
-  - "Self-attention is **permutation-equivariant**: shuffle the input tokens and the outputs shuffle the same way. Without position information, 'dog bites man' and 'man bites dog' are the same bag of tokens."
-  - "**Absolute** methods add a position vector to each token embedding once, at the input (sinusoidal, learned). **Relative** methods inject distance $i-j$ into every attention layer's scores (Shaw/T5 bias, ALiBi, RoPE)."
-  - "A good encoding is unique per position, smooth, exposes relative distance, works beyond the training length, and fits efficient kernels; no method wins on all."
-  - "Evolution: sinusoidal (2017) → learned (BERT/GPT-2) → relative bias (Shaw, T5) → ALiBi → **RoPE** (today's default) → RoPE context extension."
-  - "Causal decoders are not fully order-blind even without any encoding (NoPE): the causal mask breaks the symmetry."
-key_formulas:
-  - label: Permutation equivariance (no mask, no PE)
-    tex: '\mathrm{Attn}(PX)=P\,\mathrm{Attn}(X)'
-  - label: Absolute injection
-    tex: 'x_t=E[\text{token}_t]+p_t'
-  - label: Relative injection
-    tex: '\mathrm{score}(i,j)=\frac{q_i\cdot k_j}{\sqrt{d_k}}+b(i-j)'
-quick_gotchas:
-  - "Equivariant is not invariant; per-token outputs move with their tokens."
-  - "Absolute PE is added once at the bottom; relative PE acts in every layer."
-coverage:
-  covered: [definition, motivation, math, tradeoffs, interview]
-  added: [visual, code, failure-modes]
-  thin: [cost, production]
-sources:
-  - re/Attention_and_Position/positional_encodings/Lesson_1.md (all)
-  - re/Attention_and_Position/positional_encodings/README.md § Evolution timeline, § Comparison table
-  - llm_basic/04_positional_embedding.ipynb § intro
-references:
-  - title: Vaswani et al. (2017). Attention Is All You Need, §3.5
-    url: https://arxiv.org/abs/1706.03762
-  - title: Haviv et al. (2022). Transformer Language Models without Positional Encodings Still Learn Positional Information
-    url: https://arxiv.org/abs/2203.16634
-  - title: Kazemnejad et al. (2023). The Impact of Positional Encoding on Length Generalization in Transformers (NoPE)
-    url: https://arxiv.org/abs/2305.19466
-  - title: Dufter, Schmitt & Schütze (2022). Position Information in Transformers — An Overview
-    url: https://arxiv.org/abs/2102.11090
+  label: 'Position: Why It Is Needed'
+level: intermediate
+prerequisites: [transformers/attention/scaled-dot-product-attention, transformers/attention/multi-head-attention]
+related: [transformers/position/relative-position-and-alibi, transformers/position/rope, transformers/position/rope-extensions]
+created: 2026-12-30
+last_reviewed: 2026-12-30
 practice:
   recall:
-    - q: Why does a Transformer need positional encoding?
-      a: "Self-attention scores depend only on the content of the vectors, so permuting the input just permutes the outputs (Attn(PX) = P·Attn(X)). Without position information the model sees a bag of tokens and cannot tell 'dog bites man' from 'man bites dog'."
-    - q: Where can position be injected?
-      a: "Absolute: add a position vector to each token embedding before the first layer (sinusoidal, learned). Relative: modify the attention scores inside every layer with a function of i − j (Shaw/T5 bias, ALiBi), or rotate Q and K by position (RoPE)."
-    - q: List the properties a good positional encoding should have.
-      a: "Unique per position; smooth (nearby positions similar); relative distance easy to read; works beyond the training length; few or no extra parameters; compatible with efficient attention kernels and the KV cache."
+    - q: 'Why does a Transformer need position information at all?'
+      type: why
+      level: 1
+      a: |
+        Attention compares all tokens at once, and a score uses only the two vectors. Where a token sits never enters.
+
+        So the same word at two places gets the same output, and shuffled words keep their outputs. The model would read a **bag of words**.
+    - q: 'How does the sinusoidal code work, and why does it need both fast and slow pairs?'
+      type: concept
+      level: 2
+      a: |
+        **The code.** Each pair of numbers is $(\sin \omega_i t, \cos \omega_i t)$. The speeds $\omega_i = 1/10000^{2i/d}$ fall from pair to pair.
+
+        **Fast pairs** tell neighbours apart, but they soon come full circle. **Slow pairs** tell far positions apart, but they barely move in one step.
+    - q: '"The dot product of two sinusoidal codes depends only on the gap, so the attention score does too." What is wrong with this?'
+      type: trap
+      level: 3
+      a: |
+        The first half is right, the second is not. The code is **added to the word** before $W_Q$ and $W_K$.
+
+        The score then has four parts. Two of them multiply a word by the **other token''s absolute position**, so they change when the phrase moves.
+
+        The part with both positions passes through $W_Q W_K^\top$, and it stays relative only if that matrix just turns each pair.
+    - q: 'If position is added to the word vector, how can the model still tell the two apart?'
+      type: why
+      level: 2
+      a: |
+        A sum hides its parts only when they share directions. With hundreds of dimensions, two directions are almost always nearly perpendicular.
+
+        So word and position can use different directions, and a learned matrix such as $W_Q$ can read one and drop the other.
   grill:
-    - q: Why not just feed the integer position index as a feature?
-      a: "A single unbounded scalar has a huge, growing scale (position 4,000 dwarfs the embedding), carries no multi-scale structure, and gives no easy way to read relative distance or to handle unseen positions. Encodings map positions into bounded, multi-frequency vectors or into the attention computation instead."
-    - q: Is it true that a Transformer without positional encoding is useless?
-      a: "For a bidirectional encoder, almost: it sees a bag of tokens. For a causal decoder, no. The causal mask breaks the symmetry (token t averages over exactly t tokens), and decoder LMs trained without any PE (NoPE) learn positional information and reach competitive perplexity (Haviv et al. 2022; Kazemnejad et al. 2023)."
-    - q: Why do relative methods tend to generalise better than absolute ones?
-      a: "Language relations mostly depend on distance, not absolute index. Relative methods present i − j directly in every layer, so 'one token to the left' looks the same at position 10 and at position 10,000; absolute methods make the model infer distance from two position vectors and give no signal for unseen positions."
+    - q: 'With $d_{\text{model}} = 512$, how many different speeds does the sinusoidal code have, and how much slower is each one than the one before?'
+      type: calculate
+      level: 2
+      a: |
+        **Speeds:** one per pair, so $512/2 = 256$.
+
+        **Step:** neighbouring speeds differ by the factor $10000^{2/512} \approx 1.037$, so each is about 3.7% slower.
+    - q: 'A GPT-2-style model with learned positions was trained on 1,024 tokens. The product now needs 2,048. What happens, and what would change with sinusoids?'
+      type: scenario
+      level: 2
+      a: |
+        **Learned table:** there is no row for the later positions, so the input cannot be built. New rows start random and need training on texts that reach them.
+
+        **Sinusoids:** the formula gives a code for every position, but the model never learned to read the later ones. It still fails soon after the training length.
+    - q: 'A teammate encodes position as $t/N$, with $N$ the current length. Training looks fine, but generation with a KV cache goes wrong. Why?'
+      type: scenario
+      level: 2
+      a: |
+        Every new token makes $N$ bigger, so the code of **every earlier token** changes.
+
+        The cached keys were made with the old codes, so they are stale. A code must depend only on the position, not on the length.
   runit:
-    - prompt: "Run single-head self-attention on 5 random tokens, then on the same tokens permuted. Is output(PX) equal to P·output(X)? Answer 1 for yes, 0 for no, for the bidirectional case."
+    - prompt: 'With $d = 4$ (speeds 1 and 0.01), what is the dot product of the codes of positions 1,000 and 1,001?'
       code: |
         import numpy as np
-        rng = np.random.default_rng(0); n, d = 5, 8
-        X = rng.normal(size=(n, d))
-        Wq, Wk, Wv = (rng.normal(size=(d, d)) / np.sqrt(d) for _ in range(3))
-        def attn(X, causal=False):
-            Q, K, V = X @ Wq, X @ Wk, X @ Wv
-            s = Q @ K.T / np.sqrt(d)
-            if causal:
-                s = np.where(np.tril(np.ones((n, n), bool)), s, -np.inf)
-            w = np.exp(s - s.max(1, keepdims=True)); w /= w.sum(1, keepdims=True)
-            return w @ V
-        P = np.eye(n)[[2, 0, 4, 1, 3]]
-        bi = np.allclose(attn(P @ X), P @ attn(X))
-        ca = np.allclose(attn(P @ X, True), P @ attn(X, True))
-        print("bidirectional equivariant:", bi, "| causal equivariant:", ca)
-        print(int(bi))
-      answer: 1
-      tolerance: 0.001
-      explain: "Without a mask, outputs simply move with their tokens (equivariance). With a causal mask the result is False: the mask already depends on position, which is why decoder-only models can learn order without any explicit encoding."
-changelog:
-  - date: 2026-12-02
-    summary: Merged positional-encodings lesson 1, the README's timeline and comparison table, and the notebook intro; corrected 'identical outputs' (equivariance) and the subject–verb example; added NoPE and an equivariance check.
-    sections: []
+        speeds = np.array([1.0, 0.01])
+        def code(t):
+            return np.concatenate([np.sin(speeds * t), np.cos(speeds * t)])
+        print(code(1000) @ code(1001))
+      answer: 1.54
+      tolerance: 0.01
+      explain: 'Each pair gives the cos of speed × gap: $\cos 1 + \cos 0.01 = 0.540 + 1.000$. Positions 2 and 3 give the same.'
 ---
 
-import Callout from '../../../../components/Callout.astro';
-import Added from '../../../../components/Added.astro';
-import Mermaid from '../../../../components/viz/Mermaid';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Lesson5 from '../../../../components/figures/Lesson5';
+import imgpe_01_two_dogs from '../../../../assets/position/pe_01_two_dogs.png';
+import imgpe_02_counting from '../../../../assets/position/pe_02_counting.png';
+import imgpe_03_divide_by_length from '../../../../assets/position/pe_03_divide_by_length.png';
+import imgpe_04_binary from '../../../../assets/position/pe_04_binary.png';
+import imgpe_05a_hand from '../../../../assets/position/pe_05a_hand.png';
+import imgpe_05b_hand_to_wave from '../../../../assets/position/pe_05b_hand_to_wave.png';
+import imgpe_05c_dot_product from '../../../../assets/position/pe_05c_dot_product.png';
+import imgpe_05d_smooth_vs_jump from '../../../../assets/position/pe_05d_smooth_vs_jump.png';
+import imgpe_05e_speeds from '../../../../assets/position/pe_05e_speeds.png';
+import imgpe_06_same_distance from '../../../../assets/position/pe_06_same_distance.png';
+import imgpe_07_absolute_relative from '../../../../assets/position/pe_07_absolute_relative.png';
+import imgpe_08_adding from '../../../../assets/position/pe_08_adding.png';
+import imgpe_09_learned from '../../../../assets/position/pe_09_learned.png';
 
-## The problem
+<NoteBox kind="meta">
 
-[Self-attention](/transformers/attention/scaled-dot-product-attention/) builds each token's output from dot products between vectors. Nothing in that computation knows **where** a vector sits in the sequence. Take "dog bites man" and "man bites dog": the same three token vectors, in a different order.
+*Builds on: [scaled dot-product attention](/transformers/attention/scaled-dot-product-attention/), [multi-head attention](/transformers/attention/multi-head-attention/), the causal mask*\
+*Papers: Vaswani et al. (2017), "[Attention Is All You Need](https://arxiv.org/abs/1706.03762)"; Haviv, Ram, Press, Izsak & Levy (2022), "[Transformer Language Models without Positional Encodings Still Learn Positional Information](https://arxiv.org/abs/2203.16634)"; Clark et al. (2019), "[What Does BERT Look At?](https://arxiv.org/abs/1906.04341)"; Voita et al. (2019), "[Analyzing Multi-Head Self-Attention](https://arxiv.org/abs/1905.09418)"*
 
-Formally, for a permutation matrix $P$ that shuffles the rows of $X$:
+</NoteBox>
+
+## 1. Why the Transformer needs position
+
+**Order carries meaning.** *"Dog bites man"* and *"man bites dog"* use the same three words and mean opposite things. A recurrent network gets order for free: it reads one word at a time, so the order is built into how it reads. A Transformer reads all words at once: every query is compared with every key in one step. That is what makes it fast and parallel, but it also means the score $q_i \cdot k_j$ uses only the two vectors. **Where a word sits never enters the calculation.**
+
+**See it inside one sentence.** Take *"the dog chased another dog"*. The two *dog*s play different roles: the first one chases, the second one is chased. Here is what attention does with them when no position is added:
+
+<Lesson5 client:visible scene="twoDogs" image={imgpe_01_two_dogs} alt={"Three panels. Left: the token vectors of \"the dog chased another dog\", 5 rows of 4 numbers; rows 2 and 5 (the two dogs) are highlighted and hold the same numbers, .90 .30 −.40 .20. Middle: the attention weights of each dog over positions 1 to 5; both rows are 0.38, 0.25, 0.03, 0.09, 0.25. Right: the attention output, 5 rows of 4 numbers; rows 2 and 5 are again identical, .43 .16 .43 .58, with a red arrow marking them as identical and asking which dog chased"} />
+
+<div class="fig-caption">
+
+*Without position, the two dogs enter attention as the same vector and leave as the same vector. Illustrative: 4-number token vectors, random query, key and value projections.*
+
+</div>
+
+1. **Same input.** Both *dog*s are the same token, so they start as the same vector.
+2. **Same weights.** Each *dog*'s query is compared with the same five keys, so both give the same weights: 0.38, 0.25, 0.03, 0.09, 0.25.
+3. **Same output.** Same weights over the same values give the same output, $[0.43, 0.16, 0.43, 0.58]$ for both. Nothing tells the model which *dog* did the chasing.
+
+**This always happens.** Attention sees a token only through its vector, so two tokens with the same vector always get the same output. Shuffling the words does not help either: each word keeps its output, which only moves to a new row. This is called *permutation equivariance*, and it means *"dog bites man"* and *"man bites dog"* give every word the same output. The feed-forward network, layer norm and residual connection work on one token at a time, so stacking layers cannot fix it. Without position, the model reads a sentence as a **bag of words**.
+
+**Trained models depend on position.** Studies of trained Transformers find heads that mostly attend to the previous or the next token: in BERT, four heads put more than half of their attention on the previous token and five on the next (Clark et al., 2019), and in translation models such "positional" heads were among the most important ones (Voita et al., 2019). A rule like "look at the word on my left" cannot exist without position.
+
+<NoteBox kind="watch">
+
+**Watch out:** a decoder's causal mask leaks a little position, because the token at position $t$ sees exactly $t$ tokens. Decoder models trained without position still come close (perplexity 13.10 against 12.51 to 13.05; Haviv et al., 2022). But this signal is an indirect count, so every model in these notes adds position explicitly.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** A Transformer compares all tokens at once, and the score uses only the two vectors, never their positions. So the same token at two positions gets the same output ("the dog chased another dog"), and shuffled words keep their outputs (permutation equivariance): without position the model reads a bag of words. Trained models rely on position, for example heads that attend to the previous or next token. A causal mask leaks a weak sense of position, but models add it explicitly.
+
+</NoteBox>
+
+Position has to be put in. The next sections start with the simplest way to do it and let each failure show what a good position code needs.
+
+<Checkpoint q={"No position is added, and you shuffle the words of a sentence. Does the output of any single word change?"}>
+No. Each word keeps its output, and that output only moves to a new row.
+</Checkpoint>
+
+## 2. First try: write the position number into the vector
+
+Section 1 ended with a clear task: the two *dog*s must enter attention as different vectors. The most direct way is to tell each token its position number: 1 for the first token, 2 for the second, and so on.
+
+The model works with vectors, so the number has to become one. The original Transformer adds a position vector to each token vector, and we start with the smallest position vector there is: the count in the first number, zeros everywhere else. For our 4-number tokens:
 
 $$
-\mathrm{Attn}(PX)=P\,\mathrm{Attn}(X)
+p_t = [t,\ 0,\ 0,\ 0], \qquad \text{input at position } t = x + p_t
 $$
 
-The outputs shuffle exactly as the inputs did. This is **permutation equivariance**: each token gets the same output wherever it is placed. Any pooled summary (a mean, or a `[CLS]`-style readout without position) is then identical for both sentences, and the model cannot tell subject from object.
+(Why adding works at all, when word and position end up in the same vector, is a question for [a later section](#6-adding-position-to-the-token-how-the-model-tells-them-apart).)
 
-<Callout variant="corrected" title="Equivariant, not identical" source="Direct check (code in Practice)">
-My lesson says the two sentences give "identical attention score matrices", and its interview answer says they "would produce identical outputs". The score matrix of the shuffled input is the shuffled score matrix ($PSP^\top$), and each token's output moves with the token. What becomes identical is anything order-independent built on top, such as a mean-pooled sentence vector. The practical conclusion, that the model is blind to order, is unchanged.
-</Callout>
+The two *dog*s are now different: the first enters as $[2.9, 0.3, -0.4, 0.2]$ and the second as $[5.9, 0.3, -0.4, 0.2]$. And the code says more than "different". A bigger number comes later, and $5 - 2 = 3$ says the dogs are three tokens apart, so **order and distance** are both in it. That is everything section 1 asked for. The trouble starts when we look past the first few tokens:
 
-Language needs order everywhere. "The **key** to the cabinets **is** lost": the verb agrees with "key", five tokens back, not with the nearer plural "cabinets". Getting that right requires knowing which word is where.
+<Lesson5 client:visible scene="counting" image={imgpe_02_counting} alt={"Two panels. Panel 1: the vectors of dog and chased with the position number added to the first entry. At position 1 they are 1.9, 0.3, −0.4, 0.2 and 0.7, 0.8, 0.5, −0.1, with cosine 0.58, still two different words. At position 500 they are 500.9, 0.3, −0.4, 0.2 and 499.7, 0.8, 0.5, −0.1, with cosine 1.000: the words look the same and the word is 0.2% of the vector's length. Panel 2: dot products of the codes of two tokens one step apart: p_2·p_3 = 6, p_100·p_101 = 10,100, p_1000·p_1001 = 1,001,000"} />
 
-<Callout variant="corrected" title="The agreement example" source="English grammar">
-My lesson writes the example as "The key to the cabinets *are* lost". The grammatical sentence is "…*is* lost"; "are" is the classic agreement *error* that a model must learn to avoid, which is exactly why it needs positional information.
-</Callout>
+<div class="fig-caption">
 
-## The key idea
+*Counting gives every position its own code, but the code grows without limit: far into the text it drowns the word (panel 1), and the same one-step distance gets a different score at every position (panel 2). Illustrative 4-number vectors.*
 
-Give the model position information in one of two places:
+</div>
 
-- **Absolute:** add a vector that depends on the token's own position to its embedding, **once**, before the first layer: $x_t=E[\text{token}_t]+p_t$.
-- **Relative:** change the attention scores **inside every layer** using the distance between query and key: $\mathrm{score}(i,j)=q_i\cdot k_j/\sqrt{d_k}+b(i-j)$, or rotate $q$ and $k$ so that their dot product depends on $i-j$ (RoPE).
+**Far into the text, the position drowns the word.** Panel 1 follows *dog* and *chased* from position 1 to position 500. Cosine measures how alike two vectors point: 1 means the same direction. At position 1 the count is about the size of the word's numbers, and the two words still point different ways (cosine 0.58). At position 500 the first number is 500.9 while the word lives in numbers below 1. The word is now 0.2% of the vector, and *dog* and *chased* have cosine 1.000. The model can see *where* a token is but no longer *which* token it is. So a position code has to **stay small enough that the word can still be read**.
 
-<Mermaid
-	client:visible
-	caption="The two families. RoPE is a hybrid: it rotates each vector by its absolute position, but the resulting score depends only on relative distance."
-	chart={`flowchart TD
-    ABS["Absolute: added to the input once"] --> A1["Sinusoidal (Vaswani 2017)"]
-    ABS --> A2["Learned table (BERT, GPT-2)"]
-    REL["Relative: inside every attention layer"] --> R1["Learned relative bias (Shaw 2018, T5)"]
-    REL --> R2["ALiBi (Press 2021)"]
-    REL --> R3["RoPE (Su 2021): rotate Q and K"]`}
-/>
+**The same distance looks different at every position.** We read "three apart" by subtracting. Attention cannot subtract: it compares two tokens by a dot product, and for two counted codes that is $p_i \cdot p_j = i \cdot j$ (panel 2). Two neighbours score 6 at positions 2 and 3, but 10,100 at positions 100 and 101. A previous-token head needs "one step left" to look the same wherever it is used, and with counting it looks different at every position. So the code has to **make the same distance look the same everywhere**, and it has to do so through the dot product, because that is the only way attention compares positions.
 
-## How it works
+**Long inputs bring numbers the model has never seen.** A model trained on 2,048 tokens has seen counts up to 2,048. At position 3,000 the first number is larger than anything in training, and nothing says the model reads it correctly. So the code should also **still make sense past the training length**.
 
-### Absolute vs relative
+All three problems come from one place: the count has no upper limit. Counting gave us what section 1 asked for, a different code for every position, with order and distance in it. What it lacks is a fixed range. The next try keeps the count and squeezes it.
 
-| | Absolute | Relative |
-| --- | --- | --- |
-| Injected | Once, at the input | In every attention layer |
-| What the model gets | "I am at position 8" | "you are 6 tokens to my left" |
-| Distance | Must be inferred from two position vectors | Given directly |
-| Unseen positions | No signal (learned) or unfamiliar vectors (sinusoidal) | Same distances as in training, if the window is small |
-| Cost | Free | Small extra work per layer (bias or rotation) |
+<NoteBox kind="recall">
 
-With absolute encoding, a verb at position 8 relating to a subject at position 2 must extract "6 apart" from two separate position vectors, an indirect learning problem; and the signal has to survive all the layers above. Relative methods make distance first-class at every layer.
+**Recall:** The simplest code puts the position number into the vector, $p_t = [t, 0, 0, 0]$. It separates the two *dog*s and carries order and distance. But the number grows without limit: at position 500 it drowns the word (*dog* and *chased* reach cosine 1.000), the dot product of two neighbours grows from 6 to 10,100, so "one step left" has no fixed score, and positions past training are numbers the model never saw.
 
-### What a good encoding needs
+</NoteBox>
 
-| Requirement | Why | Methods that achieve it |
-| --- | --- | --- |
-| Unique per position | Positions must be distinguishable | All (approximately) |
-| Smooth | Nearby positions similar, distant ones different | Sinusoidal, RoPE, ALiBi |
-| Relative distance readable | "$k$ apart" should look the same anywhere | Relative bias, ALiBi, RoPE |
-| Works beyond training length | Longer inputs at inference | ALiBi (partly), RoPE + extensions |
-| No extra parameters | Simpler; nothing to overfit | Sinusoidal, ALiBi, RoPE |
-| Efficient-kernel and KV-cache friendly | FlashAttention, cached decoding | RoPE, ALiBi, sinusoidal |
+<Checkpoint q={"With counting, neighbours score 6 at positions 2 and 3, and 10,100 at positions 100 and 101. Why is this a problem for a head that should look one step left?"}>
+The gap is the same, but the score is not. So the head cannot learn one rule for "one step left" that works at every position.
+</Checkpoint>
 
-No method satisfies everything; each one in the series fixed a gap left by the previous.
+## 3. Second try: squeeze the count by dividing by the length
 
-### The evolution
+The simplest way to squeeze a count into a fixed range is to divide it by its largest value. In a sequence of $N$ tokens the largest position is $N$, so:
 
-| Method | Type | Extra parameters | Beyond training length | Used in |
-| --- | --- | --- | --- | --- |
-| [Sinusoidal](/transformers/position/sinusoidal-pe/) | Absolute | 0 | Defined, but poor | Original Transformer |
-| [Learned absolute](/transformers/position/learned-pe/) | Absolute | max_len × d | Impossible (no row) | BERT, GPT-2 |
-| [Relative bias](/transformers/position/relative-position-bias/) (Shaw) | Relative | per clipped distance | Clipped | Early seq2seq |
-| T5 bucketed bias | Relative | 32 buckets × heads per model | Moderate | T5 family |
-| [ALiBi](/transformers/position/alibi/) | Relative, fixed bias | 0 | Good on perplexity | BLOOM, MPT |
-| [RoPE](/transformers/position/rope/) | Rotation of Q, K | 0 | Degrades past training length | LLaMA, Mistral, Qwen, Gemma |
-| [RoPE extensions](/transformers/position/rope-extensions/) | Rescaled RoPE | 0 | Designed for it | LLaMA-3.1, Qwen2.5, Phi-3 |
+$$
+p_t = \left[\tfrac{t}{N},\ 0,\ 0,\ 0\right]
+$$
 
-## A worked example
+The first token gets $1/N$ and the last gets 1, so every code lies between 0 and 1, however long the sequence is. The drowning from section 2 is gone: at position 500 of 1,000 tokens, *dog* is $[1.4, 0.3, -0.4, 0.2]$ instead of $[500.9, 0.3, -0.4, 0.2]$.
 
-<Added>
-Run single-head attention on five random tokens, then on the same tokens shuffled:
+But $N$ is not a fixed number. It is the length of *this* sequence, and it changes: from one input to the next, and during generation with every new token. Follow the second *dog* through one generation:
 
-- without a mask, `attn(P @ X)` equals `P @ attn(X)` exactly, and the mean-pooled vectors are identical;
-- with a **causal mask**, the equality fails.
+<Lesson5 client:visible scene="divideLength" image={imgpe_03_divide_by_length} alt={"Two rows. Row 1: while generating, after 5 tokens (N = 5), the sequence is \"the dog chased another dog\"; the second dog is at position 5. Token vector 0.9, 0.3, −0.4, 0.2 plus position code 5/5 = 1.00, 0, 0, 0 gives 1.90, 0.3, −0.4, 0.2. Row 2: later in the same generation, after 50 tokens (N = 50), the same dog is still at position 5; position code 5/50 = 0.10 gives 1.00, 0.3, −0.4, 0.2. A red bracket: same token, same position 5, two different vectors; only N changed, so the key stored for this dog is now wrong"} />
 
-The causal mask already depends on position: token 1 can attend only to itself, token 5 to five tokens. That is enough for a decoder to infer order, and decoder language models trained with **no positional encoding at all** (NoPE) still learn positional information and reach competitive perplexity (Haviv et al. 2022), sometimes generalising to longer inputs better than explicit encodings (Kazemnejad et al. 2023). The code is in the Practice section below.
-</Added>
+<div class="fig-caption">
 
-<Callout variant="corrected" title="'Useless without positional encoding' is too strong" source="Haviv et al. (2022); Kazemnejad et al. (2023)">
-My lesson's interview answer says a Transformer without positional encodings "would be completely permutation-invariant … useless for any order-sensitive task". That is true for bidirectional encoders. It is not true for causal decoders, whose mask breaks the symmetry. All production models still use an explicit encoding, because it makes position easier to use.
-</Callout>
+*The second dog stays at position 5, but its code drops from 1.00 to 0.10 because the sequence grew. Illustrative 4-number token vector.*
 
-## Angles
+</div>
 
-<Tabs syncKey="angles">
-<TabItem label="🧠 Intuition">
-Attention is a meeting where everyone can hear everyone but nobody knows the seating plan. Absolute encoding hands out seat numbers at the door. Relative encoding whispers "that speaker is three seats to your left" every time someone speaks.
-</TabItem>
-<TabItem label="📐 Math">
-Equivariance follows because $\mathrm{softmax}(PQK^\top P^\top)PV=P\,\mathrm{softmax}(QK^\top)V$: row-wise softmax commutes with permuting rows and columns. Absolute PE breaks it by making $X$ itself position-dependent; relative PE by making the score a function of $(x_i,x_j,i-j)$.
-</TabItem>
-<TabItem label="🎤 Interview">
-**"Absolute vs relative?"** Absolute adds a position vector to the input once; relative modifies scores in each layer using $i-j$. Relative methods generalise better to unseen lengths and dominate modern LLMs (RoPE). **"What if you remove PE?"** Encoder: bag of tokens. Decoder: still learns position from the causal mask (NoPE), but worse in practice.
-</TabItem>
-</Tabs>
+When the sequence has 5 tokens, the *dog* at position 5 gets the code $5/5 = 1.00$ and enters attention as $[1.90, 0.3, -0.4, 0.2]$. Forty-five tokens later it is still at position 5, but its code is $5/50 = 0.10$ and it enters as $[1.00, 0.3, -0.4, 0.2]$. Nothing about the *dog* changed; only $N$ did. That breaks two things. During generation, the keys of earlier tokens are stored in the [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/) and reused, and with $t/N$ every new token changes every earlier code, so every stored key becomes wrong. Across inputs, one step is 0.2 when $N = 5$ and 0.02 when $N = 50$, so "one step left" looks different again, this time because of the length rather than the position. So a position's code has to **depend only on the position**, never on how long the sequence is.
 
-## Gotchas and failure modes
+Put the two tries side by side. Counting kept a fixed step (always 1) but grew forever. Dividing stayed small, but its step changed with $N$. One number cannot do both. If it stays in a fixed range and every step has the same size, it runs out of room: a range of 1 with steps of 0.001 holds 1,000 positions, and making room for more means smaller steps that are harder to tell apart. But the code is a vector of $d_{\text{model}}$ numbers, and both tries used only one of them. The next try uses all of them.
 
-<Callout variant="gotcha" title="Mixing up equivariance and invariance">
-Equivariance: outputs permute with inputs. Invariance: outputs do not change at all. Self-attention per token is equivariant; a pooled readout on top of it is invariant. Interviewers listen for the difference.
-</Callout>
+<NoteBox kind="recall">
 
-<Callout variant="gotcha" title="Position information fading with depth">
-Absolute encodings are added only once; deep models must carry them through every residual layer. This is one motivation for injecting position in every layer instead.
-</Callout>
+**Recall:** Dividing by the length, $p_t = [t/N, 0, 0, 0]$, keeps every code between 0 and 1, so the word is no longer drowned. But the code of a position now depends on $N$: during generation every new token changes every earlier code (the stored keys go stale), and one step is 0.2 in one input and 0.02 in another. A single number cannot stay small, keep a fixed step and never run out of room, so the code has to use more than one number.
+
+</NoteBox>
+
+<Checkpoint q={"The code is $t/N$. One new token is generated. Which saved keys are now wrong?"}>
+All of them. The new token makes $N$ bigger, so the code of every earlier token changes, and its key was made with the old code.
+</Checkpoint>
+
+## 4. Third try: spread the position over many numbers
+
+We already know how to write any large number with small symbols: digits. In decimal every digit is between 0 and 9, and a few of them write any number. In binary every digit is 0 or 1. So give each number of the code one binary digit of the position. With 4 numbers we can write positions 0 to 15:
+
+<Lesson5 client:visible scene="binary" image={imgpe_04_binary} alt={"Two panels. Panel 1: dog at position 5. Token vector 0.9, 0.3, −0.4, 0.2 plus the code for 5, which is 0, 1, 0, 1, gives 0.9, 1.3, −0.4, 1.2; every entry of the code is 0 or 1, so the word is never drowned, and 5 is 0101 in any sequence. Panel 2: the codes of positions 0 to 15 as columns of a 4-row grid. Each row is drawn as a violet wave along the cell edges: number 4 (the 1s digit) repeats every 2 positions, number 3 every 4, number 2 every 8, number 1 every 16. A red box marks 7 to 8, where all four numbers jump; a dashed aqua box marks 8 to 9, where one number changes. 15 differs from 7 in one number, the same as 7's neighbour 6"} />
+
+<div class="fig-caption">
+
+*Binary keeps every code small and fixed, but neighbours can differ in many numbers (panel 2). Read across, each row is a wave with its own speed, and each wave jumps.*
+
+</div>
+
+Panel 1 shows the *dog* at position 5: $5 = 0101$, so the code is $[0, 1, 0, 1]$ and the *dog* enters as $[0.9, 1.3, -0.4, 1.2]$. Check this against everything that broke so far. Every entry of the code is 0 or 1, so it never drowns the word, the problem of section 2. Position 5 is $0101$ in every sequence, and a new token changes no earlier code, the problem of section 3. And $d$ numbers hold $2^d$ positions, so 512 numbers never run out of room. **Binary fixes everything that has broken so far.**
+
+Now check what counting gave for free: nearby positions should look nearby. Panel 2 puts the codes of positions 0 to 15 side by side. Going from 8 to 9 changes one number, but going from 7 to 8 changes all four. And 15 differs from 7 in one number, exactly as much as 7's own neighbour 6 does. In this code a neighbour can look far away and a far position can look close, so "one step left" still does not look the same everywhere. Past the training length binary is only partly better than counting: a model trained on 2,048 tokens (positions 0 to 2,047) uses only the lowest 11 digits, so from position 2,048 on, a digit it has never seen set to 1 switches on.
+
+Binary is very close, and panel 2 shows why. Read each row across instead of each column down. The 1s row goes 0, 1, 0, 1 and repeats every 2 positions; the 2s row repeats every 4, the 4s row every 8, the 8s row every 16. Each row is a wave with its own speed, like the hands of a clock: the fast hand tells small steps apart, the slow hand large ones, and together they pin down the exact position. That is the right plan. The flaw is the shape of the waves: they jump between 0 and 1, and at 7 to 8 all four jump at once. If each wave changed smoothly instead, neighbouring positions would always get nearby codes. Smooth waves that repeat at a chosen rate are sines and cosines, and a code built from them is the one the original Transformer uses.
+
+This path from counting to smooth waves is a teaching reconstruction (Kazemnejad, 2019; Fleetwood, 2024); Vaswani et al. do not say how they arrived at their code.
+
+Each try answered some of the questions the earlier ones raised:
+
+| What the code must do | Count $t$ | Divide $t/N$ | Binary |
+|---|---|---|---|
+| Give every position a different code | yes | yes, within one sequence | yes |
+| Stay small, so the word can still be read | no | yes | yes |
+| Depend only on the position, not the length | yes | no | yes |
+| Give nearby positions nearby codes | yes | yes | no |
+| Make the same distance look the same everywhere | no | no | no |
+| Still make sense past the training length | no | no | partly |
+
+<NoteBox kind="recall">
+
+**Recall:** Spreading the position over many numbers, one binary digit each, keeps every code small, fixed and unique, so binary fixes everything that broke so far. But neighbours can differ in many digits (7 to 8 changes all four), so nearby positions do not get nearby codes. Read across, each digit is a wave repeating at its own rate; the waves jump, and making them smooth gives the sinusoidal code.
+
+</NoteBox>
+
+The next section replaces the jumping waves with sines and cosines and checks the new code against the same table.
+
+<Checkpoint q={"Binary codes are small, fixed and unique. What is still wrong with them?"}>
+Neighbours can look far apart. From 7 to 8 all four numbers change, while 15 differs from 7 in only one. The digits jump.
+</Checkpoint>
+
+## 5. Smooth the waves: the sinusoidal code
+
+Binary got close: many numbers, each one a wave repeating at its own rate. Its one flaw is the shape of the waves: they jump. This section fixes that flaw, which gives the code the original Transformer uses, and then checks what the new code buys and what it still leaves open.
+
+The plan:
+
+1. **Background:** the one tool we need, a turning clock hand, and what sine, cosine and the dot product mean for it.
+2. **Steps 1 to 3: build the code:** smooth waves, then a sine and a cosine for each wave, then the speeds of the waves.
+3. **Step 4: the payoff:** the same distance gives the same dot product at every position.
+4. **Its limits:** two of them, and the later position methods are built to fix them.
+
+<details class="note-box note-box-background">
+<summary>
+
+### Background: sine, cosine, and the dot product of two clock hands
+
+</summary>
+
+Everything in this section rests on one picture: a hand of length 1 turning on a clock face.
+
+**1. Angles are measured in radians.**
+
+- A full turn, 360°, is $2\pi \approx 6.28$ radians. So 1 radian is about 57°.
+
+**2. sin and cos say where the hand points.**
+
+- Start the hand at 12 o'clock and turn it clockwise by an angle $\theta$.
+- $\sin\theta$ is how far the tip is to the **right** of the centre; $\cos\theta$ is how far it is **above** the centre.
+- At $\theta = 1$ radian the tip is 0.841 to the right and 0.540 up, so $(\sin 1, \cos 1) = (0.841, 0.540)$.
+- At the four main directions:
+
+| Hand points at | Angle | $\sin$ | $\cos$ |
+|---|---|---|---|
+| 12 | 0 | 0 | 1 |
+| 3 | 90° (1.57) | 1 | 0 |
+| 6 | 180° (3.14) | 0 | −1 |
+| 9 | 270° (4.71) | −1 | 0 |
+
+- Both numbers always stay between $-1$ and $1$, because the hand has length 1.
+
+<Lesson5 client:visible scene="hand" image={imgpe_05a_hand} alt={"Panel 1: a clock face with a hand at θ = 1 radian (57°) from 12 o'clock; an orange line from the centre to the right shows sin θ = 0.841, how far right the tip is, and a blue vertical line shows cos θ = 0.540, how far up. Panel 2: four small clocks with the hand pointing at 12, 3, 6 and 9, labelled sin = 0, cos = 1; sin = 1, cos = 0; sin = 0, cos = −1; sin = −1, cos = 0"} />
+
+<div class="fig-caption">
+
+*The pair (sin, cos) is just where the hand points: its distance to the right and its height.*
+
+</div>
+
+**3. A hand that turns as we move along the sentence draws a wave.**
+
+- Turn the hand by 1 radian for every token. At position $t$ its angle is $t$.
+- Write down how far right the tip is, $\sin t$, at each position:
+
+| Position $t$ | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| Angle | 0° | 57° | 115° | 172° | 229° | 286° | 344° |
+| $\sin t$ | 0.000 | 0.841 | 0.909 | 0.141 | −0.757 | −0.959 | −0.279 |
+| $\cos t$ | 1.000 | 0.540 | −0.416 | −0.990 | −0.654 | 0.284 | 0.960 |
+
+- Plot the $\sin$ row against the position: it rises, falls below zero and comes back. **That up-and-down shape is a wave.**
+- After $2\pi \approx 6.28$ tokens the hand has made a full turn and the values repeat. This length is the wave's **period**.
+- If the hand turns by $\omega$ radians per token instead of 1, its angle at position $t$ is $\omega t$ and its period is $2\pi / \omega$.
+
+<Lesson5 client:visible scene="handToWave" image={imgpe_05b_hand_to_wave} alt={"Panel 1: a clock face with the hand drawn at positions 0 to 6, each in its own colour, turning 1 radian per token; a dotted line marks that at position 2 the tip is 0.909 to the right. Panel 2: the values sin(t) plotted against position t from 0 to 7, each point in the colour of its hand (0.00, 0.84, 0.91, 0.14, −0.76, −0.96, −0.28, 0.66), joined by a smooth wave; an arrow marks one full turn, 6.28 tokens, after which the values repeat"} />
+
+<div class="fig-caption">
+
+*Each position turns the hand a little further; its distance to the right, written down position by position, is a wave.*
+
+</div>
+
+**4. sin alone is not enough; sin and cos together are.**
+
+- $\sin$ alone says only how far right the tip is. A tip on its way up and a tip on its way down can be equally far right.
+- Example: a hand that turns 30° per token (period 12). Position 2 is at 60° and position 4 at 120°. Both have $\sin = 0.866$, so $\sin$ cannot tell 2 from 4. Their $\cos$ values are $0.500$ and $-0.500$.
+- The pair $(\sin, \cos)$ fixes the direction exactly.
+
+**5. The dot product of two hands is the cos of the angle between them.**
+
+- A dot product multiplies matching numbers and adds them up. For the hands at positions 2 and 3:
+
+$$
+(0.909,\ -0.416) \cdot (0.141,\ -0.990) = 0.128 + 0.412 = 0.540
+$$
+
+- The two hands are 1 radian apart, and $\cos 1 = 0.540$. This is not a coincidence; it is the rule
+
+$$
+\sin a \, \sin b + \cos a \, \cos b = \cos(a - b)
+$$
+
+- So **the dot product of two hands depends only on the angle between them**: 1 when they point the same way, 0 a quarter turn apart, $-1$ when opposite.
+- Positions 100 and 101 point somewhere else entirely, $(-0.506, 0.862)$ and $(0.452, 0.892)$, but they are also 1 radian apart: $-0.229 + 0.769 = 0.540$.
+
+<Lesson5 client:visible scene="dotProduct" image={imgpe_05c_dot_product} alt={"Panel 1: four clocks, each with two hands: the same direction (cos 0 = 1), 1 radian apart (cos 1 = 0.540), a quarter turn apart (cos 90° = 0) and opposite (cos 180° = −1). Panel 2: one clock with the hands of positions 2 and 3 in blue and of positions 100 and 101 in orange; the pairs point in different directions but are both 1 radian apart, and both dot products are 0.540"} />
+
+<div class="fig-caption">
+
+*Only the angle between two hands enters their dot product, not where they point.*
+
+</div>
+
+</details>
+
+<NoteBox kind="takeaway">
+
+**What the background gives us.** A hand gives two numbers that always stay between $-1$ and $1$, change a little at every step, and whose dot product with another hand depends only on the angle between them. That is exactly what the position code still lacks. The steps below build the code out of such hands.
+
+</NoteBox>
+
+### Step 1: make every wave smooth
+
+- **Before:** in binary, each number of the code stays flat and then jumps all at once. The 8s digit is 0 for positions 0 to 7 and 1 at position 8, so neighbours 7 and 8 differ by the full jump.
+- **After:** replace it with a smooth wave of the same period, $\sin(2\pi t / 16)$. It changes by at most 0.38 from one position to the next.
+- **What this fixes:** nearby positions now get nearby values in every number, and every value stays between $-1$ and $1$.
+
+<Lesson5 client:visible scene="smoothVsJump" image={imgpe_05d_smooth_vs_jump} alt={"Two rows of cells for positions 0 to 16. Before: the binary 8s digit, 0 for positions 0 to 7 and 1 for 8 to 15, with a red box at 7 to 8 marking no change for 7 steps and then the full jump at once. After: a smooth wave with the same period, 0.00, 0.38, 0.71, 0.92, 1.00 and back down to −1.00 and up again, changing a little at every step, at most 0.38"} />
+
+<div class="fig-caption">
+
+*The same period, a different shape: the jump is spread over every step.*
+
+</div>
+
+### Step 2: use a sine and a cosine for every wave
+
+- One wave per number has the problem from point 4 of the background: a sine hits each value twice per turn.
+- So the numbers come in **pairs**: a sine and a cosine with the same speed. Each pair is one clock hand.
+- A code with $d_{\text{model}}$ numbers is $d_{\text{model}}/2$ hands.
+
+### Step 3: the first pairs turn fast, the last pairs turn slowly
+
+<NoteBox kind="takeaway">
+
+**Core idea: the first pairs of the code turn fast and the last pairs turn slowly**, like the second, minute and hour hands of a clock. Fast hands tell neighbours apart; slow hands tell far positions apart. Binary did the same with jumps: its last digit flips at every step, its first digit only once in a long while.
+
+</NoteBox>
+
+The original Transformer gives pair $i$ (for $i = 0, 1, \dots, d_{\text{model}}/2 - 1$) the speed $\omega_i$:
+
+$$
+PE(t, 2i) = \sin(\omega_i\, t), \qquad PE(t, 2i+1) = \cos(\omega_i\, t), \qquad \omega_i = \frac{1}{10000^{\,2i / d_{\text{model}}}}
+$$
+
+What this gives for $d_{\text{model}} = 8$, four hands:
+
+| Pair $i$ | Numbers | Speed $\omega_i = 1/10000^{2i/8}$ | Period $2\pi / \omega_i$ |
+|---|---|---|---|
+| 0 | 1–2 | $1/10000^{0} = 1$ | 6.3 tokens |
+| 1 | 3–4 | $1/10000^{1/4} = 0.1$ | 62.8 tokens |
+| 2 | 5–6 | $1/10000^{1/2} = 0.01$ | 628 tokens |
+| 3 | 7–8 | $1/10000^{3/4} = 0.001$ | 6,283 tokens |
+
+- **Every pair is slower than the one before by the same factor:** $\omega_i / \omega_{i+1} = 10000^{2/d_{\text{model}}}$, because the exponents differ by $2/d_{\text{model}}$. That is 10 for $d_{\text{model}} = 8$, and 1.037 for $d_{\text{model}} = 512$, where 256 hands slow down gently from one to the next.
+- **The periods run from $2\pi$ to almost $10000 \cdot 2\pi$.** The last pair's period is $2\pi \cdot 10000^{(d_{\text{model}}-2)/d_{\text{model}}}$: 6,283 tokens for $d_{\text{model}} = 8$, and 60,611 for $d_{\text{model}} = 512$, close to $10000 \cdot 2\pi = 62{,}832$. In the paper's words: "the wavelengths form a geometric progression from $2\pi$ to $10000 \cdot 2\pi$."
+
+<Lesson5 client:visible scene="speeds" image={imgpe_05e_speeds} alt={"Panel 1: binary codes for positions 0 to 63, six rows from the 32s digit to the 1s digit; the first digit changes once in 64 positions and the last at every position, and every row jumps. Panel 2: one plot of sin(speed · t) for positions 0 to 63, four waves in different colours: pair 0 at speed 1 repeats every 6.3 positions, pair 1 at speed 0.1 every 62.8, pair 2 at speed 0.01 rises slowly, and pair 3 at speed 0.001 is almost flat"} />
+
+<div class="fig-caption">
+
+*Binary and sinusoids follow the same plan, slow numbers and fast numbers; the sinusoids do it with smooth waves. Over 64 positions the fastest pair turns ten times while the slowest has barely started.*
+
+</div>
+
+**Why we need both kinds: each hand fails where another works.** The angle between the hands of two positions is the speed times their gap, and their dot product is the cos of that angle:
+
+| Positions | Gap | Speed 1: angle | $\cos$ | Speed 0.1: angle | $\cos$ |
+|---|---|---|---|---|---|
+| 1 and 2 | 1 | 1 radian (57°) | 0.540 | 0.1 radian (6°) | 0.995 |
+| 1 and 7 | 6 | 6 radians (344°) | 0.960 | 0.6 radian (34°) | 0.825 |
+
+- **Neighbours:** the fast hand separates them (0.540); the slow hand barely moved (0.995).
+- **Six apart:** the fast hand has turned 344°, almost a full turn, so it points nearly where it started (0.960); the slow hand has turned only 34° and separates them (0.825).
+
+Back to the two *dog*s with $d_{\text{model}} = 4$ (speeds 1 and 0.01): the first enters attention as $[1.81, -0.12, -0.38, 1.20]$ and the second as $[-0.06, 0.58, -0.35, 1.20]$. They are different vectors, and each word number moved by less than 1.
+
+<Checkpoint q={"What would go wrong if every pair had the speed 1?"}>
+All pairs would come full circle after 6.28 tokens. Positions about 6 apart would get nearly the same code, and no pair would be slow enough to separate them.
+</Checkpoint>
+
+### Step 4: the same distance gives the same dot product, at every position
+
+This is the row of the table that counting, dividing and binary all failed: "one step left" should look the same at position 2 and at position 100, through the dot product.
+
+- **Moving $k$ positions turns every hand by the same angle, $\omega_i k$, wherever it starts.** For one pair, with the angle-sum rules:
+
+$$
+\begin{bmatrix} \sin \omega(t+k) \\ \cos \omega(t+k) \end{bmatrix} = \begin{bmatrix} \cos \omega k & \sin \omega k \\ -\sin \omega k & \cos \omega k \end{bmatrix} \begin{bmatrix} \sin \omega t \\ \cos \omega t \end{bmatrix}
+$$
+
+  The $2 \times 2$ matrix contains $k$ but not $t$. This is the property Vaswani et al. chose the code for: "for any fixed offset $k$, $PE_{pos+k}$ can be represented as a linear function of $PE_{pos}$."
+- **So the dot product of two codes depends only on their distance.** Apply point 5 of the background to every pair and add:
+
+$$
+p_i \cdot p_j = \sum_{\text{pairs}} \big(\sin \omega i \, \sin \omega j + \cos \omega i \, \cos \omega j\big) = \sum_{\text{pairs}} \cos\big(\omega\,(i - j)\big)
+$$
+
+  The positions appear only as $i - j$.
+
+<Lesson5 client:visible scene="sameDistance" image={imgpe_06_same_distance} alt={"Two blocks for d = 4. Block 1: the codes of positions 2 and 3, 0.909, −0.416, 0.020, 1.000 and 0.141, −0.990, 0.030, 1.000; pair 1 gives 0.909·0.141 + (−0.416)·(−0.990) = 0.540 = cos(1 × 1), pair 2 gives 0.020·0.030 + 1.000·1.000 = 1.000 = cos(0.01 × 1), total 1.540. Block 2: the codes of positions 100 and 101, −0.506, 0.862, 0.841, 0.540 and 0.452, 0.892, 0.847, 0.532; different numbers in every slot, but pair 1 again gives 0.540 and pair 2 again 1.000, total 1.540. Counting gave 6 and 10,100"} />
+
+<div class="fig-caption">
+
+*Every slot holds a different number at position 100 than at position 2, but each pair's two hands are turned by the same angle, so the total is the same.*
+
+</div>
+
+- **Worked example ($d_{\text{model}} = 4$, speeds 1 and 0.01):** positions 2 and 3 give $0.540 + 1.000 = 1.540$; positions 100 and 101 give $0.540 + 1.000 = 1.540$; so do positions 1,000 and 1,001. Counting gave 6, 10,100 and 1,001,000 for the same one-step distance.
+- **Near positions look near.** With $d_{\text{model}} = 512$ the dot product is 256 at distance 0, 249 at distance 1, 232 at 2, 190 at 5, 131 at 50 and 45 at 1,000. It falls steadily for nearby distances and keeps trending down further out, with small wiggles.
+
+<Checkpoint q={"Why do positions 2 and 3 give the same dot product as positions 100 and 101?"}>
+Each pair gives the cos of the angle between its two hands. One step turns a hand by the same angle everywhere, so each cos is the same, and so is the sum.
+</Checkpoint>
+
+### Limits of the sinusoidal code
+
+The sinusoidal code answers almost every question so far, but it has two limits, and they matter more than anything else in this section: **every position method after this one was designed to fix one of them.** When you reach [RoPE](/transformers/position/rope/), [ALiBi](/transformers/position/relative-position-and-alibi/) or [context extension](/transformers/position/rope-extensions/), come back here: this is why they exist.
+
+**First, two kinds of position.** The limits are about the difference between them:
+
+<Lesson5 client:visible scene="absRel" image={imgpe_07_absolute_relative} alt={"The sentence \"a new store opened beside the new mall\" with positions 1 to 8 above the words; \"new store\" (2, 3) is highlighted in aqua and \"new mall\" (7, 8) in orange, each pair joined by an arrow marked 1 step. Left box, absolute position: a token's number counted from the start of the sequence; new store is positions 2 and 3, new mall is 7 and 8; the two \"new\"s are the same word but get different numbers, 2 and 7; it answers where in the sentence a token is. Right box, relative position: the distance from one token to another; new → store is 1 step and new → mall is 1 step; the pairs sit in different places but from \"new\" the next word is always 1 step away; it answers how far apart two tokens are. Bottom, when each one helps. Relative helps: nearby words are usually the most related; \"new\" describes the word right after it, so the rule \"1 step to the right\" is learned once and works at 2 → 3 and 7 → 8. Absolute helps: when the same pattern repeats, place tells the copies apart; \"new store\" and \"new mall\" look the same up close, and place shows the roles: the first is the subject, the second is what it is next to. Both help: distance for links between nearby words, place for each word's role in the whole sentence"} />
+
+<div class="fig-caption">
+
+*Absolute position counts from the start; relative position counts from one token to another. Language needs the gap for nearby links and the place for roles.*
+
+</div>
+
+The sinusoidal code is absolute: $p_t$ is built from the number $t$ alone. Step 4 showed that the dot product of two codes still sees only the gap. The two limits below are about what happens beyond the codes themselves.
+
+**Limit 1: the attention score is not purely relative.**
+
+What we want is the "relative helps" rule from the figure: *new* describes the word 1 step after it, so *store* looking 1 step back at *new* should get the same attention score wherever *new store* appears. Step 4 showed that the codes alone manage this. The attention score does not.
+
+- **Why: the score mixes word and position in four parts.** The query token sits at position $i$ with word vector $x_i$; the key token sits at position $j$ with word vector $x_j$. Attention multiplies the query $(x_i + p_i)W_Q$ by the key $(x_j + p_j)W_K$. Writing the two learned matrices as one, $A = W_Q W_K^\top$ ($d_{\text{model}} \times d_{\text{model}}$), and multiplying out:
+
+$$
+(x_i + p_i)\, A\, (x_j + p_j)^\top = \underbrace{x_i A x_j^\top}_{\text{word, word}} + \underbrace{x_i A p_j^\top}_{\text{word, position}} + \underbrace{p_i A x_j^\top}_{\text{position, word}} + \underbrace{p_i A p_j^\top}_{\text{position, position}}
+$$
+
+  - **word, word:** the two words only; no position at all.
+  - **word, position** and **position, word:** one token's word times the *other* token's absolute position. These change whenever the phrase moves along the sequence, even if the gap stays the same.
+  - **position, position:** both positions, through the learned matrix $A$: $p_i A p_j^\top$. Step 4 computed $p_i \cdot p_j$, which is this with $A$ = identity. Whether it still depends only on the gap depends on what $A$ does to each hand. With one hand ($p_t = (\sin t, \cos t)$, speed 1), for a gap of 1 step:
+
+| Positions | $A$ = identity | $A$ = a turn by 0.5 radian | $A$ = a stretch, $\text{diag}(2, 0)$ |
+|---|---|---|---|
+| 2 → 3 | 0.540 | 0.071 | 0.257 |
+| 100 → 101 | 0.540 | 0.071 | −0.458 |
+| 1,000 → 1,001 | 0.540 | 0.071 | 1.521 |
+
+    - **A turn** turns every hand by the same angle, so the angle between two hands, and with it the score, is the same wherever they sit.
+    - **A stretch** treats the sin and the cos of a hand differently. Then $p_i A p_j^\top = 2 \sin i \sin j = \cos(i - j) - \cos(i + j)$. The first term is the gap; the second is the **sum** of the positions, which says where the pair sits. So the absolute position comes back.
+    - Training can make $A$ anything; nothing forces it to be a pure turn.
+
+- **Example.** *new store* appears at the start of a text (*new* at 2, *store* at 3), and the same phrase appears again further on (at 100–101, and at 1,000–1,001). *store* (the query) looks 1 step back at *new* (the key): same words, same gap every time. With illustrative 4-number word vectors, $d_{\text{model}} = 4$, and an $A$ that turns each pair, the best case for the last part:
+
+| Query → key positions | word, word | word, position | position, word | position, position | Score |
+|---|---|---|---|---|---|
+| 3 → 2 | −0.091 | 0.461 | 0.631 | 1.136 | 2.137 |
+| 101 → 100 | −0.091 | 0.092 | −0.288 | 1.136 | 0.849 |
+| 1,001 → 1,000 | −0.091 | 0.711 | −0.004 | 1.136 | 1.752 |
+
+- **Reading the table:**
+  - word, word is the same in every row: the words did not change.
+  - position, position is the same in every row (1.136): with this $A$, the codes really are relative.
+  - The two middle columns change from row to row, because they use absolute positions. So the scores are 2.137, 0.849 and 1.752: **same words, same gap, three different scores.**
+  - The table used the best case, an $A$ that turns each pair, and the middle columns still broke the rule. A random $A$ stands in for an $A$ that is not a pure turn: with it, even the position, position column changes, $-1.536$, $0.427$ and $0.742$, for the reason the stretch showed above.
+
+- **The gap has a direction, and the codes lose it.** Relative position has a sign: $+3$ is three tokens after, $-3$ three tokens before. $\cos$ is symmetric, so $p_{10} \cdot p_{13} = p_{10} \cdot p_7 = 0.010$: the codes alone make the token 3 after look exactly like the token 3 before. A learned $A$ that turns each pair by a quarter turn produces $\sin(\omega(i - j))$ instead, which changes sign: $-0.171$ and $+0.171$.
+
+- So relative position is something the model *may* learn, not something it is *given*. Vaswani et al. only "hypothesized" that it would be easy.
+
+- **→ This is why the next methods build the gap into the score itself.** Relative position methods (Shaw et al., T5, ALiBi) add terms to the score that see only the gap $i - j$, never an absolute position. RoPE turns the query and the key themselves, so their dot product can only see $i - j$.
+
+**Limit 2: length, in theory and in practice.**
+
+- **In theory, every position gets its own code, forever.** One hand repeats after its period, but the whole code repeats only if all hands are back at their start at the same time. The fastest hand has period $2\pi$, and no whole number of tokens is an exact multiple of $2\pi$, so that never happens.
+- **At real sizes there is no repetition problem.** With $d_{\text{model}} = 512$, no position up to 300,000 has a code closer to position 0 than its own neighbour does.
+- **In practice the limit is training, not the formula.** Vaswani et al. chose the code "because it may allow the model to extrapolate", but language models with sinusoidal codes "cannot extrapolate to more than a few dozen tokens beyond $L$", the training length (Press et al., 2022). The codes for later positions exist, but the slow hands point at angles the model never saw in training, in combinations it never learned to read.
+- **→ This is why ALiBi was designed for extrapolation, and why RoPE models need context-extension methods** (position interpolation, NTK-aware scaling, YaRN).
+
+<NoteBox kind="recall">
+
+**Recall:** The sinusoidal code is binary with smooth waves. Each pair of numbers is a clock hand, $(\sin \omega_i t, \cos \omega_i t)$; the first pairs turn fast and the last pairs slowly, with speeds $\omega_i = 1/10000^{2i/d}$ from 1 down to about $1/10000$. Every value stays in $[-1, 1]$ and changes smoothly, and moving $k$ positions turns each hand by $\omega_i k$ wherever it starts, so $p_i \cdot p_j = \sum \cos(\omega_i (i - j))$ depends only on the distance. Two limits remain: inside attention the score mixes words with absolute positions and is relative only if the model learns it to be, and although every position has its own code, models fail a few dozen tokens past the training length.
+
+</NoteBox>
+
+Every code so far, including this one, is added to the token vector, and limit 1 showed word and position mixing in the score. That brings back the question from the start of this note: once word and position are summed into one vector, how can the model still tell them apart?
+
+<Checkpoint q={"The codes alone depend only on the gap. Why does the score of the same phrase still change when it moves?"}>
+The code is added to the word, so the score also has the parts "word times position". They use the absolute position of the other token, and that changes when the phrase moves.
+</Checkpoint>
+
+## 6. Adding position to the token: how the model tells them apart
+
+Every code in this note is **added** to the token vector: the model receives one vector, $x + p_t$, not two. Limit 1 showed the two parts mixing inside the score. This section answers the question from the start of the note: once word and position are summed into one vector, how can the model still tell which part is which?
+
+The plan:
+
+1. **The worry:** why a sum can hide its parts.
+2. **Why it works anyway:** the two parts can use different directions, and a learned matrix reads one direction at a time.
+3. **What trained models show:** position and word do end up in nearly separate directions.
+4. **Why add rather than concatenate.**
+5. **What adding still costs**, which leads straight into the relative methods.
+
+<Lesson5 client:visible scene="adding" image={imgpe_08_adding} alt={"Panel 1: two 2-D arrow sums. Word A [0.6, 0.8] plus position P [0.8, 0.6] and word B [0.8, 0.6] plus position Q [0.6, 0.8] both end at [1.4, 1.4], so the sum hides which word and which position it came from. Panel 2: word x = [0.9, 0.3, 0, 0] uses numbers 1–2, position p_5 = [0, 0, −0.959, 0.284] uses numbers 3–4; their sum [0.9, 0.3, −0.959, 0.284] is the two side by side; keeping numbers 1–2 gives back the word and keeping numbers 3–4 gives back the position; a learned matrix can keep some directions and drop others. Panel 3: average absolute cosine between two random directions: 0.64 in 2 dimensions, 0.42 in 4, 0.10 in 64 and 0.04 in 512"} />
+
+<div class="fig-caption">
+
+*A sum loses its parts only when they share directions (panel 1). In separate directions, the sum is the two parts side by side and a matrix can read either one (panel 2). With hundreds of dimensions there is plenty of room for both (panel 3).*
+
+</div>
+
+### The worry: a sum can hide its parts
+
+- With single numbers it is obvious: $5 = 2 + 3 = 1 + 4$. From the 5 alone you cannot get the parts back.
+- Vectors can do the same when the two parts **share directions** (panel 1 of the figure). Word A $[0.6, 0.8]$ at position P $[0.8, 0.6]$ and word B $[0.8, 0.6]$ at position Q $[0.6, 0.8]$ both enter as $[1.4, 1.4]$. Two different (word, position) pairs give the model exactly the same input, and nothing later can separate them.
+- So adding is only safe if the word part and the position part **do not overlap**.
+
+### Why it works anyway: different directions, read by a matrix
+
+- **Separate directions lose nothing** (panel 2). Let the word use numbers 1–2 and the position use numbers 3–4: $x = [0.9, 0.3, 0, 0]$ and $p_5 = [0, 0, -0.959, 0.284]$. The sum $[0.9, 0.3, -0.959, 0.284]$ is just the two written side by side.
+- **Reading one part is a matrix multiply.** A matrix that keeps numbers 1–2 and zeroes the rest returns the word; one that keeps numbers 3–4 returns the position. The query, key and value matrices $W_Q$, $W_K$, $W_V$ are learned matrices of exactly this kind. So one head can learn to read mostly position (a previous-token head), and another mostly the word.
+- **Real models don't use separate slots, but nearly separate directions.** In many dimensions there is room for that (panel 3). Two random directions have an average $|\cos|$ of 0.64 in 2 dimensions but only 0.04 in 512, close to $1/\sqrt{512} = 0.044$. Almost any two directions are almost perpendicular, so a word part and a position part can sit side by side in the same vector without interfering much.
+
+### Why add rather than concatenate
+
+- **Concatenation** writes the two side by side, $[x;\ p]$: perfectly separate, but the vector gets wider. Either every layer grows from $d$ to $d + d_{\text{pos}}$ numbers, or the word part shrinks to make room.
+- **For the first matrix the two are nearly the same.** Split the matrix applied to $[x;\ p]$ into a top block for $x$ and a bottom block for $p$:
+
+$$
+[x;\ p]\,W = x\,W_{\text{top}} + p\,W_{\text{bottom}}, \qquad (x + p)\,W = x\,W + p\,W
+$$
+
+  Concatenation gives each part its own matrix. Adding uses one matrix for both, but when $x$ and $p$ live in different directions, $W$ acts on the word directions and on the position directions separately, which is the same thing. Adding with separate directions *is* concatenation, inside a fixed width.
+- **Adding lets training choose the split.** Instead of fixing how many numbers belong to position, the model decides how many directions to give it (about 11 in GPT-2, by the estimate above).
+- The original paper gives no deeper reason than making the code the same size as the embedding "so that the two can be summed", and there is no settled head-to-head result between the two choices. Adding is the cheap choice, and the measurements above show why it loses little.
+
+<NoteBox kind="recall">
+
+**Recall:** Adding a position code gives the model one vector, $x + p$. A sum hides its parts only when they share directions; in separate directions it is the two parts side by side, and a learned matrix ($W_Q$, $W_K$, $W_V$) can read either one. With hundreds of dimensions almost any two directions are nearly perpendicular, and trained models use that: position sits in a few directions (about 11 in GPT-2), nearly orthogonal to the word directions, and is readable with a linear map. Adding is concatenation inside a fixed width, with the split chosen by training. Its cost is the word-with-position cross terms in every score, which carry little; removing them leads to methods that put position into the score directly.
+
+</NoteBox>
+
+The codes so far were either a fixed formula (sinusoids) or one of the obvious tries. The last absolute method lets training choose the codes too: learned position embeddings.
+
+<Checkpoint q={"When does adding a position to a word lose nothing?"}>
+When the two use separate directions. The sum is then the two side by side, and a learned matrix can read either one.
+</Checkpoint>
+
+## 7. Let training choose the codes: learned position embeddings
+
+Every code so far was designed by hand: a count, a fraction, binary digits, clock hands. Each design fixed one problem and showed the next. The last absolute method stops designing: it gives every position a free vector and lets training decide what it should be.
+
+The plan:
+
+1. **The idea:** a table with one trainable row per position.
+2. **How training fills the rows.**
+3. **What training makes of them:** as good as sinusoids, and sometimes similar in shape.
+4. **Its limits:** a hard length cap, rows that get little training, and still absolute.
+
+<Lesson5 client:visible scene="learned" image={imgpe_09_learned} alt={"Panel 1: a table of position vectors p_0, p_1, p_2, …, p_5, …, p_L−1, one row of trainable numbers per position; the token dog at position 5 reads row 5 and adds it; training changes the rows like any other weight, and row t only learns from tokens at position t. Panel 2: rows p_L−2 and p_L−1 exist, then the end of the table; p_L and p_L+1 have no row; sinusoids still give a code past L, but a learned table gives nothing, so the input cannot even be built; GPT-2 has L = 1,024 and BERT L = 512. Panel 3: in BERT, positions 0–127 are reached in 100% of training steps and positions 128–511 in only 10%, because 90% of steps use length 128 and 10% use 512"} />
+
+<div class="fig-caption">
+
+*A learned code is a lookup table (panel 1). It ends where the table ends (panel 2), and a row is only as good as the training that reached its position (panel 3).*
+
+</div>
+
+### The idea: a table with one row per position
+
+- **Keep a matrix $P$ with $L$ rows**, one for each position $0, 1, \dots, L - 1$, and $d_{\text{model}}$ numbers per row. Row $t$ is the position code: $p_t = P[t]$.
+- **The input is built exactly as before:** $x + p_t$, the word vector plus the row for its position. Only the source of $p_t$ changed: a lookup instead of a formula.
+- **It is the same trick as the word embeddings.** A word's vector is a row of the vocabulary table, looked up by the word's id; a position's vector is a row of the position table, looked up by the position number.
+- **Who uses it.** Vaswani et al. tested it as an alternative to sinusoids, building on Gehring et al. (2017). GPT-1: "We used learned position embeddings instead of the sinusoidal version proposed in the original work." BERT builds each input "by summing the corresponding token, segment, and position embeddings" with $L = 512$. GPT-2 raised the table to 1,024 rows: "We also increase the context size from 512 to 1024 tokens."
+
+### How training fills the rows
+
+- **The rows start random** and are updated by gradient descent, like every other weight.
+- **Row $t$ only learns from tokens at position $t$.** In the input $x + P[t]$, row $t$ appears only where some token sits at position $t$. So its gradient is the sum of the gradients at those inputs:
+
+$$
+\frac{\partial \text{loss}}{\partial P[t]} = \sum_{\text{tokens at position } t} \frac{\partial \text{loss}}{\partial (x + p_t)}
+$$
+
+- **Nothing ties one row to the next.** The sinusoidal code had a rule: $p_{t+k}$ is $p_t$ turned by a fixed angle (Step 4). A table has no such rule; if $p_5$ and $p_6$ end up similar, it is because training made them so.
+
+### What training makes of them
+
+- **As good as sinusoids on the original task.** On English-to-German translation the base model scored 25.8 BLEU with sinusoids and 25.7 with learned embeddings, with the same perplexity (4.92): "nearly identical results" (Vaswani et al., Table 3, row E).
+- **In GPT-2, training rediscovers something like the clock hands.** Wang & Chen (2020) found that GPT-2's learned table has "obvious periodic patterns along with position orders", as the sinusoids do, and a linear map recovers the position number from a row with a mean error of 1.03 positions.
+- **In BERT, much less structure.** BERT's rows "are similar to the positions nearby but have no explainable patterns in long-term relations", and the linear map's error is 34.14 positions.
+- **So the table is free to fit the task**, and that freedom is its strength: it can learn whatever position signal the training data rewards. The limits come from the same freedom.
+
+### Its limits
+
+- **A hard length cap.** The table has $L$ rows, so position $L$ has no code at all (panel 2). This is worse than limit 2 of the sinusoidal code: sinusoids give a code past $L$ that the model reads badly; a learned table cannot even build the input. GPT-2 cannot read token 1,025 without new rows and more training.
+- **Rows get only the training their position gets.** Because row $t$ learns only from tokens at position $t$, a position that training rarely reaches gets a poorly trained row. BERT shows it directly (panel 3): "we pre-train the model with sequence length of 128 for 90% of the steps. Then, we train the rest 10% of the steps of sequence of 512 to learn the positional embeddings." Rows 0–127 are updated in every step; rows 128–511 in only one step in ten.
+- **Extra weights.** The table holds $L \times d_{\text{model}}$ numbers: $512 \times 768 = 393{,}216$ in BERT-base and $1{,}024 \times 768 = 786{,}432$ in GPT-2 small, under 1% of GPT-2's 124M parameters. Small, but it grows with every position added.
+- **Still absolute.** Each row is the code of one position, added to the word, so limit 1 applies unchanged: the score mixes words with absolute positions, and "same words, same gap" gives the same score only if training happens to make it so. Without the turning rule, it is not even guaranteed for the position, position part.
+
+<NoteBox kind="recall">
+
+**Recall:** A learned position embedding is a table with one trainable row per position; the input is $x + P[t]$, the same lookup as word embeddings. Row $t$ learns only from tokens at position $t$, and nothing ties neighbouring rows together. It works as well as sinusoids on translation (25.7 vs 25.8 BLEU), and in GPT-2 it learns periodic, linearly readable codes. But the table ends at $L$ (512 in BERT, 1,024 in GPT-2), so later positions have no code at all; rows for rarely seen positions are poorly trained (BERT trains rows past 128 in only 10% of steps); and it is still absolute, so the score mixes word and position.
+
+</NoteBox>
+
+### Where the absolute codes leave us
+
+Each try answered some of the questions the earlier ones raised; here is the full table:
+
+| What the code must do | Count $t$ | Divide $t/N$ | Binary | Sinusoids | Learned |
+|---|---|---|---|---|---|
+| Give every position a different code | yes | yes, within one sequence | yes | yes | yes, up to $L$ |
+| Stay small, so the word can still be read | no | yes | yes | yes | yes |
+| Depend only on the position, not the length | yes | no | yes | yes | yes |
+| Give nearby positions nearby codes | yes | yes | no | yes | only if training makes it so |
+| Make the same distance look the same everywhere | no | no | no | in $p_i \cdot p_j$, not in the score (limit 1) | no |
+| Still make sense past the training length | no | no | partly | codes exist, models fail (limit 2) | no code at all |
+
+Two rows are still open for every absolute code, because every one of them labels a token with *where it is* and adds the label to the word. The score then mixes word and place, and "the same distance" is something the model has to learn. The relative methods take the other path: they leave the word vectors alone and put the gap $i - j$ into the attention score itself (Shaw et al., T5, ALiBi), or turn the query and key so that only the gap survives (RoPE).
+
+<Checkpoint q={"GPT-2 is given token number 1,025. What does its learned table return?"}>
+Nothing. The table has 1,024 rows, so there is no code for this position and the input cannot be built.
+</Checkpoint>
+
+## Sources
+
+- Vaswani et al. (2017), *Attention Is All You Need*, NeurIPS 2017. Section 3.5: position must be injected because the model has no recurrence or convolution; encodings have dimension $d_{\text{model}}$ "so that the two can be summed"; wavelengths "form a geometric progression from $2\pi$ to $10000 \cdot 2\pi$"; sinusoids chosen so $PE_{pos+k}$ is a linear function of $PE_{pos}$ and because they "may allow the model to extrapolate". https://arxiv.org/abs/1706.03762
+- Press, Smith & Lewis (2022), *Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation*, ICLR 2022. Section 2.1: a sinusoidal language model "cannot extrapolate to more than a few dozen tokens beyond L". https://arxiv.org/abs/2108.12409
+- Wang & Chen (2020), *What Do Position Embeddings Learn? An Empirical Study of Pre-Trained Language Model Positional Encoding*, EMNLP 2020. Section 4.1.1 and Table 1: linear regression recovers absolute positions from learned position embeddings (mean error GPT-2 1.03, BERT 34.14); "can actually be modeled by a linear model". https://arxiv.org/abs/2010.04903
+- Song & Zhong (2024), *Uncovering hidden geometry in Transformers via disentangling position and context*, arXiv 2310.04861. Section 1.1: hidden states split into a positional basis and a context basis; Section 2 and Table 1: the two are "nearly orthogonal" (average cosine about 0.04–0.05 for GPT-2 and BERT); positional basis "low-dimensional, continuous, and often spiral", GPT-2 rank estimate 11.38. https://arxiv.org/abs/2310.04861
+- Ke, He & Liu (2021), *Rethinking Positional Encoding in Language Pre-training* (TUPE), ICLR 2021. Section 3.1, Eq. (6): the four-term expansion; Figure 2: word-to-position and position-to-word terms "look uniform across positions"; Eq. (7): untied word and position correlations; Table 1: GLUE average 84.47 vs 82.96. https://arxiv.org/abs/2006.15595
+- Vaswani et al. (2017), Table 3, row (E): learned positional embeddings instead of sinusoids, 4.92 perplexity and 25.7 BLEU vs 25.8 for the base model; Section 6.2: "nearly identical results to the base model".
+- Gehring, Auli, Grangier, Yarats & Dauphin (2017), *Convolutional Sequence to Sequence Learning*, ICML 2017. Learned position embeddings added to word embeddings; reference [9] for the learned variant in Vaswani et al. https://arxiv.org/abs/1705.03122
+- Radford, Narasimhan, Salimans & Sutskever (2018), *Improving Language Understanding by Generative Pre-Training* (GPT-1). Section 4.1: "We used learned position embeddings instead of the sinusoidal version proposed in the original work."
+- Radford, Wu, Child, Luan, Amodei & Sutskever (2019), *Language Models are Unsupervised Multitask Learners* (GPT-2). Section 2.3: "We also increase the context size from 512 to 1024 tokens."
+- Devlin, Chang, Lee & Toutanova (2019), *BERT*, NAACL 2019. Section 3: input "constructed by summing the corresponding token, segment, and position embeddings"; Appendix A.2: sequence length 128 for 90% of steps, then 512 for the rest "to learn the positional embeddings". https://arxiv.org/abs/1810.04805
+- Kazemnejad (2019), *Transformer Architecture: The Positional Encoding* (blog). Teaching source: criteria for a position encoding, and binary bits as the discrete version of the sinusoids. https://kazemnejad.com/blog/transformer_architecture_positional_encoding/
+- Fleetwood (2024), *You could have designed state of the art positional encoding* (Hugging Face blog). Teaching source: integer → binary → sinusoidal path. https://huggingface.co/blog/designing-positional-encoding
+- Haviv, Ram, Press, Izsak & Levy (2022), *Transformer Language Models without Positional Encodings Still Learn Positional Information*, Findings of EMNLP 2022. Abstract and Figure 1: causal language models without position encoding are competitive (perplexity 13.10 vs 12.51–13.05, 1.3B parameters). https://arxiv.org/abs/2203.16634
+- Clark, Khandelwal, Levy & Manning (2019), *What Does BERT Look At? An Analysis of BERT's Attention*, BlackboxNLP 2019. Section 3.1: heads with more than 50% attention on the previous or next token. https://arxiv.org/abs/1906.04341
+- Voita, Talbot, Moiseev, Sennrich & Titov (2019), *Analyzing Multi-Head Self-Attention: Specialized Heads Do the Heavy Lifting, the Rest Can Be Pruned*, ACL 2019. Section 5.1: positional heads (largest weight on an adjacent token at least 90% of the time) correspond largely to the most important heads. https://arxiv.org/abs/1905.09418

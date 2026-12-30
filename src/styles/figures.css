@@ -11,6 +11,7 @@
 	--fig-red: #ef7b76;
 	--fig-grey: #8b93a9;
 	--fig-tan: #cbb27a;
+	--fig-pink: #e48abf;
 }
 :root[data-theme='light'] {
 	--fig-blue: #1f6fd0;
@@ -20,6 +21,7 @@
 	--fig-red: #c73a3a;
 	--fig-grey: #6b7285;
 	--fig-tan: #8a6a22;
+	--fig-pink: #b0357d;
 }
 
 .figp-top {
@@ -104,6 +106,20 @@
 	transition:
 		stroke-dashoffset 0.6s ease-in-out,
 		opacity 0.15s;
+}
+.fk-line.is-slow {
+	transition-duration: 1.8s, 0.15s;
+}
+.fk-rot {
+	transition:
+		transform 0.9s var(--fn-ease),
+		opacity 0.4s;
+}
+.fk-rot.is-slow {
+	transition-duration: 2.2s, 0.4s;
+}
+.fk-arc {
+	transition: stroke-dasharray 0.9s var(--fn-ease);
 }
 .fk-dash {
 	stroke-dasharray: 5 5;

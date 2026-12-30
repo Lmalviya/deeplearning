@@ -1,262 +1,614 @@
 ---
-title: RoPE (Rotary Position Embedding)
-description: Rotate each query and key by an angle proportional to its position so that their dot product depends only on the distance between them — the derivation, the efficient implementation, why only Q and K, and the real reason it breaks past the training length.
-tags: [transformers, positional-encoding, llm]
-level: intermediate
-prerequisites: [transformers/position/sinusoidal-pe]
-related: [transformers/position/rope-extensions, transformers/position/alibi, transformers/efficient-attention/multi-head-latent-attention, transformers/efficient-attention/kv-cache]
-created: 2026-12-02
-last_reviewed: 2026-12-02
-review_interval_days: 14
+title: 'RoPE: Rotate the Query and the Key'
+format: learn
+concept_links: false
 sidebar:
-  order: 6
-tldr:
-  - "Split each $q$ and $k$ into 2-D pairs; rotate pair $i$ of a token at position $m$ by angle $m\\theta_i$, with $\\theta_i=\\text{base}^{-2i/d}$ (base 10,000 originally)."
-  - "Then $\\langle R_mq,R_nk\\rangle=q^\\top R_{n-m}k$: the score depends on content and the **offset** only. Absolute mechanism, relative result."
-  - "Zero parameters, norm-preserving, applied to **Q and K only** (V is the payload), in every layer, before the attention kernel and before keys enter the KV cache."
-  - "Breaks past the training length because the **slow** pairs (wavelength > L: 18 of 64 for LLaMA-2) meet angles they never saw, not because fast pairs alias."
-  - "Default in LLaMA, Mistral, Qwen, Gemma, DeepSeek; long context comes from base scaling, PI, YaRN (see RoPE extensions)."
-key_formulas:
-  - label: Rotation of one pair at position m
-    tex: 'R(m\theta_i)=\begin{bmatrix}\cos m\theta_i&-\sin m\theta_i\\\sin m\theta_i&\cos m\theta_i\end{bmatrix},\qquad \theta_i=\text{base}^{-2i/d}'
-  - label: Relative property
-    tex: '(R_mq)^\top(R_nk)=q^\top R_m^\top R_nk=q^\top R_{n-m}k'
-  - label: Element-wise form
-    tex: '\mathrm{RoPE}(x,m)=x\odot\cos(m\theta)+\mathrm{rot}(x)\odot\sin(m\theta),\quad \mathrm{rot}(x)=[-x_2,x_1,-x_4,x_3,\dots]'
-quick_gotchas:
-  - "Two layouts exist (interleaved pairs vs rotate-half); weights converted between them must permute W_Q and W_K."
-  - "Compute the rotation in FP32; BF16 angles at large positions lose precision."
-  - "Keys are cached after rotation; changing RoPE scaling invalidates a cache."
-coverage:
-  covered: [definition, motivation, math, code, tradeoffs, failure-modes, interview]
-  added: [visual, cost, production]
-  thin: []
-sources:
-  - re/Attention_and_Position/positional_encodings/Lesson_6.md (all)
-  - llm_basic/04_positional_embedding.ipynb § RoPE — Limitations
-  - LLM_Training/01_PreTraining/lesson_05.md § 2 RoPE refresher
-references:
-  - title: Su et al. (2021). RoFormer — Enhanced Transformer with Rotary Position Embedding
-    url: https://arxiv.org/abs/2104.09864
-  - title: EleutherAI (2021). Rotary Embeddings — A Relative Revolution (blog)
-    url: https://blog.eleuther.ai/rotary-embeddings/
-  - title: Peng et al. (2023). YaRN (frequency analysis of why RoPE fails past L)
-    url: https://arxiv.org/abs/2309.00071
-  - title: Xiong et al. (2023). Effective Long-Context Scaling of Foundation Models (base frequency)
-    url: https://arxiv.org/abs/2309.16039
+  order: 3
+  label: 'RoPE'
+level: intermediate
+prerequisites: [transformers/position/positional-encoding, transformers/position/relative-position-and-alibi]
+related: [transformers/position/rope-extensions, transformers/attention/kv-cache-mqa-gqa-mla]
+created: 2026-12-30
+last_reviewed: 2026-12-30
 practice:
   recall:
-    - q: How does RoPE encode position?
-      a: "It splits q and k into d/2 two-dimensional pairs and rotates pair i of a token at position m by angle m·θ_i, θ_i = base^(−2i/d). Rotation is applied after the Q/K projections, in every layer, before the dot product."
-    - q: Prove that RoPE scores depend only on the offset.
-      a: "Rotations are orthogonal, so R_mᵀ = R_{−m}, and they compose additively: R_{−m}R_n = R_{n−m}. Hence (R_m q)ᵀ(R_n k) = qᵀR_mᵀR_n k = qᵀR_{n−m}k, a function of q, k and n − m only."
-    - q: Why rotate Q and K but not V?
-      a: "Position must affect which tokens match, which is decided by q·k. V is the payload passed on after matching; rotating it would make the delivered content depend on absolute position without helping the scores."
-    - q: Is RoPE absolute or relative?
-      a: "Both: the mechanism is absolute (each vector is rotated by its own position) and the result is relative (scores depend only on n − m)."
+    - q: 'Derive why the RoPE score depends only on the gap.'
+      type: concept
+      level: 2
+      a: |
+        **Rotate:** $q''_i = q_i R_i$ and $k''_j = k_j R_j$.
+
+        **Score:** $(q_i R_i)(k_j R_j)^\top = q_i\,R_i R_j^\top\,k_j^\top$.
+
+        **Join:** a transposed rotation goes backwards, so $R_i R_j^\top = R_{i-j}$. Position enters only through $i - j$.
+    - q: 'Why does RoPE rotate the query and the key, but not the value?'
+      type: why
+      level: 2
+      a: |
+        Query and key decide **how much** to read, and there the two rotations join into the gap. The value is **what** is read.
+
+        A rotated value has no partner to join with, so the absolute position would stay in the output.
+    - q: '"A rotation keeps angles, so RoPE cannot change the score." What is wrong with this?'
+      type: trap
+      level: 2
+      a: |
+        Angles are kept only when both arrows rotate by the **same** amount. The query and the key rotate by their own positions, and these differ.
+
+        The shared part cancels. The extra part, which comes from the gap, does change the angle and the score.
+    - q: 'Why does each pair of numbers get its own speed?'
+      type: why
+      level: 1
+      a: |
+        One speed cannot read every gap. A fast pair shows single steps but soon comes full circle. A slow pair shows large gaps but barely moves in one step.
+
+        The score adds up all pairs, so together they cover both.
   grill:
-    - q: Why does a RoPE model fail beyond its training length?
-      a: "Fast pairs (wavelength ≪ L) have cycled through every angle many times during training, so nothing is new for them. Slow pairs whose wavelength exceeds L never completed a turn; beyond L they produce angles never seen. For LLaMA-2 (d = 128, base 10⁴, L = 4,096) that is 18 of 64 pairs. Out-of-range angles in those pairs corrupt scores in every layer. Extensions (PI, NTK-by-parts, YaRN) rescale exactly those dimensions."
-    - q: Can RoPE be combined with linear attention?
-      a: "Yes, approximately. Because R_m acts on q alone and R_n on k alone, (R_m φ(q))ᵀ(R_n φ(k)) still factorises into per-token features; RoFormer gives this variant. The catch is the normaliser: rotated features can be negative, so RoFormer leaves the denominator unrotated."
-    - q: Why does RoPE clash with MLA's absorption trick?
-      a: "MLA wants to merge W_Q and the key up-projection W_UK into one matrix so attention can run directly on the compressed latent. With RoPE, the position-dependent R_m sits between them (qᵀR_mᵀR_n W_UK c), so no single static matrix exists; DeepSeek adds a separate small RoPE-carrying part of q and k (decoupled RoPE)."
+    - q: 'One pair rotates by 10° per position. The query and the key start 50° apart, on the side that the gap closes. At which gap is their score highest?'
+      type: calculate
+      level: 1
+      a: |
+        The score is $\cos(\phi - \theta \cdot \text{gap})$ times the lengths. It is highest when the rotation has closed the starting angle: $10° \cdot \text{gap} = 50°$, so at gap **5**.
+    - q: 'A RoPE model gives good answers without a KV cache. With the cache, the text turns to nonsense after the first new token. What do you check first?'
+      type: scenario
+      level: 2
+      a: |
+        **The position numbers.** With the cache, the model receives one token at a time, and it is easy to give each one position 0. Then every gap is wrong.
+
+        **Fix:** keep counting from the length of the saved text. The saved keys themselves never need to change.
+    - q: 'RoPE sees only the gap, so why does a model trained on 4,096 tokens fail at 8,192?'
+      type: why
+      level: 2
+      a: |
+        New positions are fine, but a longer text also has **longer gaps**.
+
+        The fast pairs already saw every angle. The slow pairs never finished a circle in training, so the longer gaps take them to angles the model never learned to read.
   runit:
-    - prompt: "For LLaMA-2 (head dim 128, base 10,000, trained at 4,096 tokens), how many of the 64 RoPE frequency pairs have a wavelength longer than the training length?"
+    - prompt: 'The query points at 20° and the key at 100°, both with length 1. Each position is a 10° rotation. What is the score for the query at 101 and the key at 100?'
       code: |
         import numpy as np
-        d, base, L = 128, 10_000.0, 4096
-        theta = base ** (-np.arange(0, d, 2) / d)
-        wavelength = 2 * np.pi / theta
-        print("fastest", wavelength[0].round(2), "slowest", wavelength[-1].round())
-        print((wavelength > L).sum())
-      answer: 18
-      tolerance: 0.001
-      explain: "Pairs 46–63 have wavelengths from ~4,700 to 54,410 tokens, so during 4K training they never completed a full rotation. Beyond 4,096 they produce angles the model has never seen; those are the dimensions that RoPE-extension methods rescale."
-changelog:
-  - date: 2026-12-02
-    summary: Merged RoPE lesson 6, the notebook's six limitations and the LT refresher; corrected the aliasing explanation (slow, not fast, dimensions), the linear-attention claim and the FlashAttention comparison; added the interactive rotation, layout gotcha and practice.
-    sections: []
+        def arrow(deg):
+            a = np.deg2rad(deg)
+            return np.array([np.cos(a), np.sin(a)])
+        q = arrow(20 + 10 * 101)
+        k = arrow(100 + 10 * 100)
+        print(q @ k)
+      answer: 0.342
+      tolerance: 0.005
+      explain: 'The shared 1000° cancels. The query has 10° more, so the angle goes from 80° to 70°, and $\cos 70° = 0.342$. Positions 3 and 2 give the same.'
 ---
 
-import Callout from '../../../../components/Callout.astro';
-import Added from '../../../../components/Added.astro';
-import VectorPlay from '../../../../components/viz/VectorPlay';
-import FunctionPlot from '../../../../components/viz/FunctionPlot';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import QA from '../../../../components/learn/QA.astro';
+import Lesson7 from '../../../../components/figures/Lesson7';
+import imgrope_10_only_the_gap from '../../../../assets/position/rope_10_only_the_gap.png';
+import imgrope_11_score_opened from '../../../../assets/position/rope_11_score_opened.png';
+import imgrope_12_block_diagonal from '../../../../assets/position/rope_12_block_diagonal.png';
+import imgrope_13_pairs_and_speeds from '../../../../assets/position/rope_13_pairs_and_speeds.png';
+import imgrope_14_why_not_value from '../../../../assets/position/rope_14_why_not_value.png';
+import imgrope_15_kv_cache from '../../../../assets/position/rope_15_kv_cache.png';
+import imgrope_16_past_training from '../../../../assets/position/rope_16_past_training.png';
 
-## The problem
+<NoteBox kind="meta">
 
-The earlier methods each give up something:
+*Builds on: [sinusoidal positions](/transformers/position/positional-encoding/), [relative position and ALiBi](/transformers/position/relative-position-and-alibi/), [multi-head attention](/transformers/attention/multi-head-attention/), the [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/)*\
+*Paper: Su et al. (2021), "[RoFormer: Enhanced Transformer with Rotary Position Embedding](https://arxiv.org/abs/2104.09864)"*
 
-- **Absolute** ([sinusoidal](/transformers/position/sinusoidal-pe/), [learned](/transformers/position/learned-pe/)): position is mixed into the input once; the model must infer distance from two absolute positions.
-- **Relative biases** ([T5](/transformers/position/relative-position-bias/), [ALiBi](/transformers/position/alibi/)): a separate term added on top of the score, either learned and clipped, or a fixed content-blind penalty.
+</NoteBox>
 
-Ideally, position would live **inside** the $q\cdot k$ dot product, so the score depends on content and on relative distance naturally, with no extra term and no parameters.
+## 1. Where can the gap go?
 
-## The key idea
+[The last lesson](/transformers/position/relative-position-and-alibi/) gave us two facts:
 
-[Sinusoidal encoding](/transformers/position/sinusoidal-pe/) showed that shifting position by $k$ is a **rotation**. RoPE uses that directly: rotate the query and the key by angles proportional to their positions. Rotations compose, so in the dot product the two absolute angles cancel down to their difference.
+- **What matters is the gap** between two tokens, not the position of each one.
+- **The gap belongs in the attention score**, because the score is made once for each pair of tokens.
 
-## How it works
+ALiBi puts it there as a separate penalty, next to the match: $q \cdot k - m \cdot \text{distance}$. The match does not know about the gap, and the penalty does not know about the words. So every word pays the same.
 
-### Two dimensions
-
-Rotate a 2-D query at position $m$ by $m\theta$, and a key at position $n$ by $n\theta$:
-
-$$
-R_mq=\begin{bmatrix}\cos m\theta&-\sin m\theta\\\sin m\theta&\cos m\theta\end{bmatrix}\begin{bmatrix}q_1\\q_2\end{bmatrix}
-$$
-
-Their dot product:
-
-$$
-(R_mq)^\top(R_nk)=q^\top R_m^\top R_nk=q^\top R_{n-m}k
-$$
-
-because rotations are orthogonal ($R_m^\top=R_{-m}$) and add their angles ($R_{-m}R_n=R_{n-m}$). The absolute positions $m$ and $n$ have vanished; only the offset remains.
-
-<VectorPlay
-	client:visible
-	mode="rope"
-	caption="Move the positions of q and k together: the vectors spin, but the score stays the same as long as the offset m − n is unchanged. Change the offset and the score changes."
-/>
-
-### All dimensions
-
-A $d$-dimensional head is split into $d/2$ pairs, each rotated at its own frequency, the same spectrum as sinusoidal encoding:
+We want the gap **inside** the match, so that each word can react to it in its own way. To see where it could go, look at what the match is made of:
 
 $$
-\theta_i=\text{base}^{-2i/d},\qquad R_m=\mathrm{diag}\big(R(m\theta_0),\dots,R(m\theta_{d/2-1})\big)
+q \cdot k = |q|\;|k|\;\cos\phi
 $$
 
-Fast pairs (small $i$) distinguish neighbours; slow pairs encode long distances. Each pair contributes $q^{(i)\top}R((n-m)\theta_i)k^{(i)}$ to the score.
+- $q$ is the query of the token that is looking, and $k$ is the key of the token it looks at. Both come from the words only; no position has been added.
+- $|q|$ and $|k|$ are the lengths of the two arrows.
+- $\phi$ (phi) is the angle between them.
 
-<Added>
-Measured with random 8-dimensional $q$ and $k$: positions (5, 2) and (105, 102) give exactly the same score, −1.5865, and the rotated vector keeps its norm (1.8627 before and after). Rotation changes direction only, so RoPE never changes the scale of q or k.
-</Added>
+So there are only two places to put the gap: the lengths or the angle.
 
-### Efficient implementation
+**The length is a poor place.** A length belongs to **one** token, but a gap belongs to **two**. If position made one key longer, its score would grow in size with *every* query, near or far. That says "this token is louder", not "this token is one step before you".
 
-No $d\times d$ matrix is ever built. For each pair, $(x_{2i},x_{2i+1})\mapsto(x_{2i}\cos-x_{2i+1}\sin,\ x_{2i}\sin+x_{2i+1}\cos)$, which is one element-wise expression:
+**The angle is a natural place.** An angle is always **between two** arrows, just as a gap is always between two tokens. One arrow alone has no angle to another, and one token alone has no gap.
+
+So the plan is: **leave the lengths to the words, and let the gap change the angle.**
+
+One difficulty is left. We want the angle to change by the gap, but the query and the key are made separately, and neither knows where the other one is. A token knows only its **own** position. How can two arrows end up at an angle that depends on their gap, if each one can use only its own position?
+
+<NoteBox kind="recall">
+
+**Recall:** A dot product is made of two lengths and the angle between the arrows. A length belongs to one token, so changing it makes that token louder for everyone. An angle belongs to a pair, just like a gap. So RoPE leaves the lengths alone and puts the gap into the angle, inside the match itself. ALiBi keeps the gap outside the match, which is why every word pays the same.
+
+</NoteBox>
+
+<Checkpoint q={"Why is the length of an arrow a poor place for the gap?"}>
+A length belongs to one token, so a longer key would score higher in size with every query, near or far. A gap belongs to two tokens, just like an angle.
+</Checkpoint>
+
+## 2. RoPE in words: every token rotates by its own position
+
+RoPE's rule is short:
+
+<NoteBox kind="takeaway">
+
+**Rotate each query and each key by a fixed angle times its own position.**
+
+</NoteBox>
+
+Say the fixed angle is 10°. The token at position 1 rotates by 10°, at position 2 by 20°, at position 3 by 30°, and so on. Every token follows the same rule, and it needs only its own position.
+
+**Why is that enough to show the gap?** Let the token at position 3 look at the token at position 2.
+
+- The key, at position 2, rotates by 20°.
+- The query, at position 3, rotates by 30°.
+- **Both** have rotated by 20°. Rotating two arrows together does not change the angle between them.
+- The query has rotated by **10° more**. Only this extra part changes the angle, and it comes from the one step between them.
+
+Now put the same two words at positions 100 and 101. The rotations are much bigger, 1000° and 1010°, but the part they share is bigger too. The extra part is still 10°. **The shared rotation cancels, and only the gap is left.**
+
+<Lesson7 client:visible scene="onlyTheGap" image={imgrope_10_only_the_gap} alt={"Four circles, each with a query arrow and a key arrow; one position is a 10° rotation. Panel 1, before any rotation: the angle between them is 80°. Panel 2, key at 2 and query at 3: the query rotates 30° and the key 20°, the angle is 70°. Panel 3, key at 100 and query at 101: the query rotates 1010° and the key 1000°, both point somewhere else, but the angle is again 70°. Panel 4, key at 2 and query at 7: the query rotates 70° and the key 20°, the angle is 30°"} />
+
+<div class="fig-caption">
+
+*Dashed: the arrows before rotation. Panels 2 and 3: a different place in the text, but the same gap and the same angle. Panel 4: a different gap, a different angle.*
+
+</div>
+
+So three things happen to the score:
+
+| What changes | Lengths | Angle | Score |
+|---|---|---|---|
+| The phrase moves, the gap stays | same | same | **same** |
+| The gap changes | same | different | **can change** |
+| The words change | can change | can change | **can change** |
+
+This is exactly what we wanted from the last lesson: the score depends on the words and the gap, and not on where the phrase sits.
+
+**Direction counts too.** If the key comes one step **after** the query, then the key gets the extra 10° instead. The angle goes from 80° to 90°, not to 70°. So before and after are different.
+
+<NoteBox kind="watch">
+
+**Watch out:** it is easy to say "rotation keeps the angle the same". That is only half true. Compared with **no rotation**, the angle does change: from 80° to 70° in the picture. If it did not, RoPE would tell the model nothing. The angle stays the same only when the phrase **moves** and the gap does not change.
+
+</NoteBox>
+
+**What about adding, as the sinusoidal code did?** Adding a position vector changes the length and the direction of an arrow, and by a different amount for each word. So nothing cancels when the phrase moves. A rotation turns every arrow by the same amount at the same position, whatever the word is. That is why the shared part can cancel.
+
+<NoteBox kind="recall">
+
+**Recall:** RoPE rotates each query and key by a fixed angle times its own position. Two tokens share most of that rotation, and a shared rotation does not change the angle between them. Only the extra rotation is left, and it depends only on the gap. So the same words at the same gap get the same score anywhere in the text, a different gap gives a different angle, and before and after are told apart.
+
+</NoteBox>
+
+<Checkpoint q={"A phrase moves from positions 2 and 3 to positions 100 and 101. Both arrows now rotate much further. Why is the score the same?"}>
+Both arrows share the extra rotation, and a shared rotation does not change the angle between them. The gap is still one step, so the angle is the same.
+</Checkpoint>
+
+## 3. The math: open up the score and find the gap
+
+First follow what the model computes. Then open up the score and see where the two rotations go. The token at position $i$ (the query) is looking at the token at position $j$ (the key).
+
+| Symbol | Meaning | Shape |
+|---|---|---|
+| $x_i$, $x_j$ | the token vectors, with no position added | $1 \times d_{\text{model}}$ |
+| $W_Q$, $W_K$ | the learned projections of one head | $d_{\text{model}} \times d$ |
+| $q_i$, $k_j$ | the query and the key | $1 \times d$ |
+| $R_t$ | the rotation for position $t$; fixed, not learned | $d \times d$ |
+| $q'_i$, $k'_j$ | the rotated query and key | $1 \times d$ |
+
+### Forward: what the model computes
+
+1. **Project**, as in ordinary attention: $\quad q_i = x_i W_Q, \quad k_j = x_j W_K$
+2. **Rotate** each one by its own position: $\quad q'_i = q_i R_i, \quad k'_j = k_j R_j$
+3. **Score** with the ordinary dot product: $\quad \text{score}_{ij} = q'_i\,{k'_j}^\top \quad$ (the division by $\sqrt{d}$ is left out)
+
+Only step 2 is new. So far, one side knows only $i$ and the other knows only $j$.
+
+### Backward: open up the score
+
+Put in what $q'_i$ and $k'_j$ are made of. A transpose swaps the order, $(k_j R_j)^\top = R_j^\top k_j^\top$. Then move the brackets:
 
 $$
-\mathrm{RoPE}(x,m)=x\odot\cos(m\theta)+\mathrm{rot}(x)\odot\sin(m\theta),\qquad\mathrm{rot}(x)=[-x_2,x_1,-x_4,x_3,\dots]
+\text{score}_{ij} = (q_i R_i)(k_j R_j)^\top = q_i\,\big(R_i R_j^\top\big)\,k_j^\top
 $$
 
-```python
-import torch
+The two rotations now stand next to each other. **This is where $i$ and $j$ finally meet.** What do they make together?
 
-def rope_cache(d_head, max_len, base=10_000.0):
-    theta = base ** (-torch.arange(0, d_head, 2).float() / d_head)       # (d/2,)
-    angles = torch.outer(torch.arange(max_len).float(), theta)           # (N, d/2)
-    return angles.cos(), angles.sin()
+### Why two rotations become one gap
 
-def apply_rope(x, cos, sin):            # x: (B, h, N, d) ; cos/sin: (N, d/2)
-    x1, x2 = x[..., 0::2], x[..., 1::2]                                  # interleaved pairs
-    out = torch.empty_like(x)
-    out[..., 0::2] = x1 * cos - x2 * sin
-    out[..., 1::2] = x1 * sin + x2 * cos
-    return out
+Look at a single pair of numbers. Rotating it by an angle $a$ is a $2 \times 2$ matrix. Each row says where one axis arrow lands:
 
-# q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)   # then ordinary attention
+$$
+R(a) = \begin{pmatrix} \cos a & \sin a \\ -\sin a & \cos a \end{pmatrix}
+$$
+
+- **A transpose rotates backwards.** Transposing swaps the two $\sin$ entries, so only their signs change. Replacing $a$ by $-a$ does the same, because $\cos(-a) = \cos a$ and $\sin(-a) = -\sin a$. So $R(a)^\top = R(-a)$.
+- **Rotations add up.** Rotating by one angle and then by another is one rotation by their sum.
+
+Position $i$ rotates by $\theta i$, and position $j$ by $\theta j$. So $R_i R_j^\top$ means: go forward $\theta i$, then back $\theta j$. For positions 3 and 2, with 10° per position, that is 30° forward and 20° back, so 10°:
+
+$$
+R_i R_j^\top = R(\theta i)\,R(-\theta j) = R\big(\theta (i - j)\big) = R_{i-j}
+$$
+
+**Two positions went in, and one gap came out.** This works only because both sides use the **same** $\theta$. With different ones, $\theta i - \theta' j$ is not a function of the gap.
+
+Now open up the projections as well:
+
+$$
+\boxed{\;\text{score}_{ij} = x_i \; W_Q \; R_{i-j} \; W_K^\top \; x_j^\top\;}
+$$
+
+<Lesson7 client:visible scene="scoreOpened" image={imgrope_11_score_opened} alt={"Top, forward: x_i goes through W_Q to q_i and through R_i to the rotated q'_i; x_j goes through W_K to k_j and through R_j to the rotated k'_j; the two meet in the score. Middle, backward: the score is opened into (q_i R_i)(R_jᵀ k_jᵀ), the brackets move so the rotations are neighbours, they join into R_(i−j), and opening the projections gives x_i W_Q R_(i−j) W_Kᵀ x_jᵀ. Bottom, the wrong order: rotating before projecting gives x_i R_i W_Q W_Kᵀ R_jᵀ x_jᵀ, where the learned matrices stand between the rotations, so they cannot join"} />
+
+<div class="fig-caption">
+
+*Top: each side uses only its own position. Middle: the rotations meet and only the gap is left. Bottom: with the wrong order they never meet.*
+
+</div>
+
+Compare it with the score that has no position, $x_i W_Q W_K^\top x_j^\top$. RoPE puts one thing in the middle: a rotation by the gap. Nothing was added to the words, so there is no part that mixes a word with an absolute position.
+
+The model never builds $R_{i-j}$, because it would need one for every gap. It rotates each vector once, and the gap appears by itself in the dot product.
+
+<Checkpoint q={"The query rotates by one speed and the key by another. Does the score still depend only on the gap?"}>
+No. The two rotations join into $\theta i - \theta' j$, and this is not a function of $i - j$. Both sides must use the same speed.
+</Checkpoint>
+
+### Why rotate after the projections, and not before?
+
+Try the other order: rotate the word vectors first, then project them. The score becomes
+
+$$
+x_i \; R_i \; \big(W_Q W_K^\top\big) \; R_j^\top \; x_j^\top
+$$
+
+Now the learned matrices stand **between** the two rotations. They can be anything, so the rotations can no longer join, and both positions stay in the score. The absolute position is back.
+
+This is also what went wrong with the sinusoidal code. It goes in **before** the projections, so $W_Q$ and $W_K$ always stand between the two positions. RoPE goes in after them, so nothing stands between its rotations.
+
+<Checkpoint q={"What goes wrong if we rotate the word vectors before the projections?"}>
+$W_Q W_K^\top$ then stands between the two rotations, so they cannot join. Both absolute positions stay in the score.
+</Checkpoint>
+
+### From one pair to a whole head
+
+A real query has $d$ numbers, not 2. Split it into $d/2$ pairs and rotate each pair on its own. Written as one big matrix, $R_t$ has the small rotations on its diagonal and 0 everywhere else:
+
+<Lesson7 client:visible scene="blockDiagonal" image={imgrope_12_block_diagonal} alt={"Left: the 2 × 2 rotation R(a) with rows cos a, sin a and −sin a, cos a. Middle: a query of 8 numbers split into four coloured pairs, above an 8 × 8 matrix with four 2 × 2 rotation blocks on the diagonal and zeros elsewhere; block 1 rotates by θ1 × position, block 2 by θ2, block 3 by θ3, block 4 by θ4. Right: each pair meets only its own block, so in each block R(θp i) R(θp j)ᵀ = R(θp (i − j)), and the score is the sum over the pairs"} />
+
+<div class="fig-caption">
+
+*Each pair meets only its own block; the zeros keep the pairs apart.*
+
+</div>
+
+So the step above happens inside every block, and $R_i R_j^\top = R_{i-j}$ holds for the whole head. Each block may have its own angle per position, $\theta_1, \theta_2, \dots$, as long as the query and the key use the same one in the same block. The next section explains why they should be different.
+
+### How this fixes ALiBi's limit
+
+$R_{i-j}$ is the same for every word, just as ALiBi's penalty was. So why is RoPE better? Because the **starting angle** is not the same. Before the rotation, the query and the key already have an angle $\phi$ (phi) between them, and it comes from the words, through $W_Q$ and $W_K$. For one pair of numbers, the score is
+
+$$
+|q|\;|k|\;\cos\big(\phi - \theta(i - j)\big)
+$$
+
+The score is highest when the rotation has just closed the starting angle, $\theta(i - j) = \phi$. With 10° per step, words that start 10° apart match best at 1 step back, and words that start 50° apart match best at 5 steps back. So the same step can help one pair of words and hurt another. In ALiBi, a step costs every word the same.
+
+<NoteBox kind="recall">
+
+**Recall:** The model projects the words, rotates the query by position $i$ and the key by position $j$, and takes the ordinary dot product. Inside the score the two rotations meet as $R_i R_j^\top$. A transposed rotation goes backwards, so this is $i$ steps forward and $j$ steps back: one rotation by the gap. The score is $x_i W_Q\, R_{i-j}\, W_K^\top x_j^\top$. It works because the rotations come after the projections, so no learned matrix stands between them, and because both use the same $\theta$. For $d$ numbers, $R$ has one $2 \times 2$ rotation per pair on its diagonal. The rotation is the same for every word, but the angle it starts from comes from the words, so each pair of words can have its own best gap.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall: is RoPE absolute or relative?** Both, in different places. **What it does is absolute:** each query and key is rotated by its own position in the text. **What comes out is relative:** in the score, the two rotations join into $R_{i-j}$, so position enters only as the gap. This is useful in practice. The rotation needs nothing but the token's own position, and the score still does not change when the whole phrase moves.
+
+</NoteBox>
+
+## 4. Why rotate pairs, and why at different speeds?
+
+### Why pairs, and not the whole vector?
+
+A rotation happens in a **plane**: one direction turns towards another. A plane needs exactly two numbers. For a vector of 128 numbers, "rotate it by 10°" is not even a complete instruction, because it does not say in which plane.
+
+So RoPE splits the vector into pairs. Each pair is its own small plane, with its own arrow, and each arrow can rotate at its **own speed**. If all 128 numbers had to share one angle, there would be only one speed, and one speed is not enough.
+
+### Why different speeds?
+
+Here is a query of 8 numbers: four pairs, each ten times slower than the one before. The picture shows how far a gap of 1 step and a gap of 44 steps rotate each pair:
+
+<Lesson7 client:visible scene="pairsAndSpeeds" image={imgrope_13_pairs_and_speeds} alt={"A query of 8 numbers split into four coloured pairs. Speeds: 57°, 5.7°, 0.57° and 0.057° per step, with a full circle after 6, 63, 628 and 6,283 steps. Row 1, gap 1: the pairs rotate 57°, 5.7°, 0.6° and 0.06°; the last two look like gap 0. Row 2, gap 44: the first pair makes 7 circles plus 1° and looks like gap 0; the others rotate 252°, 25° and 2.5°, the last again looks like gap 0"} />
+
+<div class="fig-caption">
+
+*Dashed: where the pair started. Grey text: this pair can hardly tell the gap from gap 0.*
+
+</div>
+
+Read it row by row. **At gap 1, only the fast pairs have moved.** **At gap 44, the fastest pair is back where it started**, but the next two have clearly moved. The slowest pair has hardly started; it is there for much longer gaps. No single pair can read every gap, but together they can: like the hands of a clock, fast ones show small steps and slow ones show large ones.
+
+### The formula for $d$ numbers
+
+A head with $d$ numbers has $d/2$ pairs. Pair $p$ rotates by $\theta_p$ radians per position:
+
+$$
+\theta_p = \frac{1}{10000^{\,2(p-1)/d}}, \qquad p = 1, 2, \dots, d/2
+$$
+
+These are the same speeds as in the sinusoidal code. The first pair is the fastest, and each later one is slower by the same factor. The score adds up all the pairs:
+
+$$
+\text{score}_{ij} = \sum_{p=1}^{d/2} |q_p|\;|k_p|\;\cos\big(\phi_p - \theta_p\,(i - j)\big)
+$$
+
+$q_p$ and $k_p$ are pair $p$ of the query and the key, and $\phi_p$ is the angle between them before the rotation. Every pair sees only the gap, so the sum does too.
+
+**What is different from the sinusoidal code?** Only how the speeds are used. The sinusoidal code **adds** sin and cos to the word, once, before the projections. RoPE uses them to **rotate** the query and the key, in every layer, after the projections.
+
+<NoteBox kind="recall">
+
+**Recall:** A rotation needs a plane, and a plane is two numbers, so RoPE splits the vector into pairs and rotates each pair on its own. That also lets each pair have its own speed. Fast pairs show small gaps but soon come full circle; slow pairs show large gaps but barely move in one step; the score adds them up. The speeds, $\theta_p = 1/10000^{2(p-1)/d}$, are the sinusoidal ones, but here they rotate the query and the key instead of being added to the word.
+
+</NoteBox>
+
+<Checkpoint q={"At gap 44, the fastest pair looks as if the gap were 0. Why is this not a problem for the whole score?"}>
+Other pairs are slower and have clearly moved at gap 44. The score adds up all pairs, so together they still show the gap.
+</Checkpoint>
+
+## 5. Why the query and the key, but not the value?
+
+RoPE rotates $q$ and $k$ and leaves $v$ alone. To see why, look at the two jobs inside attention:
+
+$$
+\text{output}_i = \sum_j \underbrace{\alpha_{ij}}_{\text{how much to read}} \; \underbrace{v_j}_{\text{what we read}}
+$$
+
+- **How much to read** is the attention weight $\alpha_{ij}$. It comes from the query and the key. This is where the gap should matter: how far away a word is can make it more or less useful.
+- **What we read** is the value $v_j$, the content of the word. A word means the same thing at position 2 and at position 100.
+
+So position should help decide **which** word to read. It should not change **what** that word says.
+
+### What goes wrong if we rotate the value too?
+
+**The rotation has no partner.** In the score, the query's rotation meets the key's rotation, and the two join into the gap ([section 3](#3-the-math-open-up-the-score-and-find-the-gap)). A value is never multiplied by another rotated vector. It is only weighted and added up:
+
+$$
+\text{output}_i = \sum_j \alpha_{ij}\,\big(v_j R_j\big)
+$$
+
+$R_j$ has nothing to join with, so the absolute position $j$ stays in the output. Move a phrase from the start of the text to position 100. The weights stay the same, but the content that is read is now rotated by a much bigger angle. This is the old problem again: the same phrase gives a different result when it moves.
+
+**The contents also stop adding up properly.** Say the same word appears twice, 18 steps apart, and we read both equally. We should get the meaning of that word. With 10° per step, the two copies point in opposite directions and cancel to zero.
+
+<Lesson7 client:visible scene="whyNotValue" image={imgrope_14_why_not_value} alt={"Panel 1: the value is not rotated, so the word brings the same arrow at position 2 and at position 100. Panel 2: the value is rotated by its position, so the same word points at 60° from position 2 and at 320° from position 100: different content. Panel 3: the same word at positions 2 and 20, rotated 180° apart; the two copies add up to zero"} />
+
+<div class="fig-caption">
+
+*One pair of numbers of the value, at 10° per step.*
+
+</div>
+
+### Could we repair it?
+
+Partly. After adding up the values, we could rotate the output back by the query's position $i$. Then $R_j$ does get a partner, and only the gap is left. So rotating the value is not impossible. But it costs an extra step, and the two copies of the word would still cancel, because they are still rotated differently from each other.
+
+### Is the position lost, then?
+
+If the value says nothing about position, does the model forget where the word was? No. Take *dog bites man*, and a head that has learned to read **one step back**. For *bites*:
+
+1. **The query and key use the gap.** The word one step back, *dog*, gets almost all the weight.
+2. **The value brings the content**, which is just "dog".
+3. **The head tells where it came from.** Each head writes into its own part of the output. This head always reads one step back, so later layers can learn that its part means "the word just before me".
+
+It is like a form with a label and a box:
+
+```
+Word just before me:  [ dog ]
 ```
 
-The original LLaMA code does the same with complex numbers: view each pair as $x_{2i}+ix_{2i+1}$ and multiply by $e^{im\theta_i}$.
+The head is the label, and the value is the answer in the box. The answer does not need to repeat the label. For *man bites dog*, the same box says `[ man ]`, so the order of the words is not lost.
 
-### Only Q and K
+This is clear only when a head reads mostly from one place. If it reads equally from five words, their contents are mixed, and other heads have to say which came first.
 
-Position must influence **which** tokens match, which is decided by $q\cdot k$. $V$ is the payload delivered after matching; rotating it would make the delivered content depend on absolute position and buy nothing for the scores. The rotated keys are what go into the [KV cache](/transformers/efficient-attention/kv-cache/), so each cached key is rotated once.
+<NoteBox kind="recall">
 
-### Absolute and relative at once
+**Recall:** Attention does two things: the query and key decide how much to read from each word, and the value is what is read. The gap belongs to the first job. In the score, the two rotations join into the gap. A rotated value has no partner to join with, so the absolute position would stay in the output, and the same word would bring different content at different places. Copies of the same word could even cancel each other. So the value stays unrotated, and position reaches the output only through the weights.
 
-The mechanism is **absolute** (each token is rotated by its own position); the score is **relative** (it depends on $n-m$). That hybrid gives relative behaviour without any bias term, while keeping attention a plain dot product that any fused kernel can run.
+</NoteBox>
 
-### Long-term decay
+<Checkpoint q={"The value has no position in it. How does the model still know where a word came from?"}>
+Through the weights. A head that has learned to read one step back writes into its own part of the output, so later layers can learn what that part means.
+</Checkpoint>
 
-Summing $\cos((n-m)\theta_i)$ over pairs with different frequencies cancels more and more as the offset grows, so on average far-apart tokens interact less (RoFormer proves an upper bound that decays with distance). The decay is not monotonic: at some offsets the oscillations line up.
+## 6. RoPE and the KV cache
 
-<FunctionPlot
-	client:visible
-	title="Average of cos((n − m)·θᵢ) over 64 pairs (q = k = all-ones)"
-	x={[0, 4000]}
-	y={[-0.2, 1]}
-	xLabel="offset n − m"
-	yLabel="relative score"
-	params={[{ id: 'e', label: 'log₁₀ base', min: 3, max: 7, step: 0.5, value: 4 }]}
-	curves={[{ label: 'score', expr: '(() => { let s = 0; for (let i = 0; i < 64; i++) s += cos(x * pow(10, -e * 2 * i / 128)); return s / 64; })()' }]}
-	caption="Decay with ripples. A larger base slows the decay, so distant tokens stay distinguishable over longer ranges: why LLaMA-3 uses base 500,000."
-/>
+The [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/) saves the keys and values of old tokens, so the model does not compute them again for every new token. This works only if a saved key never has to change.
 
-## Where it breaks
+At first, RoPE seems to break this. The score depends on the gap, and every time we generate a token, the gap to all the old tokens grows by one. So do we have to update all the saved keys at every step?
 
-| Limitation | What happens | What addresses it |
-| --- | --- | --- |
-| Beyond the training length | Scores corrupted in every layer; quality collapses | [RoPE extensions](/transformers/position/rope-extensions/) + long-context fine-tuning |
-| Non-monotonic decay | Some distant offsets score unexpectedly high | Larger base; learned content usually dominates |
-| MLA absorption | $R_m$ sits between $W_Q$ and $W_{UK}$, so they cannot be merged | Decoupled RoPE ([MLA](/transformers/efficient-attention/multi-head-latent-attention/)) |
-| No explicit absolute position | "Which sentence is first?" must be inferred | Usually fine in practice (causal mask also helps) |
+**No, because a key is not rotated by the gap. It is rotated by its own position.** The token at position 2 stays at position 2, however long the text becomes. Its rotated key is final, so we rotate it once, save it, and never touch it again.
 
-<Callout variant="corrected" title="Which dimensions cause the failure past the training length" source="Peng et al. (2023), YaRN §3; bloc97's NTK-by-parts analysis; verified numerically">
-My lesson and notebook attribute the long-context failure to **high-frequency** pairs "wrapping around" and aliasing. Those pairs have wavelengths of 6–100 tokens: during training they already wrap thousands of times, so every angle they produce at position 100,000 has been seen before. The problem is the **low-frequency** pairs whose wavelength is longer than the training length $L$: they never completed a turn during training, so beyond $L$ they produce angles the model has never seen. For LLaMA-2 ($d=128$, base $10^4$, $L=4{,}096$) that is **18 of 64 pairs** (wavelengths ~4,700 to 54,410 tokens). This is exactly why YaRN leaves the fast pairs alone and interpolates only the slow ones.
-</Callout>
+What changes is the query. Every new token brings a new query, rotated by a new position. When that query meets a saved key, the gap comes out of the dot product, as we saw in section 3:
 
-<Callout variant="corrected" title="RoPE and linear attention" source="Su et al. (2021), RoFormer §3.3">
-The notes say RoPE is "fundamentally incompatible" with linear attention because $R_m^\top R_n$ couples the positions. The coupling disappears by construction: $(R_m\varphi(q))^\top(R_n\varphi(k))$ is a product of a feature that depends only on the query's position and one that depends only on the key's, which is all linear attention needs. RoFormer itself proposes this variant. The real catch is the normaliser: rotated features can be negative, so RoFormer keeps the denominator unrotated.
-</Callout>
+$$
+(q_i R_i)(k_j R_j)^\top = q_i\,R_{i-j}\,k_j^\top
+$$
 
-## A worked example
+<Lesson7 client:visible scene="ropeCache" image={imgrope_15_kv_cache} alt={"Generating at position 4 and then at position 5. At position 4, the query q4R4 meets the saved keys k1R1 to k4R4 at gaps 3, 2, 1, 0. At position 5, the first four keys are unchanged, k5R5 is added, and the query q5R5 meets them at gaps 4, 3, 2, 1, 0"} />
 
-LLaMA-2-7B uses head dimension 128, so 64 pairs, base 10,000, trained at 4,096 tokens.
+<div class="fig-caption">
 
-- Pair 0: $\theta_0=1$, wavelength $2\pi\approx6.3$ tokens. Over 4,096 tokens it turns about 650 times: every angle is familiar.
-- Pair 46: wavelength ≈ 4,700 tokens (pair 45 is ≈ 4,080, just inside). It did not complete a turn during training.
-- Pair 63: $\theta_{63}=10^4\cdot{}^{-126/128}\approx1.15\times10^{-4}$, wavelength ≈ 54,410 tokens. At position 8,192 it reaches 0.94 rad, an angle it never produced in training (max 0.47 rad).
+*From one step to the next, every gap grows by one, but the grey keys are the same. Only the green key is added.*
 
-Run the model at 8K and those 18 slow pairs inject unfamiliar angles into every layer's scores; perplexity explodes. LLaMA-3 instead uses base 500,000 (slowest wavelength ≈ 2.6M tokens) together with long-context training.
+</div>
 
-## Angles
+This is the real benefit of letting each side use only its own position. If we rotated each key by the gap instead, the scores would be the same, but every new query would need all the keys rotated again. With 4,000 saved tokens, that is 4,000 rotations per step in every head, instead of one.
 
-<Tabs syncKey="angles">
-<TabItem label="🧠 Intuition">
-Each token carries a set of clock hands, one per frequency, set to its position. Two tokens compare their hands: what matters is the angle **between** their hands, not the time on either clock, so "3 apart" looks the same at the start and the end of a book.
-</TabItem>
-<TabItem label="📐 Math">
-In complex form, pair $i$ is $z=x_{2i}+ix_{2i+1}$ and RoPE multiplies by $e^{im\theta_i}$. The score is $\mathrm{Re}\sum_iq_i\bar k_ie^{i(m-n)\theta_i}$: a Fourier-like sum over offsets, which explains both the relative property and the oscillating decay.
-</TabItem>
-<TabItem label="💾 Cost">
-$O(Nd)$ element-wise work per layer for q and k, negligible next to attention's $O(N^2d)$, zero parameters, and rotated keys are cached once. The cos/sin tables are precomputed.
-</TabItem>
-<TabItem label="🏭 Production">
-- Used by LLaMA 1/2/3, Mistral/Mixtral, Qwen, Gemma, Falcon, GPT-NeoX, DeepSeek (decoupled), Command R.
-- Some models apply RoPE to only part of each head (GPT-NeoX/GPT-J "partial rotary", DeepSeek's decoupled dimensions).
-- Long context: raise the base during long-context training (LLaMA-3: 500,000) or apply a scaling method; see [RoPE extensions](/transformers/position/rope-extensions/).
-</TabItem>
-<TabItem label="🎤 Interview">
-**"How does RoPE work?"** Rotate q and k pairs by $m\theta_i$; scores become $q^\top R_{n-m}k$. **"Why not V?"** V is not in the matching. **"Absolute or relative?"** Absolute mechanism, relative scores. **"Why does it fail past L?"** Slow dimensions meet unseen angles.
-</TabItem>
-</Tabs>
+### What happens in one step
 
-## Trade-offs and comparisons
+1. Compute the query, key and value of the new token.
+2. Rotate the query and the key by its position. Leave the value as it is.
+3. Add the rotated key and the plain value to the cache.
+4. Score the query against all the saved keys, and continue as in normal attention.
 
-| | Sinusoidal | Learned | ALiBi | RoPE |
-| --- | --- | --- | --- | --- |
-| Parameters | 0 | $L_{max}\times d$ | 0 | 0 |
-| Relative by construction | No | No | Yes (bias) | Yes (in the dot product) |
-| Content-dependent position effects | Weak | Weak | No | Yes |
-| Fused-kernel friendly | Yes | Yes | Yes (FlashAttention-2 ≥ 2.4) | Yes (applied before the kernel) |
-| Beyond training length | Degrades | Impossible | Stable perplexity, weak retrieval | Fails, but extends well with scaling + fine-tuning |
+Only step 2 is new.
 
-## Gotchas and failure modes
+### The cost is very small
 
-<Callout variant="gotcha" title="Interleaved vs rotate-half layouts">
-Meta's original LLaMA code rotates adjacent pairs $(x_0,x_1),(x_2,x_3),\dots$. Hugging Face's implementation uses "rotate-half": it pairs dimension $j$ with $j+d/2$. Both are valid RoPE, but they are not interchangeable: converting checkpoints between them requires permuting the rows of $W_Q$ and $W_K$. A mismatch gives a model that loads fine and produces garbage.
-</Callout>
+- **Memory:** a rotated key has the same size as before, so the cache does not grow.
+- **Weights:** nothing is learned. The model only needs a small table of cos and sin values, shared by all heads and layers.
+- **Computation:** the rotation matrix is almost all zeros, so nobody multiplies by the full matrix. Each number is combined only with its partner in the pair, using the two formulas from section 3. For a head of 128 numbers, that is 256 multiplications instead of 16,384.
 
-<Callout variant="gotcha" title="Precision of large angles">
-At position 100,000 the angle for pair 0 is 100,000 rad. In BF16 that position cannot even be represented exactly, so implementations compute the angles and cos/sin in FP32.
-</Callout>
+### Practical points
 
-<Callout variant="gotcha" title="Position ids with padding or packing">
-Left-padded batches and packed sequences must pass correct `position_ids` (starting at 0 for each real sequence). Using the raw column index shifts every rotation and degrades generation silently.
-</Callout>
+- **Positions must keep counting.** During generation the model receives one token at a time. It is easy to give each one position 0 by mistake, and then every gap is wrong.
+- **You can delete old tokens, but not renumber the rest.** Deleting the oldest keys saves memory, and the remaining gaps are still correct. If the count restarts, new queries no longer fit the saved keys.
+- **A shared system prompt can be cached once.** It is always at the start, so its keys have the same positions in every request. The same text in the middle of another prompt would need different rotations.
+
+<NoteBox kind="recall">
+
+**Recall:** The gap changes at every step, but the saved keys do not. A key is rotated by its own position, which never changes, so it is rotated once and saved. The new query brings the new rotation, and the gap comes out of the dot product. The value is saved without rotation. The cache stays the same size, and the extra work is one small rotation of the query and the key per token. Positions must keep counting, even if old tokens are deleted.
+
+</NoteBox>
+
+<Checkpoint q={"The gap to every old token grows at each step. Why do the saved keys not have to change?"}>
+A key is rotated by its own position, and this never changes. The new query brings the new rotation, and the gap comes out of the dot product.
+</Checkpoint>
+
+## 7. The limits of RoPE
+
+### The main limit: texts longer than in training
+
+Take a model trained on 4,096 tokens and give it 8,192. Its answers get much worse. In one test, RoPE models trained on 512 or 1,024 tokens improved for only 100 to 200 extra tokens, and then got worse (Press et al., 2022).
+
+This looks strange. The score depends only on the gap, so why should a longer text matter?
+
+**New positions are not the problem.** Two neighbours at positions 8,000 and 8,001 have a gap of 1, and the model has seen that gap everywhere in training. RoPE handles them without trouble.
+
+**New gaps are the problem.** A longer text also has gaps of 5,000 or 8,000, and training never had those. What does such a gap look like to each pair?
+
+- **A fast pair sees nothing new.** It has already made many full circles in training, so it knows every angle. A longer gap only repeats them.
+- **A slow pair sees something new.** It never finished its first circle in training. A longer gap pushes it to angles that no training example ever had.
+
+<Lesson7 client:visible scene="pastTraining" image={imgrope_16_past_training} alt={"What one pair adds to the score as the gap grows from 0 to 8,192, for a model trained on 4,096 tokens. Top, a fast pair: a wave that repeats many times before 4,096 and goes on repeating the same values after it. Bottom, the slowest pair: it falls slowly from 1 to 0.89 at 4,096, and keeps falling to 0.58 at 8,192, values it never had in training"} />
+
+<div class="fig-caption">
+
+*Both pairs start with the query and the key pointing the same way. Left of the dashed line: gaps seen in training. Right of it: new gaps.*
+
+</div>
+
+In training, this slow pair hardly moved, so $W_Q$ and $W_K$ learned to treat it as almost constant. On a longer text it keeps falling, and nothing in training taught the model what that means. The score is a sum over all pairs, so when several slow pairs go wrong together, the total goes wrong too. In a head of 64 pairs trained on 4,096 tokens, 18 pairs never finished a circle.
+
+This explanation follows from the speeds. It is the usual one, and the methods that repair RoPE are built on it.
+
+**Near tokens suffer too.** The score of a near token is still correct, because its gap is not new. But all tokens share one softmax. If a far token gets a high score by accident, it takes the weight away from the near ones. Say a useful near token scores 4 and two others score 1: the near token gets 91% of the weight. Add one far token with a wrong score of 8, and the near token drops to 2%. So a model trained on 2,048 tokens can fail at position 3,000 even when the answer is at position 2,900 (Chen et al., 2023).
+
+**Why does ALiBi not have this problem?** ALiBi gives far tokens a large penalty, so they hardly count, and a strange new gap can do little harm. RoPE has no penalty. A far token takes part in the score like any other, even when its angle is new. That is the price for being able to read far tokens at all.
+
+**Why not just train on longer texts?** That works, but it is expensive, because the cost of attention grows with the square of the length. It is cheaper to change the angles so that a long text gives the slow pairs only angles they already know, or close to them. That is the next lesson: [context extension](/transformers/position/rope-extensions/).
+
+### Two smaller limits
+
+**No part of the score is free of position.** Every pair is rotated. Sometimes we only want to compare the meaning of two words, whatever the distance, and even then the rotation changes the score a little. Slow pairs come closest to ignoring distance, but not over very long gaps. **Partial RoPE** solves this by rotating only some of the pairs and leaving the rest alone.
+
+**The rotation blocks a shortcut in MLA.** [MLA](/transformers/attention/kv-cache-mqa-gqa-mla/) saves memory by storing a small compressed vector instead of the key. To stay fast, it multiplies two learned matrices together once, ahead of time. But RoPE puts $R_{i-j}$ exactly between them, and it is different for every saved token, so they cannot be multiplied ahead of time. **Decoupled RoPE** solves this by keeping position in a small separate part of the query and key.
+
+<NoteBox kind="recall">
+
+**Recall:** RoPE is relative, so new positions are fine, but a longer text also brings new, longer gaps. Fast pairs have already seen every angle. Slow pairs never finished a circle in training, so a longer gap takes them to angles the model never learned to read, and their part of the score becomes unreliable. ALiBi avoids this by almost ignoring far tokens; RoPE does not ignore them. The cheap repair is to change the angles, which is what context extension does. Two smaller limits: every pair carries position, which partial RoPE fixes, and the rotation sits where MLA wants to join two matrices, which decoupled RoPE fixes.
+
+</NoteBox>
+
+<Checkpoint q={"Two neighbours sit at positions 8,000 and 8,001 in a model trained on 4,096 tokens. Is their score a problem?"}>
+Their own score is fine, because a gap of 1 is known from training. But they share the softmax with far tokens, and a wrong high score there can take their weight away.
+</Checkpoint>
+
+## 8. Interview questions
+
+<QA q={"Explain RoPE in a few sentences."}>
+
+RoPE rotates each query and key by an angle proportional to its position. A rotation keeps the length. In the dot product the two rotations join, and only the difference of the positions is left. So the score depends on the words and on their gap, not on where they are in the text.
+
+</QA>
+
+<QA q={"Can you show why only the gap is left?"}>
+
+The score is $(q_i R_i)(k_j R_j)^\top = q_i R_i R_j^\top k_j^\top$. A transposed rotation goes backwards, so $R_i R_j^\top$ is $i$ steps forward and $j$ steps back, which is $R_{i-j}$.
+
+</QA>
+
+<QA q={"Is RoPE absolute or relative?"}>
+
+Each vector is rotated by its absolute position, but position enters the score only as the relative gap.
+
+</QA>
+
+<QA q={"Why rotate the query and key, and not the input embedding?"}>
+
+If we rotate before the projections, $W_Q W_K^\top$ stands between the two rotations, so they cannot join, and the absolute position stays in the score.
+
+</QA>
+
+<QA q={"Why not rotate the value?"}>
+
+The value is only summed. Its rotation has no partner to join with, so the absolute position would stay in the content, and copies of the same word could cancel each other.
+
+</QA>
+
+<QA q={"Why does each pair have its own speed?"}>
+
+A fast pair sees single steps but soon comes full circle, so it confuses far gaps with near ones. A slow pair sees large gaps but barely moves in one step. Together they cover both.
+
+</QA>
+
+<QA q={"Do we lose anything by rotating only in pairs?"}>
+
+In practice, no. Any steady rotation of a large vector is a set of rotations in separate planes. $W_Q$ and $W_K$ are learned, so they can choose which planes the pairs stand for. Pairs are also much cheaper to compute.
+
+</QA>
+
+<QA q={"Does RoPE make far tokens count less?"}>
+
+Not by itself. ALiBi has a fixed penalty for distance, and RoPE does not. The score is highest at the gap that fits the starting angle between the query and the key, and that can be near or far. The RoPE paper describes a "long-term decay", but it appears when the query and key already point the same way. For random ones, the average score is the same at every distance (Barbero et al.).
+
+</QA>
+
+<QA q={"The gap changes at every step. How can we cache the keys?"}>
+
+A key is rotated by its own position, which never changes. So it is rotated once and saved. The new query brings the new rotation.
+
+</QA>
+
+<QA q={"If RoPE is relative, why does it fail on texts longer than in training?"}>
+
+New positions are fine, but a longer text also has longer gaps. The slow pairs never finished a circle in training, so these gaps give them angles the model has never seen.
+
+</QA>
+
+<QA q={"RoPE or ALiBi?"}>
+
+ALiBi is simpler and stays stable on longer texts, but every word pays the same penalty, and far tokens are almost ignored. RoPE lets the words decide which gap matters and can use far tokens, but it needs an extra method to go past its training length.
+
+</QA>
+
+## Sources
+
+- Su et al. (2021), *RoFormer: Enhanced Transformer with Rotary Position Embedding*. The rotation, the speeds, and position left out of the value. https://arxiv.org/abs/2104.09864
+- Press, Smith & Lewis (2022), *Train Short, Test Long* (ALiBi). Section 2.2: how far RoPE models run past their training length. https://arxiv.org/abs/2108.12409
+- Chen et al. (2023), *Extending Context Window of Large Language Models via Positional Interpolation*. Section 2.2: near evidence is missed past the training length. https://arxiv.org/abs/2306.15595
+- Barbero et al. (2025), *Round and Round We Go! What makes Rotary Positional Encodings useful?*, ICLR 2025. RoPE has no built-in preference for near tokens. https://arxiv.org/abs/2410.06205
+- DeepSeek-AI (2024), *DeepSeek-V2*. Decoupled RoPE in MLA. https://arxiv.org/abs/2405.04434
+- Black et al. (2022), *GPT-NeoX-20B*. Partial RoPE. https://arxiv.org/abs/2204.06745

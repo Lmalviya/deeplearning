@@ -1,296 +1,923 @@
 ---
-title: RoPE Context Extension (PI, NTK, YaRN, LongRoPE, Base Scaling)
-description: How to make a RoPE model work beyond the length it was trained on — position interpolation, NTK-aware base scaling, YaRN's per-frequency ramp and temperature, LongRoPE's searched factors, base-frequency changes — and why the data and evaluation matter as much as the formula.
-tags: [transformers, positional-encoding, long-context]
+title: 'RoPE on Longer Texts: Context Extension'
+format: learn
+concept_links: false
+sidebar:
+  order: 4
+  label: 'RoPE Context Extension'
 level: advanced
 prerequisites: [transformers/position/rope]
-related: [transformers/position/alibi, transformers/efficient-attention/kv-cache, transformers/long-context-attention/sliding-window-attention]
-created: 2026-12-02
-last_reviewed: 2026-12-02
-review_interval_days: 14
-sidebar:
-  order: 7
-tldr:
-  - "Past the training length $L$, RoPE's **slow** pairs (wavelength > $L$) produce unseen angles. Every method changes the angle $m\\theta_i$ so that positions up to $L'=sL$ look familiar."
-  - "**PI:** $m\\to m/s$ for all pairs. Simple, but squeezes local resolution by $s$; ~1,000 steps of fine-tuning recover it."
-  - "**NTK-aware:** raise the base, $b'=b\\,s^{d/(d-2)}$: fast pairs barely change, slow pairs are interpolated by $s$. Works zero-shot for small $s$."
-  - "**YaRN:** leave pairs that rotate > 32 times in $L$ alone, fully interpolate pairs with wavelength > $L$, ramp in between; sharpen logits by $(0.1\\ln s+1)^2$. The current default (Qwen, DeepSeek-V2/V3); LLaMA-3.1 uses a close variant."
-  - "**LongRoPE:** search per-pair factors (and leave the first tokens unscaled); Phi-3-128K. **Base scaling** during training: LLaMA-3 base 500K, CodeLlama 1M. Always fine-tune on genuinely long data and evaluate with retrieval tests."
-key_formulas:
-  - label: Position interpolation
-    tex: '\theta_i''=\theta_i/s,\qquad s=L''/L'
-  - label: NTK-aware base
-    tex: 'b''=b\cdot s^{\,d/(d-2)}'
-  - label: YaRN (NTK-by-parts), r_i = L/λ_i
-    tex: '\theta_i''=\big(1-\gamma(r_i)\big)\frac{\theta_i}{s}+\gamma(r_i)\,\theta_i,\quad \gamma(r)=\mathrm{clip}\!\left(\tfrac{r-\alpha}{\beta-\alpha},0,1\right),\ \alpha=1,\ \beta=32'
-  - label: YaRN attention temperature
-    tex: '\mathrm{logits}\times\big(0.1\ln s+1\big)^2'
-quick_gotchas:
-  - "Perplexity at long length can look fine while retrieval from the middle fails; evaluate with needle-in-a-haystack / RULER."
-  - "Fine-tuning on short documents packed to a long length teaches nothing about long-range use."
-  - "Changing RoPE scaling changes every cached key; caches from the old setting are invalid."
-coverage:
-  covered: [definition, motivation, math, tradeoffs, failure-modes, interview]
-  added: [visual, code, production, cost]
-  thin: []
-sources:
-  - re/Attention_and_Position/positional_encodings/Lesson_7.md (all)
-  - llm_basic/04_positional_embedding.ipynb § RoPE Extensions
-  - LLM_Training/01_PreTraining/lesson_05.md § 3–7, Key Takeaways, Self-check
-  - Issues_and_Debugging/03_architecture.md § C3 Positional encoding & length extrapolation
-references:
-  - title: Chen et al. (2023). Extending Context Window of Large Language Models via Positional Interpolation
-    url: https://arxiv.org/abs/2306.15595
-  - title: bloc97 (2023). NTK-Aware Scaled RoPE (Reddit r/LocalLLaMA post) and NTK-by-parts
-    url: https://www.reddit.com/r/LocalLLaMA/comments/14lz7j5/ntkaware_scaled_rope_allows_llama_models_to_have/
-  - title: Peng, Quesnelle, Fan & Shippole (2023). YaRN — Efficient Context Window Extension of Large Language Models
-    url: https://arxiv.org/abs/2309.00071
-  - title: Ding et al. (2024). LongRoPE — Extending LLM Context Window Beyond 2 Million Tokens
-    url: https://arxiv.org/abs/2402.13753
-  - title: Xiong et al. (2023). Effective Long-Context Scaling of Foundation Models (adjusted base frequency)
-    url: https://arxiv.org/abs/2309.16039
-  - title: Meta (2024). The Llama 3 Herd of Models (base 500,000; 128K via continued pretraining)
-    url: https://arxiv.org/abs/2407.21783
-  - title: Hsieh et al. (2024). RULER — What's the Real Context Size of Your Long-Context Language Models?
-    url: https://arxiv.org/abs/2404.06654
+related: [transformers/attention/kv-cache-mqa-gqa-mla, pretraining/scaling/long-context-training]
+created: 2026-12-30
+last_reviewed: 2026-12-30
 practice:
   recall:
-    - q: What does Position Interpolation do, and what does it cost?
-      a: "It divides every position by s = L'/L, so all angles stay inside the trained range (position 8,192 at s = 2 is rotated like 4,096). Adjacent tokens now differ by θ_i/s, so local resolution shrinks by s; about 1,000 steps of fine-tuning at the new length recovers it."
-    - q: What is NTK-aware scaling?
-      a: "Raise the RoPE base to b' = b·s^(d/(d−2)). The fastest pair is unchanged, the slowest is interpolated by exactly s, and pairs in between are scaled smoothly. Because local resolution is preserved, it often works without fine-tuning for moderate s."
-    - q: Describe YaRN.
-      a: "Per-pair interpolation by how many rotations the pair makes within the training length, r = L/λ: pairs with r > 32 are left alone, pairs with r < 1 (wavelength > L) are interpolated by s, a linear ramp in between. Plus a temperature: multiply logits by (0.1 ln s + 1)² (≈ 1.30 for s = 4) because longer contexts flatten attention. Needs ~10× fewer tokens of fine-tuning than PI."
-    - q: What does LongRoPE add?
-      a: "An evolutionary search for per-pair rescaling factors (minimising long-document perplexity), no interpolation for the first n̂ positions, and progressive extension (fine-tune at 256K, then search again to reach 2M). Used for Phi-3's 128K models."
+    - q: 'What does Position Interpolation change, and which pairs pay for it?'
+      type: concept
+      level: 1
+      a: |
+        It divides every position by $s = L''/L$, which is the same as making every pair $s$ times slower. A long text then stays inside the angles seen in training.
+
+        **The fast pairs pay.** One step rotates them $s$ times less, so neighbours look alike.
+    - q: 'Why does a bigger base slow down the slow pairs, but not the fastest one?'
+      type: why
+      level: 2
+      a: |
+        The speed is $1/\text{base}^{\text{power}}$, and each pair has its own power. The fastest pair has the power 0, and any base to the power 0 is 1.
+
+        The slowest pair has the biggest power, so it feels the change most.
+    - q: 'How does YaRN decide what to do with each pair?'
+      type: concept
+      level: 2
+      a: |
+        It counts the circles the pair made **in training**. Less than 1: $s$ times slower. More than 32: not changed. In between: a mix of the two speeds.
+
+        It also multiplies $q$ and $k$ by $0.1 \ln s + 1$, because a longer text spreads the softmax over more tokens.
+    - q: '"The model accepts 128K tokens and its perplexity is low, so it can use 128K." What is wrong with this?'
+      type: trap
+      level: 2
+      a: |
+        Most next words can be guessed from the last few sentences. So the perplexity can stay low although everything far away is ignored.
+
+        Test it with hidden facts at different lengths and places, and with tasks that need several facts.
   grill:
-    - q: A model extended with NTK scaling and no fine-tuning has fine perplexity at 32K but fails to find a fact in the middle. Why?
-      a: "Perplexity is dominated by tokens that depend on nearby context, so it barely tests long-range use. The model may not attend effectively far back (no training on long dependencies; attention diluted over many tokens; lost-in-the-middle). Check with needle-in-a-haystack/RULER at several depths, then fine-tune on data with genuine long-range structure (books, repositories, multi-document tasks)."
-    - q: Is raising the base the same as YaRN?
-      a: "Both interpolate slow pairs more than fast ones, but a base change scales every pair by (b/b')^(2i/d), touching even the fast ones slightly and following a fixed curve; YaRN leaves fast pairs exactly unchanged, uses a ramp tied to the training length, and adds the temperature. A base change is cleanest when you can (continue to) pretrain with it, as LLaMA-3 (500K) and CodeLlama (1M) did."
-    - q: Performance collapses exactly at 4,096 tokens. What does that tell you?
-      a: "A sharp cliff at the documented training length points to the positional encoding's extrapolation limit, not a gradual data-length mismatch. Fix with a RoPE extension plus long-context fine-tuning, or include long examples in training."
-  breakit:
-    - title: 128K context on paper, 16K in practice
-      symptoms: "A 7B model was extended from 8K to 128K with YaRN (s = 16) and fine-tuned for 400 steps on web text packed into 128K-token rows. Perplexity on long books looks good, but needle-in-a-haystack accuracy is near 100% up to ~16K and drops below 40% beyond 64K."
-      postmortem: "The scaling was fine; the data was not. Packed short documents contain no dependencies longer than a few thousand tokens (and cross-document attention adds noise), so the model never learned to retrieve from far away. Fix: fine-tune on genuinely long documents and synthetic long-range tasks (retrieval, multi-hop over long inputs), use document masking for packed rows, and track RULER/NIAH at multiple depths during training."
-      root_cause: Long-context fine-tuning data without long-range dependencies.
+    - q: 'A head has $d = 128$ and the base 10,000. You want NTK-aware scaling with $s = 8$. What is the new base, and why is it not 80,000?'
+      type: calculate
+      level: 2
+      a: |
+        $10{,}000 \cdot 8^{128/126} \approx 82{,}700$.
+
+        The slowest pair feels only the power $126/128$ of the change. With 80,000 it would become a little less than 8 times slower.
+    - q: 'You switch on Dynamic NTK. Short chats are perfect, but once a chat passes the training length, the answers get strange. There is no error. What do you suspect?'
+      type: scenario
+      level: 3
+      a: |
+        **The KV cache.** The base now changes as the text grows, but the saved keys were rotated with the old speeds. So the gaps come out wrong.
+
+        **Fix:** save the keys before the rotation and rotate them at each step, or choose the stretch once per text.
+    - q: 'You train a model on 32K texts but keep the base at 10,000. It still cannot use facts from 20,000 tokens back. Why?'
+      type: why
+      level: 3
+      a: |
+        At such a gap, the fast pairs cancel each other. Only the slow pairs still show a match, and with a base of 10,000 there are too few of them.
+
+        The speeds are fixed, so training cannot add slow pairs. A bigger base does.
   runit:
-    - prompt: "YaRN on LLaMA-2 (d = 128, base 10⁴, L = 4,096) with s = 4: how many of the 64 frequency pairs are left completely unchanged (they rotate more than 32 times within L)?"
+    - prompt: 'A head has 64 pairs, a base of 10,000 and a training length of 4,096 tokens. How many pairs did not complete a circle in training?'
       code: |
         import numpy as np
-        d, base, L, s = 128, 1e4, 4096, 4
-        theta = base ** (-np.arange(0, d, 2) / d)
-        lam = 2 * np.pi / theta
-        r = L / lam                                   # rotations within the training length
-        gamma = np.clip((r - 1) / (32 - 1), 0, 1)     # 1 = keep, 0 = interpolate by s
-        scale = (1 - gamma) / s + gamma
-        print("unchanged:", (gamma == 1).sum(), "| fully interpolated:", (gamma == 0).sum(),
-              "| ramp:", ((gamma > 0) & (gamma < 1)).sum())
-        print("logit temperature factor:", round((0.1 * np.log(s) + 1) ** 2, 3))
-        print((gamma == 1).sum())
-      answer: 21
-      tolerance: 0.001
-      explain: "Pairs 0–20 (wavelength < 128 tokens) are untouched, 18 slow pairs (wavelength > 4,096) are divided by 4, and 25 in between are blended. Logits are multiplied by about 1.30."
-changelog:
-  - date: 2026-12-02
-    summary: Merged lesson 7, the notebook's extension section, LT lesson 5 (§3–7) and debugging C3; corrected the root-cause dimension, YaRN zone boundaries, ramp formula and temperature direction, LLaMA-3/Mistral context facts; added computed scale curves and the data/evaluation side.
-    sections: []
+        speeds = 10000.0 ** (-np.arange(64) / 64)
+        circles = 4096 * speeds / (2 * np.pi)
+        print((circles < 1).sum())
+      answer: 18
+      tolerance: 0
+      explain: 'These 18 slow pairs saw only a part of the angles. They are the ones that need the full stretch on a longer text.'
 ---
 
-import Callout from '../../../../components/Callout.astro';
-import Added from '../../../../components/Added.astro';
-import FunctionPlot from '../../../../components/viz/FunctionPlot';
-import Mermaid from '../../../../components/viz/Mermaid';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import QA from '../../../../components/learn/QA.astro';
+import Lesson8 from '../../../../components/figures/Lesson8';
+import imgce_10_seen_and_new_angles from '../../../../assets/position/ce_10_seen_and_new_angles.png';
+import imgce_12_squeeze_positions from '../../../../assets/position/ce_12_squeeze_positions.png';
+import imgce_13_fast_pair_crowds from '../../../../assets/position/ce_13_fast_pair_crowds.png';
+import imgce_14_speed_kept from '../../../../assets/position/ce_14_speed_kept.png';
+import imgce_15_ntk_real_head from '../../../../assets/position/ce_15_ntk_real_head.png';
+import imgce_17_dynamic_ntk from '../../../../assets/position/ce_17_dynamic_ntk.png';
+import imgce_18_yarn_real_head from '../../../../assets/position/ce_18_yarn_real_head.png';
+import imgce_19_match_far_away from '../../../../assets/position/ce_19_match_far_away.png';
+import imgce_20_ruler from '../../../../assets/position/ce_20_ruler.png';
 
-## The problem
+<NoteBox kind="meta">
 
-A [RoPE](/transformers/position/rope/) model trained on sequences of length $L$ rotates pair $i$ of position $m$ by $m\theta_i$. Past $L$, performance does not decay gently: it **collapses**, usually right at the training length. My debugging notes give the diagnostic: a sharp cliff at exactly the documented training length points to the positional encoding; a smooth decline over a range of lengths points to a more general train/eval length mismatch.
+*Builds on: [RoPE](/transformers/position/rope/) (pairs, speeds, only the gap reaches the score, why longer texts fail), the [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/)*\
+*Papers: Chen et al. (2023), "[Extending Context Window of Large Language Models via Positional Interpolation](https://arxiv.org/abs/2306.15595)"; Peng et al. (2024), "[YaRN: Efficient Context Window Extension of Large Language Models](https://arxiv.org/abs/2309.00071)"*
 
-Which angles are new beyond $L$? Not the fast pairs: a pair with a wavelength of 6 tokens has already gone round the circle hundreds of times during training. It is the **slow** pairs whose wavelength $\lambda_i=2\pi/\theta_i$ exceeds $L$. They never completed a turn, so at positions beyond $L$ they reach angles never seen. For LLaMA-2 ($d=128$, base $10^4$, $L=4{,}096$) that is 18 of the 64 pairs.
+</NoteBox>
 
-<Callout variant="conflict" title="High-frequency or low-frequency dimensions?">
-My lesson's section "Why high-frequency dimensions are the root cause" says the problem "is concentrated in high-frequency (small $i$) dimensions" and that "low-frequency dimensions have no aliasing issues"; a few paragraphs later, in the YaRN section, it says the slowest dimension "needs rescaling … it's the one that aliases". The notebook makes the same two statements. The second is right, and it is the premise of YaRN: fast pairs have seen every angle; slow pairs with $\lambda_i>L$ meet unseen angles past $L$. Fast pairs should be left alone because that is where local resolution lives.
-</Callout>
+## 1. The idea: give a long text angles the model already knows
 
-## The key idea
+[The last lesson](/transformers/position/rope/#7-the-limits-of-rope) ended with a problem. On a text longer than in training, the slow pairs reach angles the model has never seen, and the score goes wrong.
 
-Every method rewrites the angle $m\cdot\theta_i$ so that positions up to the new length $L'=sL$ produce angles (and angle combinations) the model saw in training, while damaging local resolution as little as possible:
+Training on longer texts would teach the model these angles, but slowly. Chen et al. (2023) trained LLaMA 7B, a 2,048-token model, on texts of 8,192 tokens. After 10,000 steps, it could find a hidden number only up to 2,560 tokens back.
 
-```
-Original RoPE:          angle = m        × θᵢ
-Position Interpolation: angle = (m / s)  × θᵢ             same squeeze for every pair
-NTK-aware:              angle = m        × (b')^(−2i/d)   bigger base: fast pairs ≈ same, slow pairs ÷ s
-YaRN / NTK-by-parts:    angle = m        × θᵢ · scaleᵢ    keep fast, squeeze slow, ramp between
-LongRoPE:               angle = m        × θᵢ / λᵢ        searched factor per pair
-Base change (training): angle = m        × (B')^(−2i/d)   train with a larger base
-```
+So this lesson goes the other way. We do not teach the model new angles. **We change the rotation, so that a long text uses angles the model already knows.**
 
-The tension: long-range coverage wants slow angles; local sensitivity wants fast ones. The methods differ in how they split that trade-off across pairs.
+### Our example for the whole lesson
 
-<FunctionPlot
-	client:visible
-	title="Per-pair scale factor θ′ᵢ / θᵢ (LLaMA-2 shape: d = 128, base 10⁴)"
-	x={[0, 63]}
-	y={[0, 1.05]}
-	xLabel="frequency pair i (fast → slow)"
-	yLabel="scale factor"
-	params={[
-		{ id: 's', label: 'extension factor s', min: 1, max: 32, step: 1, value: 4 },
-		{ id: 'L', label: 'training length L', min: 512, max: 16384, step: 512, value: 4096 },
-	]}
-	curves={[
-		{ label: 'PI', expr: '1 / s' },
-		{ label: 'NTK-aware', expr: 'pow(s, -2 * x / 126)' },
-		{ label: 'YaRN', expr: '(() => { const th = pow(10000, -2 * x / 128); const r = L * th / 6.283185307; const g = min(max((r - 1) / 31, 0), 1); return (1 - g) / s + g; })()' },
-	]}
-	caption="PI squeezes every pair by s. NTK keeps the fastest pair, squeezes the slowest by exactly s, and curves in between. YaRN keeps every pair that rotates more than 32 times within L, fully interpolates pairs whose wavelength exceeds L, and ramps in between."
-/>
+Take the head of 8 numbers from the last lesson: four pairs, each ten times slower than the one before. It was trained on 1,000 tokens, and we want to run it on 4,000.
 
-## How it works
+Two of these pairs matter most in this lesson, so we call them by their job:
 
-### Position Interpolation (Chen et al. 2023)
+| | Rotates per step | Its job | In 1,000 training tokens |
+|---|---|---|---|
+| **The fastest pair** | 57° | tells neighbours apart: one step moves it a lot | 159 circles, so it has seen every angle |
+| Two middle pairs | 5.7° and 0.57° | gaps in between | 16 and 1.6 circles, every angle seen |
+| **The slowest pair** | 0.057° | tells far tokens apart: it needs 1,000 steps to move 57° | only the first 57° of its circle |
 
-Divide every position by $s$: $m'=m/s$. With $L=4{,}096$ and $L'=8{,}192$, position 8,192 is rotated as if it were 4,096, position 1 as 0.5 (between trained positions). Every angle is inside the trained range, so the model **interpolates** instead of extrapolating.
+Now run all four on 4,000 tokens:
 
-The cost: adjacent tokens now differ by $\theta_i/s$ instead of $\theta_i$, so at $s=2$ neighbours look twice as similar in every pair, including the fast ones that never needed help. PI is therefore not a pure inference trick: the paper fine-tuned for about 1,000 steps at the new length, which was enough to extend LLaMA models to 32K.
+<Lesson8 client:visible scene="seenAndNew" image={imgce_10_seen_and_new_angles} alt={"Four pairs, two rows. Row 1, trained on 1,000 tokens: the fastest pair made 159 circles and the two in the middle made 16 and 1.6, so all three saw every angle; the slowest pair made only 0.16 of a circle and saw angles up to 57°. Row 2, run on 4,000 tokens: the first three make 637, 64 and 6.4 circles, still only angles they have seen; the slowest pair goes up to 229°, and everything after 57° is new"} />
 
-### NTK-aware scaling (bloc97, 2023)
+<div class="fig-caption">
 
-Instead of positions, change the base:
+*Green: angles seen in training. Red: angles the longer text needs, but training never had.*
+
+</div>
+
+**Only the slowest pair has a problem.** It knows angles up to 57°, and now it needs angles up to 229°.
+
+### What can we change?
+
+The angle has only two parts:
 
 $$
-b'=b\cdot s^{d/(d-2)}
+\text{angle} = \text{position} \times \text{speed}
 $$
 
-With this choice the fastest pair is unchanged and the slowest is interpolated by exactly $s$; the factor for pair $i$ is $s^{-2i/(d-2)}$. For LLaMA-2 and $s=4$ the base becomes about 40,890. Because local resolution is mostly preserved, NTK scaling works reasonably **without fine-tuning** for moderate $s$, which made it popular for quick extensions. **Dynamic NTK** recomputes $s$ from the current sequence length at inference, so short inputs are not affected at all.
+So there are two things to try: change the **position**, or change the **speed**. The next section starts with the simplest one: make the positions smaller.
 
-### YaRN (Peng et al. 2023)
+<NoteBox kind="recall">
 
-YaRN combines "NTK-by-parts" interpolation with an attention temperature.
+**Recall:** On a longer text, the slow pairs need angles they never saw in training. Teaching the model these angles is slow. Context extension changes the rotation instead, so that a long text uses angles the model already knows. The angle is position × speed, so we can change one or the other.
 
-**Per-pair interpolation.** For each pair compute how many full rotations it makes within the training length, $r_i=L/\lambda_i$, then
+</NoteBox>
 
-$$
-\theta_i'=\big(1-\gamma(r_i)\big)\frac{\theta_i}{s}+\gamma(r_i)\,\theta_i,\qquad\gamma(r)=\begin{cases}0&r<\alpha\\1&r>\beta\\\dfrac{r-\alpha}{\beta-\alpha}&\text{otherwise}\end{cases}
-$$
+<Checkpoint q={"Our head runs on 4,000 tokens. Why do the three faster pairs have no problem?"}>
+Each of them made more than one full circle in training, so it has seen every angle. The slowest pair saw only the first 57°.
+</Checkpoint>
 
-with $\alpha=1$, $\beta=32$ for LLaMA:
+## 2. Position Interpolation: make the positions smaller
 
-- $r>32$ (wavelength under $L/32$, 128 tokens at $L=4{,}096$): **unchanged**;
-- $r<1$ (wavelength over $L$): **fully interpolated** by $s$, as in PI;
-- in between: a linear blend.
+The slowest pair(later dimentions) is the one in trouble. It knows the angles for positions 0 to 1,000, but our text has positions up to 4,000. So the simplest idea is to **divide every position by 4**. The token at position 4,000 is then rotated as if it stood at position 1,000.
 
-<Callout variant="corrected" title="YaRN's zone boundaries and ramp" source="Peng et al. (2023), §3.2–3.3; Hugging Face _compute_yarn_parameters">
-My lesson and notebook put the boundaries at $\lambda_i<L$ (unchanged) and $\lambda_i>L'$ (full interpolation), with the target length $L'$ as the upper boundary, and the notebook's ramp formula does not match the paper. In YaRN the boundaries depend only on the **training** length: pairs with wavelength below $L/\beta=L/32$ are untouched and pairs with wavelength above $L$ are fully interpolated, with a linear ramp in $r=L/\lambda$ between. For LLaMA-2 at $s=4$: 21 pairs unchanged, 18 fully interpolated, 25 blended.
-</Callout>
-
-**Temperature.** Stretching the context spreads attention over more tokens and flattens the softmax. YaRN multiplies $q$ and $k$ each by $\sqrt{1/t}=0.1\ln s+1$, so the logits are multiplied by $(0.1\ln s+1)^2$: about **1.30** for $s=4$ and 1.46 for $s=8$. This **sharpens** attention back towards its original behaviour, and it costs nothing at runtime (it can be folded into the RoPE cos/sin tables).
-
-<Callout variant="corrected" title="Temperature sharpens, it does not soften" source="Peng et al. (2023), §3.4">
-My lesson writes the factor as $\sqrt{1/t}$ with "$t>1$ (around 1.1–1.3)", which would *shrink* the logits and flatten attention further, the opposite of the stated goal; the notebook says "$t$ … 0.1 to 0.3 log units above 1". In the paper, $\sqrt{1/t}=0.1\ln s+1>1$, i.e. $t<1$, and the logits grow by $(0.1\ln s+1)^2$. The 1.1–1.3 range in my notes matches $\sqrt{1/t}$ for $s$ between about 2.7 and 20.
-</Callout>
-
-YaRN reaches good long-context quality with about 10× fewer training tokens and 2.5× fewer steps than PI in the paper, and with no fine-tuning at small $s$. Qwen2/2.5 and DeepSeek-V2/V3 use it to reach 128K; LLaMA-3.1's "llama3" scaling is the same idea (keep fast, divide slow by 8, ramp between, with boundaries at wavelengths of 2K and 8K tokens).
-
-### LongRoPE (Ding et al. 2024)
-
-YaRN's ramp is a hand-designed heuristic. LongRoPE **searches** for one rescaling factor per pair, $\theta_i'=\theta_i/\lambda_i$, with an evolutionary algorithm that minimises perplexity on long documents, so the factors are specific to a model. Two further findings:
-
-- **Leave the first tokens alone.** The first $\hat n$ positions receive a lot of attention (sinks); not interpolating them helps.
-- **Extend progressively.** Fine-tune at 256K with searched factors, then search again (without further fine-tuning) to reach 2M, then re-tune the factors so short inputs keep their quality.
-
-Microsoft's Phi-3 128K models use LongRoPE (with separate short and long factor sets).
-
-### Base frequency during training
-
-If you can (continue to) pretrain, the simplest option is a larger base from the start, which lengthens every wavelength:
+This is **Position Interpolation (PI)**. If the model was trained on $L$ tokens and we want $L'$ tokens, the **stretch factor** is
 
 $$
-\theta_i'=\theta_i\cdot\left(\frac{b}{B'}\right)^{2i/d}
+s = \frac{L'}{L} = \frac{4000}{1000} = 4
 $$
 
-LLaMA-3 used base 500,000 from pretraining (slowest wavelength ≈ 2.6M tokens for $d=128$); CodeLlama used 1,000,000 while training at 16K and handled inputs up to about 100K. Xiong et al. (2023) showed that increasing the base plus continued pretraining on long data is an effective recipe.
+and position $m$ rotates pair $p$ by
 
-<Callout variant="corrected" title="Which LLaMA has 128K, and how" source="Meta (2024), Llama 3 Herd §3.4; model configs">
-My lesson's table lists "LLaMA-3: 8,192 (base), 128K (instruct with extensions)" and says LLaMA-3 "trained from scratch with base=500,000 … rather than applying extensions post-hoc". LLaMA-3 (April 2024) had an 8K context. The 128K models are **LLaMA-3.1** (July 2024), reached by **continued pretraining** in stages up to 128K **plus** a RoPE scaling rule ("llama3": factor 8, YaRN-like by-parts). Base scaling and post-hoc scaling were combined, not alternatives.
-</Callout>
+$$
+\theta_p \cdot m \quad\longrightarrow\quad \theta_p \cdot \frac{m}{s}
+$$
 
-<Callout variant="corrected" title="Mistral's long-context variant" source="Mistral-7B-v0.2 / Instruct-v0.2 configs">
-My lesson lists "Mistral 7B Long: RoPE + NTK-scaling, 32,768". Mistral-7B-v0.2 reached 32K by raising the RoPE base to $10^6$ and **removing** the sliding window of v0.1, not by NTK scaling at inference.
-</Callout>
+The tokens stay in the same order, and none is removed. Only the number used for the rotation changes.
 
-### The data side
+<Lesson8 client:visible scene="squeeze" image={imgce_12_squeeze_positions} alt={"Three rows. Training: positions 0 to 1,000, the slowest pair sees angles up to 57°. Longer text without repair: positions 0 to 4,000, those after 1,000 are new, and the slowest pair needs angles up to 229°. Longer text with positions divided by 4: the same 4,000 tokens lie between 0 and 1,000, packed four times closer, and the slowest pair needs only angles up to 57°"} />
 
-My training notes make the point no formula can replace: position scaling only makes long inputs *possible*. A typical pipeline:
+<div class="fig-caption">
 
-<Mermaid
-	client:visible
-	caption="Long-context extension in practice (from my LLM training notes, lesson 5 §7)."
-	chart={`flowchart LR
-    A["Pretrain at the short length<br/>(most compute-efficient)"] --> B["Context-extension phase:<br/>apply RoPE scaling / raise base"]
-    B --> C["Continue training on a long-heavy mix:<br/>books, repositories, related documents"]
-    C --> D["Evaluate with long-context tests:<br/>needle-in-a-haystack, RULER — not only perplexity"]`}
-/>
+*One mark is 100 tokens. After dividing by 4, all the marks fit inside the range from training.*
 
-Training on short documents padded or packed to a long length teaches nothing about long-range dependencies, and perplexity can look fine while retrieval from the middle quietly fails, because most tokens depend only on nearby context.
+</div>
 
-## A worked example
+### What happens to the gap?
 
-Extend LLaMA-2-7B from 4K to 16K ($s=4$), head dimension 128:
+We changed the positions, but the score sees only the gap. So follow the two rotations into the score. The query at position $i$ and the key at position $j$ are both divided by the same $s$:
 
-| Pair | Wavelength | PI | NTK-aware | YaRN |
-| --- | --- | --- | --- | --- |
-| 0 | 6 | 0.25 | 1.00 | 1.00 |
-| 10 | 26 | 0.25 | 0.80 | 1.00 |
-| 20 | 112 | 0.25 | 0.64 | 1.00 |
-| 30 | 471 | 0.25 | 0.52 | 0.44 |
-| 40 | 1,987 | 0.25 | 0.42 | 0.28 |
-| 46 | 4,712 | 0.25 | 0.36 | 0.25 |
-| 63 | 54,410 | 0.25 | 0.25 | 0.25 |
+$$
+\theta_p \cdot \frac{i}{s} - \theta_p \cdot \frac{j}{s} = \theta_p \cdot \frac{i - j}{s}
+$$
 
-PI quarters even the 6-token pair that locates the previous word; NTK keeps it but still squeezes mid-range pairs; YaRN keeps all pairs faster than 128 tokens exactly, interpolates the 18 slow pairs fully, and multiplies the logits by 1.30.
+**So the gap is divided by $s$ too.** A gap of 4,000 now looks like a gap of 1,000, and a gap of 4 looks like a gap of 1.
 
-## Angles
+This is what repairs the slowest pair. Its biggest angle goes from 229° back to 57°, and **no pair needs an angle outside its trained range.**
 
-<Tabs syncKey="angles">
-<TabItem label="🧠 Intuition">
-A set of clocks calibrated for a 4-hour day. To cover 16 hours you could run every clock at quarter speed (PI: even the seconds hand gets sluggish), or leave the seconds and minutes hands alone and slow down only the hour hand that would otherwise point somewhere it has never pointed (YaRN).
-</TabItem>
-<TabItem label="💾 Cost">
-All methods only change the cos/sin tables: zero runtime cost. The real costs are the long-context fine-tuning (attention is quadratic, so 128K training steps are expensive) and the KV cache at the new length. LongRoPE adds a search over factors.
-</TabItem>
-<TabItem label="🏭 Production">
-- In Hugging Face, `rope_scaling` in the config selects `linear` (PI), `dynamic` (dynamic NTK), `yarn`, `longrope` or `llama3`; vLLM and llama.cpp read the same fields.
-- Do not stack your own scaling on a model that already has one (e.g. LLaMA-3.1); you would scale twice.
-- Measure effective context with RULER or NIAH at several depths; many "128K" models are reliable only to a fraction of that.
-</TabItem>
-<TabItem label="🎤 Interview">
-**"How do you extend a model's context?"** Apply a RoPE scaling (PI, NTK, YaRN, or a base increase), fine-tune on genuinely long data at the new length, evaluate with retrieval tasks. **"Why YaRN over PI?"** It leaves fast pairs untouched, preserving local resolution, interpolates only slow ones, adds a temperature, and needs far less fine-tuning.
-</TabItem>
-</Tabs>
+### But now gaps are fractions
 
-## Trade-offs and comparisons
+A gap of 1 becomes 0.25, a gap of 2 becomes 0.5. In training, every gap was a whole number. Is a gap of 0.25 not new again?
 
-| Method | What changes | Local resolution | Fine-tuning | Used in |
-| --- | --- | --- | --- | --- |
-| PI | Positions ÷ s | Squeezed by s | ~1,000 steps | Early LLaMA extensions |
-| NTK-aware / dynamic NTK | Base × s^(d/(d−2)) | Mostly kept | Optional for small s | Community extensions |
-| YaRN | Per-pair ramp + temperature | Kept exactly for fast pairs | Little | Qwen2/2.5, DeepSeek-V2/V3; LLaMA-3.1 variant |
-| LongRoPE | Searched per-pair factors, first tokens kept | Kept | Little + search | Phi-3 128K |
-| Larger base in (continued) pretraining | Base | Learned to compensate | Part of training | LLaMA-3 (500K), CodeLlama (1M), Mistral v0.2 (1M) |
+It is new, but harmless. RoPE has no table with one entry per gap. It only needs an angle, and it can rotate by any angle. What matters is where that angle lies:
 
-## Gotchas and failure modes
+- **A gap of 0.25, for the fastest pair.** The model knows gap 0, which is 0°, and gap 1, which is 57°. A gap of 0.25 is 14°, **between** the two. The score is made of cosines, and a cosine changes smoothly. So between two known points it does nothing surprising.
+- **A gap of 4,000 without PI, for the slowest pair.** The model knows angles up to 57°, and this gap needs 229°. There is a known point on one side only. Nothing tells the model what comes after it.
 
-<Callout variant="gotcha" title="Perplexity is not long-context ability">
-My training notes' self-check: a model extended with zero fine-tuning reads long documents with good perplexity but fails to find a fact buried in the middle. Perplexity is dominated by local predictions; test retrieval at several depths before claiming a context length.
-</Callout>
+That is the meaning of the name. **Extrapolation** goes outside the known range, and that was the problem. **Interpolation** stays between known points, and that is the repair.
 
-<Callout variant="gotcha" title="Short inputs get worse">
-Static PI or YaRN also changes the angles for short inputs, which can cost a little quality there. Dynamic scaling, or LongRoPE's separate short and long factors, avoid it.
-</Callout>
+<Checkpoint q={"After PI, a gap can be 0.25. Training never had this gap. Why is it harmless?"}>
+Its angle lies between two known angles, and the cosine changes smoothly between them. The problem was angles outside the known range.
+</Checkpoint>
 
-<Callout variant="gotcha" title="Diagnosing the cliff">
-If quality falls off a cliff at exactly the training length, suspect the position encoding. If it declines gradually with length, suspect data (too few long training examples) instead; see [overfitting vs data mismatch](/foundations/regularization/overfitting-underfitting/).
-</Callout>
+### What does it cost?
+
+The slowest pair is repaired. But we divided the position for **all** pairs, and the other three had no problem.
+
+The fastest pair loses the most. Its job is to tell neighbours apart, and it can do that because one step rotates it by 57°. After PI, one step rotates it by only 14°.
+
+To see what this does to a score, start from the score of one pair:
+
+$$
+|q|\;|k|\;\cos(\phi - \theta \cdot \text{gap})
+$$
+
+The lengths $|q|$, $|k|$ and the starting angle $\phi$ come from the words. Only $\theta \cdot \text{gap}$ comes from the position, and that is the only part PI changes.
+
+**So let us assume a special head, to see the effect of the gap alone.** Its only job is to read the token **one step back**, whatever the word is. We also assume that it uses only the fastest pair. For this head, the lengths and $\phi$ are the same for every word, so we can leave the lengths out. Real heads usually look at the words too, and we come back to them below.
+
+The score is highest when the rotation has just closed the starting angle. One step used to be 57°, so in training this head learned $\phi = 57°$. Now compare:
+
+| | Rotation | Angle left | Score |
+|---|---|---|---|
+| Before PI, gap 1 | 57° | 57° − 57° = 0° | **1.00** |
+| After PI, gap 1 | 14° | 57° − 14° = 43° | 0.73 |
+| After PI, gap 4 | 57° | 57° − 57° = 0° | **1.00** |
+
+The head still waits for a rotation of 57°, but now it takes four steps to get there:
+
+<Lesson8 client:visible scene="crowds" image={imgce_13_fast_pair_crowds} alt={"Left: the fastest pair at gaps 0 to 4. Before, the five arrows are spread around the circle; after dividing positions by 4, they crowd into the first 57°. Right: the score of a head that learned one step back. Before: 0.54, 1.00, 0.54, −0.42, −0.99 at gaps 0 to 4, highest at gap 1. After: 0.54, 0.73, 0.88, 0.97, 1.00, highest at gap 4"} />
+
+<div class="fig-caption">
+
+*Top: gap 1 clearly wins. Bottom: gap 4 wins, and its neighbours score almost the same.*
+
+</div>
+
+For this head, two things went wrong:
+
+1. **The head reads the wrong token.** It learned "one step back", and now it looks four steps back.
+2. **The neighbours look alike.** Before, the gap 1 score was far above the others. Now gaps 2, 3 and 4 are close together, so the head cannot choose one clearly.
+
+### What about heads that look at the words?
+
+PI does not touch what comes from the words, so the words can still decide. Let us take two tokens after PI, both with $\phi = 57°$, but with different lengths:
+
+| | Lengths $\lvert q\rvert\,\lvert k\rvert$, from the words | Cosine, with the gap | Score |
+|---|---|---|---|
+| Strong word match, gap 1 | 3 | 0.73 | **2.19** |
+| Weak word match, gap 4 | 1 | 1.00 | 1.00 |
+
+The strong match wins, although the other token has the better gap. So a head that relies mostly on the words is hurt much less.
+
+**PI hurts when the words are not enough and the order must decide.** In *dog bites man*, both *dog* and *man* fit *bites*. To know who bites, the model must tell one step before from one step after. That is the job of the fastest pair, and PI made it weaker.
+
+### What a little training repairs
+
+After PI, we train the model for a short time on long texts.
+
+**Reading the wrong token can be repaired.** The head only has to learn a new starting angle: 14° instead of 57°. Then one step closes the angle again, and the head reads one step back. The starting angle comes from $W_Q$ and $W_K$, so training can change it. This is much easier than learning angles the model has never seen.
+
+### The limits
+
+- **Short texts pay too.** The factor is fixed, so a text of 500 tokens is also squeezed by 4, although it had no problem. In the paper, most short tasks lost a little. The biggest loss was on BoolQ, a question task which, the authors say, may need close attention to word order. That fits what we saw: neighbours look alike.
+- **It cannot stretch very far.** A bigger $s$ packs the neighbours closer. According to the YaRN authors, models with PI started to get worse at about $s = 8$, even after training.
+
+Both limits have the same cause. **Only the slow pairs needed help, but PI squeezed all of them.**
+
+<NoteBox kind="watch">
+
+**Watch out:** dividing the position by $s$ is the same as dividing every **speed** by $s$, because $\theta_p \cdot \frac{m}{s} = \frac{\theta_p}{s} \cdot m$. So PI has two descriptions: "make the positions smaller" and "make every pair $s$ times slower". Code usually does the second one. In Hugging Face it is called `linear` scaling.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** Position Interpolation divides every position by $s = L'/L$, which also divides every gap by $s$, so a long text fits into the trained range and no pair goes outside its known angles. Gaps become fractions, but these lie between known points, where the score changes smoothly. The price is paid by the fast pairs: one step rotates them $s$ times less, so neighbours look alike, and a head that only looks at the gap reads $s$ steps back instead of one. What comes from the words does not change, so heads that rely on the words are hurt much less. A short training, a few hundred steps, lets heads find the right token again, but neighbours still look alike, because the speed of the fast pairs is fixed. Short texts get slightly worse, and stretching works only up to about 8 times. PI is the same as making every pair $s$ times slower, although only the slow pairs needed it.
+
+</NoteBox>
+
+<Checkpoint q={"PI repairs the slowest pair. What does it do to the fastest pair?"}>
+It makes it $s$ times slower too, although it had no problem. One step rotates it much less, so neighbours are harder to tell apart.
+</Checkpoint>
+
+## 3. NTK-aware scaling: change the base, not the positions
+
+PI repaired the slowest pair, but it also slowed the fastest pair, which had no problem. Now we want to repair the slowest pair **without touching the fastest one**.
+
+### What is our goal?
+
+In RoPE, the pairs already have different speeds. In our head they are 1, 1/10, 1/100 and 1/1000. So the slowest pair is already 1000 times slower than the fastest one. Why do we want to make it even slower?
+
+Because we do not compare it with the other pairs. We compare it **with itself in training**. In training, the text had 1,000 tokens, and this pair rotated up to 57°. Now the text has 4,000 tokens. The pair rotates at the same speed as before, but for four times as long, so it reaches 229°. The model has never seen that. For this long text, the pair is still too fast.
+
+If the same pair were 4 times slower, it would need all 4,000 tokens to reach 57°. The long text would then end exactly where training ended:
+
+| The slowest pair | Its speed | At position 4,000 it reaches |
+|---|---|---|
+| Now | 1/1000 | 229°, never seen |
+| 4 times slower | 1/4000 | 57°, known from training |
+
+**So the goal is: make the slowest pair 4 times slower than it was, and leave the fastest pair as it was.**
+
+### Why does the base help?
+
+The speed of every pair comes from the same number, the base:
+
+$$
+\text{speed} = \frac{1}{\text{base}^{\,\text{power}}}
+$$
+
+The base stands below the line. So if we make the base bigger, the speed becomes smaller.
+
+But here is a natural doubt. All pairs use the same base. If we make it bigger, do we not slow all of them equally, just like PI?
+
+No, because of the power. Each pair has its own: 0 for the fastest pair, then 1/4, 1/2, and 3/4 for the slowest. The power decides how much a pair feels a change of the base:
+
+- **The fastest pair feels nothing.** Any number to the power 0 is 1. With a base of 10,000 its speed is 1, and with any other base it is still 1.
+- **The slowest pair feels the most**, because it has the biggest power.
+- **The middle pairs feel a part of it.**
+
+So one single change does what we want: it leaves the fastest pair alone and slows the slowest pair the most. That is the difference from PI, which divides every speed by the same 4.
+
+### What happens with a bigger base?
+
+Let us replace the base 10,000 by 63,500 and follow each pair. (Why this number? We come to that next.) Compare the two speeds in each row:
+
+| Pair | Power | Speed with 10,000 | Speed with 63,500 | What happened to this pair |
+|---|---|---|---|---|
+| Fastest | 0 | 1 | 1 | nothing |
+| Middle | 1/4 | 1/10 | 1/15.9 | 1.6 times slower |
+| Middle | 1/2 | 1/100 | 1/252 | 2.5 times slower |
+| Slowest | 3/4 | 1/1000 | 1/4000 | 4 times slower |
+
+The slowest pair now has the speed 1/4000, so the long text ends at 57° again. And one step still rotates the fastest pair by 57°, as in training, so it can still tell neighbours apart.
+
+<Lesson8 client:visible scene="speedKept" image={imgce_14_speed_kept} alt={"One head vector of 8 numbers, split into four coloured pairs, in three versions. RoPE with base 10,000: all cells full, speeds 1, 1/10, 1/100 and 1/1,000 per step. PI, everything divided by 4: every pair is 4 times slower and every cell is a quarter full. NTK-aware with base 63,500: the fastest pair is unchanged and full, the middle pairs are 1.6 and 2.5 times slower, and the slowest pair is 4 times slower and a quarter full"} />
+
+<div class="fig-caption">
+
+*The fuller the cell, the more of its old speed the pair keeps. PI slows every pair by 4; the bigger base goes step by step from 1 to 4.*
+
+</div>
+
+This is **NTK-aware scaling**. We change the base when we run the model, and the weights stay as they are.
+
+### Which base should we take?
+
+The fastest pair is safe with any base, so we only look at the slowest one. It must become 4 times slower.
+
+The first idea is to make the base 4 times bigger. But the slowest pair does not feel the full 4. It feels only the power 3/4 of it, and $4^{3/4} = 2.83$. So it would become only 2.83 times slower, which is not enough. The base must grow by more than 4. We need the number that gives 4 **after** the power 3/4:
+
+$$
+\text{growth}^{\,3/4} = 4 \quad\Rightarrow\quad \text{growth} = 4^{\,4/3} = 6.35
+$$
+
+So the new base is $10{,}000 \times 6.35 \approx 63{,}500$.
+
+For another model, only two numbers are different. The 4 becomes the stretch factor $s$. The power 3/4 becomes $(d-2)/d$, which is the power of the slowest pair in a head of $d$ numbers (for $d = 8$ it is 6/8 = 3/4). The step is the same, and gives the formula used in papers and code:
+
+$$
+\text{new base} = \text{base} \cdot s^{\,d/(d-2)}
+$$
+
+<Checkpoint q={"Why is a base that is 4 times bigger not enough to make the slowest pair 4 times slower?"}>
+The pair feels only its power of the change. In our head that is $4^{3/4} = 2.83$, so the base must grow by more than 4.
+</Checkpoint>
+
+### Does it work?
+
+We change only one number, the base, when we run the model. The weights stay as they are, so no training is required. Let us see how far this takes us.
+
+The YaRN authors stretched LLaMA 7B 4 times, from 2,048 to 8,192 tokens, with no extra training. The numbers are perplexity, so lower is better. The original model has 4.05 at 2,048 tokens.
+
+| Length of the text | 2,048 | 4,096 | 8,192 |
+|---|---|---|---|
+| PI | 7.1 | 6.4 | 6.2 |
+| NTK-aware | **4.3** | **3.8** | above 10 |
+
+It is much better than PI at first, because the fast pairs still work as in training. But at the full length it breaks.
+
+**Why?** Our small head has only one slow pair, so it cannot show this. Let us take a real head with the sizes of Llama 2 7B: 64 pairs, trained on 4,096 tokens and stretched 4 times. Here 18 pairs did not complete a full circle **during training**, so each of them saw only a part of the angles. On a text 4 times longer, they would move on to angles they never saw. To stay inside the angles they know, **all 18** must become 4 times slower. But we chose the base for the very last one, so only that one gets the full 4. The others have a smaller power, so they get between 2.75 and 4, and at the longest gaps they still reach new angles:
+
+<Lesson8 client:visible scene="realHead" image={imgce_15_ntk_real_head} alt={"Bars for the 18 pairs that did not complete a circle during training, from faster to slowest. The green part of each bar is the angles seen in training, the red part is the new angles needed after NTK-aware scaling. The red part is large for the faster ones and shrinks to nothing for the slowest. One pair saw angles up to 203° and now needs 277°"} />
+
+<div class="fig-caption">
+
+*Only the slowest pair stays fully inside the angles it knows.*
+
+</div>
+
+The pairs reach the red parts only at the longest gaps. That is why shorter texts work and the full length breaks. In practice, we have to choose a factor larger than the one we need, and find the best value by trying.
+
+So each method leaves a different problem. **PI fixes all the slow pairs, but it damages the fast ones: neighbours become hard to tell apart. NTK-aware scaling leaves the fastest pair as it was, but it fully fixes only the very slowest pair. The other slow pairs are still a little too fast.**
+
+<NoteBox kind="watch">
+
+**Watch out:** we never compute an "NTK". It stands for *neural tangent kernel*, a theory which says that a network has trouble learning fine details if nothing in its input changes fast. In RoPE, the fast pairs are that part. So the name only means: do not slow down the fast pairs.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** NTK-aware scaling keeps the positions and makes the base bigger. The fastest pair uses the base to the power 0, so it does not change. Slower pairs have a bigger power, so they slow down more. The new base, $\text{base} \cdot s^{d/(d-2)}$, makes the slowest pair exactly $s$ times slower. It works well without extra training, but breaks near the full length, because the other slow pairs get less than $s$ and still reach new angles.
+
+</NoteBox>
+
+<Checkpoint q={"NTK-aware scaling breaks at the full length. Which pairs cause this?"}>
+The other slow pairs. They did not complete a circle in training either, but they get less than the full stretch, so at the longest gaps they still reach new angles.
+</Checkpoint>
+
+## 4. Dynamic NTK: stretch only as much as the text needs
+
+With NTK-aware scaling, we choose the stretch factor once, for example $s = 4$, and use it for every text. But not every text is long. Let us look at the slowest pair for a text of 500 tokens:
+
+| The slowest pair, 500 tokens | Speed | Biggest angle | |
+|---|---|---|---|
+| Original RoPE | 1/1000 | 0.5 radians = 29° | already inside the known 57° |
+| Stretch 4 | 1/4000 | 0.125 radians = 7° | also inside, but changed for nothing |
+
+This text had no problem. The original model could read it perfectly. But now the slow and middle pairs rotate less than in training, and the model reads the text a little worse. We saw this in the last table: at 2,048 tokens, the original model has 4.05, and the stretched one 4.3.
+
+So the goal is simple: **a short text should get the original model, and a long text should get only the stretch it needs.**
+
+### The idea
+
+NTK-aware scaling changes only one number, and it needs no training. So nothing stops us from choosing this number again for every text. Let us say the text has $l$ tokens, and the model was trained on $L$. Then the stretch is
+
+$$
+s = \max\left(1, \; \frac{l}{L}\right)
+$$
+
+The $\max$ is there for short texts. For 500 tokens, $l/L$ is 0.5, and we do not want to make the pairs faster. So $s$ stays 1, and the base stays 10,000.
+
+After that, everything is as before: $\text{new base} = \text{base} \cdot s^{\,d/(d-2)}$. This is **Dynamic NTK**. For our head, trained on 1,000 tokens:
+
+| Length of the text | Stretch $s$ | Base | The slowest pair ends at |
+|---|---|---|---|
+| 500 | 1 | 10,000 | 29° |
+| 2,000 | 2 | 25,200 | 57° |
+| 4,000 | 4 | 63,500 | 57° |
+
+The slowest pair never goes past 57°, and it is never slower than it has to be:
+
+<Lesson8 client:visible scene="dynamicNtk" image={imgce_17_dynamic_ntk} alt={"The same head for three text lengths. 500 tokens, stretch 1, base 10,000: all four pairs unchanged and full. 2,000 tokens, stretch 2, base 25,200: the fastest pair unchanged, the others 1.3, 1.6 and 2 times slower. 4,000 tokens, stretch 4, base 63,500: the fastest pair unchanged, the others 1.6, 2.5 and 4 times slower"} />
+
+<div class="fig-caption">
+
+*The longer the text, the slower the slow pairs. The fastest pair never changes.*
+
+</div>
+
+### The catch: the KV cache
+
+When the model writes a text, the text grows by one token at each step. So $l$ grows, $s$ grows, and the base changes **at every step** after the first 1,000 tokens.
+
+Now remember the [KV cache](/transformers/position/rope/#6-rope-and-the-kv-cache). It saves each key after the rotation, because a key's position never changes. But the rotation is position × speed, and now the **speed** changes. So a saved key was rotated with an old speed that we no longer use.
+
+Let us see what goes wrong. Take the slowest pair, a key at position 900 and a query at position 4,000, so the real gap is 3,100:
+
+| | Speed | Rotation |
+|---|---|---|
+| The key, saved when the text was short | 1/1000 | 900/1000 = 0.9 radians |
+| The query, made now | 1/4000 | 4000/4000 = 1 radian |
+
+The score sees the difference, 0.1 radians. With the speed we use now, that means a gap of only $0.1 \times 4000 = 400$ tokens. **The real gap is 3,100, but the model sees 400.** The gap comes out right only if the query and the key use the same speed.
+
+There are two ways to repair this:
+
+- **Save the keys before the rotation**, and rotate all of them again at each step with the current speed. This is what the YaRN authors recommend. It is correct, but with 4,000 saved tokens it means 4,000 rotations per step in every head, not one.
+- **Choose the stretch once per text**, from the longest length we expect, and keep it until the text is finished. Then the normal cache works. But we lose a part of the benefit, because the text is short at the beginning.
+
+### The limits
+
+Dynamic NTK repairs the short texts. It does not repair the long ones. For a text of 4,000 tokens, it uses the same base as NTK-aware scaling with $s = 4$, so the other slow pairs still get too little. That is why the code in Hugging Face lets us set an extra factor that makes the stretch grow faster than $l/L$. That factor again has to be found by trying.
+
+So one problem is still open: **every pair that did not complete a circle during training should get the full stretch, not only the last one.** One base cannot do that. The next method, YaRN, gives up the single base and decides for each pair separately.
+
+<NoteBox kind="watch">
+
+**Watch out:** "dynamic" describes only *when* we choose the stretch, not *how* we slow the pairs. So the same idea also works with PI: then it is called Dynamic PI. Dynamic NTK is the version that changes the base.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** A fixed stretch also changes short texts that had no problem. Dynamic NTK computes the stretch from the current length, $s = \max(1, l/L)$, and then changes the base as in NTK-aware scaling. Texts up to the training length get the original model, and longer texts get only what they need. The catch is the KV cache: the speed changes while the text grows, so saved keys were rotated with an old speed, and the gaps come out wrong. We must save the keys before the rotation, or fix the stretch once per text. For long texts it has the same limit as NTK-aware scaling.
+
+</NoteBox>
+
+<Checkpoint q={"A key was saved when the text was short, and the query is made now with a slower speed. What goes wrong?"}>
+The score compares two rotations made with different speeds. Their difference is no longer speed × gap, so the model sees a wrong gap.
+</Checkpoint>
+
+## 5. YaRN: decide for each pair on its own
+
+PI gives the full stretch to every pair. NTK-aware scaling gives it only to the last one. What we want is in between: **the full stretch for every pair that needs it, and no change for the pairs that do not.**
+
+With one base we cannot do this. But nothing forces us to use one base. The speeds are only a list of numbers, one per pair, and we can set each of them ourselves.
+
+### Which pairs need the stretch?
+
+We can find out by counting how many circles each pair made in training. A full circle is $2\pi$ radians, so for a pair with speed $\theta$ and a training length $L$:
+
+$$
+r = \frac{L \cdot \theta}{2\pi}
+$$
+
+For our head, trained on 1,000 tokens, this gives 159, 16, 1.6 and 0.16 circles.
+
+- **Less than one circle:** the pair saw only a part of the angles. It needs the full stretch, so we divide its speed by $s$, as in PI.
+- **Many circles:** the pair saw every angle, many times. We leave it alone.
+
+### Why not simply cut at one circle?
+
+The first idea is a sharp cut: below one circle we divide by 4, above it we change nothing. But is a pair with 1.6 circles really as safe as a pair with 159?
+
+Let us look at one angle, 200°, and ask at which gaps each pair showed it in training:
+
+- **The fastest pair** showed 200° about 159 times, at gaps all over the text. So the model has learned that this angle can appear at any distance.
+- **The pair with 1.6 circles** showed 200° only twice, at the gaps 349 and 977. So for the model, this angle still says something like "about 349 or 977 tokens away".
+
+On a text of 4,000 tokens without any change, the second pair shows 200° also at the gaps 1,606, 2,234, 2,862 and 3,491. The angle is not new, but **the gap behind it is**. So this pair is only partly safe, and it should get a part of the stretch.
+
+### Mixing the two speeds
+
+So YaRN uses two limits. For LLaMA models, the authors found by experiment that 1 and 32 circles work well:
+
+| Circles in training | New speed |
+|---|---|
+| less than 1 | $\theta / s$, the full stretch |
+| between 1 and 32 | a mix of the two |
+| more than 32 | $\theta$, not changed |
+
+For the mix, we need to know how much of the old speed to keep. It should be 0 at one circle, 1 at 32 circles, and grow evenly in between:
+
+$$
+\gamma = \frac{r - 1}{32 - 1}
+$$
+
+Then we take that part from the old speed, and the rest from the slowed one:
+
+$$
+\theta_{\text{new}} = \gamma \cdot \theta \;+\; (1 - \gamma) \cdot \frac{\theta}{s}
+$$
+
+Let us compute it for the pair with 16 circles. Here $\gamma = (15.9 - 1)/31 = 0.48$, so it keeps about half of its old speed:
+
+$$
+\theta_{\text{new}} = 0.48 \cdot \frac{1}{10} + 0.52 \cdot \frac{1}{40} = 0.061 \approx \frac{1}{16.4}
+$$
+
+It becomes 1.6 times slower. For the whole head:
+
+| Pair | Circles in training | Part of the old speed kept, $\gamma$ | Result |
+|---|---|---|---|
+| Fastest | 159 | 1 | not changed |
+| Middle | 16 | 0.48 | 1.6 times slower |
+| Middle | 1.6 | 0.02 | 3.8 times slower |
+| Slowest | 0.16 | 0 | 4 times slower |
+
+This step alone is called **NTK-by-parts**. The difference from NTK-aware scaling is easier to see in a real head with 64 pairs, trained on 4,096 tokens and stretched 4 times. Now all 18 pairs that did not complete a circle during training get the full 4, and the 21 fastest pairs are not touched at all:
+
+<Lesson8 client:visible scene="yarnHead" image={imgce_18_yarn_real_head} alt={"A real head with 64 pairs, one thin cell per pair, filled by how much of its old speed it keeps, for three methods. PI: every cell is a quarter full. NTK-aware: the fill falls slowly from full at the fastest pair to a quarter at the slowest, so most of the 18 pairs that did not complete a circle in training keep too much. YaRN: the first 21 cells are full, the next 25 fall quickly, and the last 18 are all a quarter full"} />
+
+<div class="fig-caption">
+
+*The fuller the cell, the more of its old speed the pair keeps. Blue pairs completed a circle in training, orange pairs did not.*
+
+</div>
+
+<Checkpoint q={"A pair made 0.5 circles in training. The text becomes 4 times longer. What does YaRN do with this pair?"}>
+It has less than one circle, so it gets the full stretch: 4 times slower.
+</Checkpoint>
+
+### The second problem: more tokens share the attention
+
+The angles are now repaired. But a longer text has one more effect, and it has nothing to do with angles. The softmax gives out a total weight of 1. With 4 times more tokens, 4 times more tokens take a small piece of it.
+
+To see this, let us assume that one token is important and has a score of 8, and all the others have a score of 0:
+
+| | Weight of the important token |
+|---|---|
+| 1,000 other tokens | 75% |
+| 4,000 other tokens | 43% |
+
+The score of the important token did not change, but its weight fell. The attention became more spread out.
+
+The repair is to make all scores a little bigger before the softmax. That makes the difference between a high and a low score bigger, so the high one wins more clearly. The authors tried different values, and this rule fitted the best ones:
+
+$$
+\text{multiply } q \text{ and } k \text{ by } \; 0.1 \cdot \ln(s) + 1
+$$
+
+For $s = 4$ this is 1.14. The score contains both $q$ and $k$, so it grows by $1.14 \times 1.14 = 1.30$. In our example, the score 8 becomes 10.4, and the weight goes from 43% up to 89%. A real head has many scores and not only one high one, so the effect there is smaller. In the paper this step is called the **temperature** of the softmax.
+
+It costs nothing extra. RoPE already multiplies $q$ and $k$ by a cos and a sin, so we multiply those saved numbers by 1.14 once.
+
+**YaRN = NTK-by-parts + this temperature.**
+
+<Checkpoint q={"The angles are repaired. Why does YaRN also make the scores a little bigger?"}>
+A longer text has more tokens that share the softmax, so the important token loses weight. Bigger scores make the difference between high and low larger again.
+</Checkpoint>
+
+### Does it work?
+
+The same test as before: LLaMA 7B, stretched 4 times from 2,048 to 8,192 tokens, with no extra training. Lower is better, and the original model has 4.05 at 2,048 tokens:
+
+| Length of the text | 2,048 | 4,096 | 8,192 |
+|---|---|---|---|
+| PI | 7.1 | 6.4 | 6.2 |
+| NTK-aware | 4.3 | 3.8 | above 10 |
+| NTK-by-parts | 4.4 | 4.0 | 4.1 |
+| **YaRN** | **4.2** | **3.8** | **3.7** |
+
+- **NTK-by-parts does not break at the full length**, because all the slow pairs stay inside the angles they know.
+- **The temperature makes it better at every length.**
+
+For a bigger stretch, a short training helps. After 400 training steps with $s = 16$, YaRN reaches 2.8 at 32,768 tokens, PI 3.6, and NTK-aware scaling 8.5. DeepSeek-V3 was also extended this way: YaRN, and then two short training phases of 1,000 steps each, first to 32K and then to 128K tokens.
+
+### The Llama 3.1 rule
+
+Llama 3.1 uses the same idea in a simpler form. In the code it is called `llama3`:
+
+| | YaRN | Llama 3.1 |
+|---|---|---|
+| Full stretch | less than 1 circle | less than 1 circle |
+| Not changed | more than 32 circles | more than 4 circles |
+| In between | the same mix | the same mix |
+| Temperature | yes | no |
+
+Its stretch is $s = 8$, and the circles are counted over 8,192 tokens.
+
+### The limits
+
+- **The numbers 1, 32 and 0.1 come from experiments**, not from a derivation. The authors tuned them on LLaMA models and say that other models may need other values.
+- **Short texts still change a little.** With $s = 4$, YaRN has 4.2 at 2,048 tokens, and the original model 4.05. YaRN can also be made dynamic, but then the KV cache problem comes back.
+- **The model has still not learned from long texts.** YaRN only makes the angles familiar. Finding and using something far away is a skill, and training on long texts is what teaches it.
+
+<NoteBox kind="watch">
+
+**Watch out:** the count of circles always uses the **training** length, not the new one. We ask what the pair saw in training, and the new length only enters through $s$.
+
+</NoteBox>
+
+<NoteBox kind="watch">
+
+**Watch out:** the formula mixes by the number of circles. The common code (Hugging Face) mixes evenly by the index of the pair. The two ends are the same, but the pairs in the middle get somewhat different speeds.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** YaRN gives up the single base and sets the speed of each pair on its own. It counts the circles the pair made in training. Less than one circle: the full stretch, as in PI. More than 32: no change. In between: a mix, because a pair with only a few circles is only partly safe. This part is called NTK-by-parts, and it fixes all the slow pairs without touching the fastest ones. YaRN adds a temperature: a longer text spreads the softmax over more tokens, so $q$ and $k$ are multiplied by $0.1 \ln s + 1$ to make it sharp again. It works without training, and a short training on long texts makes it better.
+
+</NoteBox>
+
+## 6. A bigger base with long training
+
+So far we took a finished model and repaired it, with little or no training. The other way is to **choose a bigger base and then really train the model on long texts.** Many current models do this. Llama 3, for example, is trained with a base of 500,000.
+
+The base is changed exactly as in NTK-aware scaling. But the reason is a different one.
+
+### Why not keep 10,000 and just train longer?
+
+If the model sees long texts in training, no angle is new any more. So why do we still need another base?
+
+The Llama 2 Long authors tried it. They kept the base of 10,000 and trained the model on long texts. Even after a lot of training, it could not use anything beyond 4,000 to 6,000 tokens. So there must be a second problem, one that training does not solve.
+
+### A match far away becomes invisible
+
+Let us assume a head that looks for the same word again. When it finds one, the query and the key point in the same direction, so the starting angle is 0 in every pair. The score of each pair is then highest at gap 0, and with a gap it is
+
+$$
+|q|\,|k|\cos(\theta \cdot \text{gap})
+$$
+
+Now move the matching word further away:
+
+- **The fast pairs** go around many times. Some show +1, some −1, and most something in between. Added up, they cancel, and almost nothing is left.
+- **The slow pairs** have hardly moved. Their cosine is still near 1. **Only they still say "this is a match".**
+
+So the signal of a far match depends on **how many slow pairs there are**. Let us count the pairs that moved less than 90° at a gap of 8,000 tokens, in a head with 64 pairs:
+
+| Base | Pairs that still say "match" |
+|---|---|
+| 10,000 | 4 of 64 |
+| 500,000 | 22 of 64 |
+
+With a base of 10,000, almost no pair is left to carry the signal:
+
+<Lesson8 client:visible scene="matchFar" image={imgce_19_match_far_away} alt={"How much of the score of a perfect match is left, against the gap from 1 to 32,000, for two bases. With base 10,000 it falls to zero at a gap of about 5,000. With base 500,000 it falls more slowly and is still about 0.26 at 8,000 and 0.16 at 32,000"} />
+
+<div class="fig-caption">
+
+*The same perfect match at different gaps, averaged over neighbouring gaps.*
+
+</div>
+
+The line for 10,000 reaches zero at a gap of about 5,000. That fits the 4,000 to 6,000 tokens where the Llama 2 Long model stopped. Training cannot easily change this, because the speeds are fixed and are not learned.
+
+**So a bigger base gives the head more slow pairs, and the slow pairs are what makes a far match visible.**
+
+### Why the training is needed too
+
+If a bigger base is so good, can we change it and skip the training? Code Llama tested this. The model had to find a value hidden at the start of a long text. This table shows how often it did:
+
+| | 4,000 tokens | 8,000 | 16,000 |
+|---|---|---|---|
+| Base 1,000,000, no long training | 95% | 0% | 0% |
+| Base 10,000, with long training | 34% | 0% | 0% |
+| PI with $s = 4$, with long training | 100% | 100% | 2% |
+| **Base 1,000,000, with long training** | 95% | **100%** | **55%** |
+
+**Neither step works alone.** The base makes far tokens visible, and the training teaches the model to use them.
+
+### How it is done in practice
+
+Long texts are expensive, so nobody trains on them from the beginning. The model first learns on short texts, and the long ones come at the end:
+
+| Model | Base | Long training |
+|---|---|---|
+| Llama 2 Long | 500,000 | 400 billion tokens, texts of up to 32K |
+| Code Llama | 1,000,000 | 10,000 steps, texts of 16K; stable up to 100K |
+| Llama 3.1 | 500,000 | about 800 billion tokens, from 8K to 128K in six stages |
+
+The Llama 2 Long authors also compared this with using long texts from the first step. Starting short saved about 40% of the computation, with almost no loss.
+
+### What does it cost?
+
+- **The training.** 400 to 800 billion tokens is far more than the few hundred steps of PI or YaRN.
+- **Some fast pairs.** The number of pairs is fixed, so more slow pairs means fewer fast ones. With a base of 10,000, 20 of the 64 pairs complete a circle within 100 tokens. With 500,000, it is 14. In Llama 2 Long, this did not make the short tasks worse.
+
+The two ways can also be combined. Llama 3.1 has a base of 500,000 **and** the rule from the last section.
+
+<NoteBox kind="watch">
+
+**Watch out:** NTK-aware scaling and this method both make the base bigger, but for different reasons. NTK-aware scaling computes the base from $s$, so that a model **without** training sees angles it knows. Here the base is chosen freely and much bigger. The angles change a lot, and the long training teaches them to the model.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** With a base of 10,000, training on long texts is not enough. At a far gap, the fast pairs cancel each other, and only the slow pairs still show a match. A base of 10,000 has too few of them, so the signal is gone at about 5,000 tokens. A bigger base (500,000 or 1,000,000) gives more slow pairs. It needs long training too, because the bigger base alone does not teach the model to use far tokens. Models are first trained on short texts and get the long ones at the end.
+
+</NoteBox>
+
+<Checkpoint q={"Why is a bigger base alone not enough for a long text?"}>
+It makes far tokens visible, but the model has not learned to use them, and its angles have changed. In the Code Llama test, the base alone found nothing at 8,000 tokens.
+</Checkpoint>
+
+## 7. LongRoPE: search for the best numbers
+
+YaRN decides for each pair with a rule made by people: 1 circle, 32 circles, an even mix. LongRoPE asks: **is this really the best choice for each pair?**
+
+It does not use a rule. It gives every pair its own number, "how many times slower", and **searches** for the best set of numbers. The search starts from the numbers of PI, NTK-aware scaling and YaRN. It changes them a little, tests them on a few long texts, keeps the best ones, and repeats. The model is not trained during the search.
+
+The authors found two things:
+
+- **The best numbers do not follow a simple rule.** With 7B Llama 2 stretched 4 times and no training, the search reached a perplexity of 3.13, YaRN 3.25 and PI 4.93.
+- **The first tokens of a text should be stretched less**, because they get a lot of attention. This helped at 16K and 32K tokens, but not at the greatest length.
+
+To go very far, they work in steps: search for 256K, train a little there, and search again. In this way they reached about 2 million tokens.
+
+Phi-3-mini uses LongRoPE to go from 4K to 128K. The model comes with **two lists of numbers**, one for short texts and one for long texts. The code takes the first list up to 4K tokens and the second one after that.
+
+<NoteBox kind="watch">
+
+**Watch out:** changing the list has the same catch as Dynamic NTK. If a text grows past the limit while the model writes, the saved keys were rotated with the old list.
+
+</NoteBox>
+
+<NoteBox kind="recall">
+
+**Recall:** LongRoPE replaces the rule of YaRN with a search. Every pair gets its own stretch, and the search keeps the numbers that give the lowest perplexity. It is done in steps, with a little training in between, and reached about 2 million tokens. Phi-3 uses it, with one list for short texts and one for long texts.
+
+</NoteBox>
+
+<Checkpoint q={"What does LongRoPE replace in YaRN?"}>
+The rule. LongRoPE searches for one number per pair, and does not take it from the number of circles.
+</Checkpoint>
+
+## 8. Does the model really use the long text?
+
+After all this, a model accepts 128K tokens and gives no error. That does not mean it **uses** them.
+
+### Why perplexity is not enough
+
+Perplexity measures how well the model predicts the next word. But most next words can be guessed from the last few sentences. So a model can ignore everything far away and still get a good number.
+
+Men et al. showed this with an extreme case. They gave Llama 2 7B a very **small** base of 500 and trained it on texts of 32K. Its perplexity stayed low even at 128K tokens. But it could not find a piece of information in a text of only 1,000 tokens.
+
+### Better tests
+
+1. **Hide one fact and ask for it.** This is called *needle in a haystack*, or *passkey* when the fact is a random number. We test many lengths **and** many places in the text. The place matters: many models find a fact at the beginning or the end, but miss it in the middle (Liu et al., *Lost in the Middle*).
+2. **Ask for more than one step.** Finding one odd sentence is easy. Harder tasks are to find several facts, to follow a chain (A is B, B is C, so what is A?), or to count something over the whole text. The RULER test has 13 tasks of this kind.
+
+RULER shows how big the difference can be. Almost all the models found a single hidden fact nearly perfectly. On all the tasks together, most got much worse long before the length they claim:
+
+<Lesson8 client:visible scene="ruler" image={imgce_20_ruler} alt={"RULER scores against text length from 4K to 128K for three models. All start near 96 percent. Gemini 1.5 Pro stays there. Llama 3.1 70B falls to 88 at 64K and 67 at 128K. Qwen2 72B falls to 80 at 64K and 54 at 128K. A dashed line at 85.6 marks good enough"} />
+
+<div class="fig-caption">
+
+*The line is the score of Llama 2 7B at 4K tokens. The authors use it as "good enough". Llama 3.1 70B and Qwen2 72B both claim 128K.*
+
+</div>
+
+**So there are two lengths: the one a model accepts, and the one it can really use.** For Llama 3.1 70B, RULER gives 64K of the claimed 128K.
+
+<NoteBox kind="recall">
+
+**Recall:** Accepting a long text is not the same as using it. Perplexity can stay low although the model ignores everything far away, because most words can be guessed from near ones. Hide a fact at different lengths and places, and then use harder tasks with several facts or steps. The length a model can really use is often much shorter than the length it claims.
+
+</NoteBox>
+
+<Checkpoint q={"A model with a very small base had a low perplexity at 128K, but could not find a fact in 1,000 tokens. How is that possible?"}>
+Most next words can be guessed from near ones. So the model can ignore everything far away and still predict well.
+</Checkpoint>
+
+## 9. All the methods side by side
+
+Let us say the text becomes $s$ times longer than in training:
+
+| Method | What it changes | Fast pairs | Slow pairs | Training | Main weakness |
+|---|---|---|---|---|---|
+| **PI** | divides every position by $s$ | $s$ times slower | $s$ times slower, fixed | short | neighbours look alike |
+| **NTK-aware** | one bigger base, computed from $s$ | the fastest is not changed | only the slowest is fully fixed | none | breaks near the full length |
+| **Dynamic NTK** | the same, but $s$ follows the text length | as NTK-aware | as NTK-aware | none | keys in the KV cache get an old speed |
+| **YaRN** | each pair by its circles in training, plus the temperature | not changed | all fixed | none or short | limits found by experiment |
+| **LongRoPE** | each pair by a search | found by the search | found by the search | short, in steps | needs a search for each model |
+| **Bigger base + long training** | a much bigger base | a few less | many more | very long | expensive |
+
+**Which one should we take?**
+
+- We only have a finished model and want 2 to 4 times more: **YaRN**, without training.
+- We can train a little: **YaRN with a short training on long texts.**
+- We train the model ourselves: **a big base from the start, and long texts at the end.** YaRN or the Llama 3.1 rule can still be added.
+
+<Checkpoint q={"You have a finished model, no time to train, and need a text 4 times longer. Which method do you take?"}>
+YaRN. It fixes all the slow pairs, leaves the fastest pairs alone, and works without training.
+</Checkpoint>
+
+## 10. Interview questions
+
+<QA q={"Why does a RoPE model fail on texts longer than in training?"}>
+
+Longer texts have longer gaps. The slow pairs did not complete a circle in training, so they reach angles the model never saw. The fast pairs saw every angle and have no such problem.
+
+</QA>
+
+<QA q={"What is Position Interpolation, and what is its weakness?"}>
+
+It divides every position by $s$, so a long text fits into the trained range. But the fast pairs also become $s$ times slower, so neighbours look alike. It needs a short training and works up to about 8 times.
+
+</QA>
+
+<QA q={"How is NTK-aware scaling different from PI?"}>
+
+PI divides all speeds by the same number. NTK-aware scaling makes the base bigger. The fastest pair has the power 0, so it does not change, and the slowest pair becomes exactly $s$ times slower.
+
+</QA>
+
+<QA q={"Why is the new base $\\text{base} \\cdot s^{d/(d-2)}$ and not $\\text{base} \\cdot s$?"}>
+
+The slowest pair does not feel the full change of the base, only its power $(d-2)/d$. To make that pair $s$ times slower, the base must grow by a little more than $s$.
+
+</QA>
+
+<QA q={"If NTK-aware scaling fixes the slowest pair, why does it break?"}>
+
+The other slow pairs have a smaller power, so they become less than $s$ times slower. At the longest gaps they still reach new angles.
+
+</QA>
+
+<QA q={"Explain YaRN in a few sentences."}>
+
+It sets the speed of each pair on its own, by the number of circles the pair made in training. Less than one circle: $s$ times slower. More than 32: no change. In between: a mix. It also makes the scores a little bigger, because a longer text spreads the softmax over more tokens.
+
+</QA>
+
+<QA q={"Why does YaRN mix, and not cut at one circle?"}>
+
+A pair with only one or two circles showed each angle at very few gaps. On a longer text, the same angle appears at gaps where the model never saw it. So such a pair is only partly safe.
+
+</QA>
+
+<QA q={"What is the problem with Dynamic NTK and the KV cache?"}>
+
+The base changes when the text grows past the training length. Keys in the cache were rotated with the old speeds, so the gaps come out wrong, and there is no error message. Save the keys before the rotation, or fix $s$ once per text.
+
+</QA>
+
+<QA q={"Why do current models use a base of 500,000 or more?"}>
+
+At a far gap, only the slow pairs still show a match. A bigger base gives more slow pairs, so far tokens stay visible. It works only together with training on long texts.
+
+</QA>
+
+<QA q={"How would you take a model from 8K to 128K tokens?"}>
+
+That is $s = 16$. I would use YaRN and then train on long texts, in steps, for example first 32K and then 128K. I would keep the short texts in the training, so that short tasks do not get worse. At the end I would test how much of the length the model can really use, and compare the short tasks with the original model. I would also check the KV cache, because at 128K it is 16 times bigger.
+
+</QA>
+
+<QA q={"A model claims 128K tokens. How do you check it?"}>
+
+Not with perplexity, because it can stay low although far tokens are ignored. I would hide facts at different lengths and places, then use tasks with several facts or steps, such as RULER. At last I would test on the real task.
+
+</QA>
+
+## Sources
+
+- Chen, Wong, Chen & Tian (2023), *Extending Context Window of Large Language Models via Positional Interpolation*. Section 2.3: the method. Table 4: how far back the model finds a hidden number. Table 5: short tasks. https://arxiv.org/abs/2306.15595
+- Peng, Quesnelle, Fan & Shippole (2024), *YaRN: Efficient Context Window Extension of Large Language Models*. Section 3.1: how far PI stretches, and why NTK-aware scaling keeps the fast pairs. Appendix A.2: the new base and its derivation. Section 3.4: dynamic scaling and the KV cache. Section 3.2: NTK-by-parts and the limits 1 and 32. Section 3.3 and Appendix A.3: the temperature. Table 5: all methods at each length. https://arxiv.org/abs/2309.00071
+- Xiong et al. (2023), *Effective Long-Context Scaling of Foundation Models* (Llama 2 Long). Section 4.1: why a base of 10,000 is not enough. Section 4.4: short texts first, long texts later. https://arxiv.org/abs/2309.16039
+- Rozière et al. (2023), *Code Llama*. Section 2.4 and Table 18: base and long training, each alone and together. https://arxiv.org/abs/2308.12950
+- Llama Team (2024), *The Llama 3 Herd of Models*. The base of 500,000 and the six stages up to 128K. https://arxiv.org/abs/2407.21783
+- Men et al. (2024), *Base of RoPE Bounds Context Length*. How the base limits the visible length, and why perplexity can mislead. https://arxiv.org/abs/2405.14591
+- Ding et al. (2024), *LongRoPE*. Table 1: search against PI and YaRN. https://arxiv.org/abs/2402.13753
+- Microsoft (2024), *Phi-3 Technical Report*. https://arxiv.org/abs/2404.14219
+- Liu et al. (2023), *Lost in the Middle*. https://arxiv.org/abs/2307.03172
+- Hsieh et al. (2024), *RULER*. Table 3: claimed and effective length. https://arxiv.org/abs/2404.06654
+- DeepSeek-AI (2024), *DeepSeek-V3 Technical Report*. Section 4.3: YaRN from 4K to 32K and then 128K. https://arxiv.org/abs/2412.19437
+- Hugging Face Transformers, `modeling_rope_utils.py`: the `linear`, `dynamic`, `yarn`, `longrope` and `llama3` types. https://github.com/huggingface/transformers/blob/main/src/transformers/modeling_rope_utils.py

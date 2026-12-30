@@ -1,5 +1,6 @@
 ---
 /** One question from the note's own Interview Q&A: <QA q="Q: Why …?">answer</QA> */
+import { inlineMarkup } from '../../lib/inline-markup';
 interface Props {
 	q: string;
 }
@@ -7,6 +8,6 @@ const { q } = Astro.props;
 ---
 
 <details class="qa-card" data-qr-keep>
-	<summary>{q}</summary>
+	<summary set:html={inlineMarkup(q)} />
 	<div class="qa-body"><slot /></div>
 </details>

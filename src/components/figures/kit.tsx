@@ -4,7 +4,7 @@
  */
 import type { ReactNode } from 'react';
 
-export type Hue = 'blue' | 'orange' | 'green' | 'violet' | 'red' | 'grey' | 'tan';
+export type Hue = 'blue' | 'orange' | 'green' | 'violet' | 'red' | 'grey' | 'tan' | 'pink';
 
 export interface Scene {
 	w: number;

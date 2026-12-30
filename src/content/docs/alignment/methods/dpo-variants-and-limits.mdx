@@ -1,0 +1,610 @@
+---
+title: 'DPO, its limits, and the variants that came next'
+description: 'Where DPO falls short (offline data, length bias, no reusable reward model, verifiable tasks) and what came next: IPO, KTO, ORPO, SimPO and iterative DPO, with the ORPO and KTO losses worked through number by number.'
+tags: [alignment, dpo, orpo, kto, preference-optimization, methods]
+format: learn
+concept_links: false
+sidebar:
+  order: 6.5
+  label: 'DPO Limits and Variants (ORPO, KTO)'
+level: advanced
+prerequisites: [alignment/methods/dpo]
+related: [alignment/methods/grpo, alignment/rewards/reward-models, fine-tuning/foundations/sft-vs-preference-and-rl]
+created: 2026-12-30
+last_reviewed: 2026-12-30
+review_interval_days: 7
+key_formulas:
+  - label: ORPO loss
+    tex: '\mathcal{L}_{ORPO}=\mathcal{L}_{SFT}-\lambda\,\log\sigma\Big(\log\frac{\text{odds}(y_w)}{\text{odds}(y_l)}\Big),\quad \text{odds}(y)=\frac{P(y\mid x)}{1-P(y\mid x)}'
+    symbols:
+      - { s: 'P(y\mid x)', m: 'geometric mean of the answer''s token probabilities' }
+      - { s: '\lambda', m: 'weight on the preference term' }
+  - label: KTO score of one answer
+    tex: 'r_\theta(x,y)=\log\frac{\pi_\theta(y\mid x)}{\pi_{ref}(y\mid x)}'
+    symbols:
+      - { s: '\pi_{ref}', m: 'frozen copy of the starting SFT model' }
+  - label: KTO loss of one row (weights λ = 1)
+    tex: '\ell=1-\sigma\big(\pm\beta\,(r_\theta-z_0)\big)'
+    symbols:
+      - { s: '\pm', m: 'plus for a thumbs-up, minus for a thumbs-down' }
+      - { s: 'z_0', m: 'average r over mismatched pairs in the batch, floored at 0 and frozen' }
+recall:
+  answer: |
+    DPO is simple, but it has four limits: it trains on fixed old data while the policy moves, it absorbs length bias, it leaves no reward model to inspect or reuse, and it is weak on tasks with a checkable answer.
+
+    **ORPO** removes a stage and a model. It adds a small odds-ratio penalty to the SFT loss, so one pass over a base model teaches the task and the preference. The SFT term does the anchoring, so no reference model is needed.
+
+    **KTO** removes the pairs. Each row is one answer with a thumbs-up or thumbs-down. The answer's log ratio to the reference model is compared with a batch baseline z₀, and pushed above it or below it.
+  chains:
+    - claim: 'ORPO needs no reference model.'
+      because: 'The SFT term already holds the model to good answers.'
+    - claim: 'KTO needs a baseline z₀.'
+      because: 'A single labeled answer has no partner to be compared with, and r can rise for every answer at once.'
+    - claim: 'z₀ is frozen.'
+      because: 'Otherwise the model could lower the loss by making the mismatched pairs less likely, without improving the good answers.'
+  traps:
+    - 'ORPO still needs chosen / rejected pairs. KTO is the one that does not.'
+    - 'KTO still needs the reference model. ORPO is the one that does not.'
+    - 'ORPO, KTO and DPO are all offline methods.'
+    - 'A higher β keeps DPO closer to the reference model. A higher λ in ORPO does the opposite: it pushes the preferences harder.'
+  redraw: 'The KTO loop: matched rows give r, mismatched rows give z₀, and the label decides the direction of the push.'
+practice:
+  recall:
+    - q: 'What are the main limitations of DPO?'
+      type: concept
+      level: 1
+      a: |
+        **Offline data:** the policy moves, but the training answers stay the same.
+
+        **Length bias:** if annotators prefer long answers, the model becomes verbose.
+
+        **No explicit reward:** there is no separate scorer to inspect or reuse.
+
+        **Verifiable tasks:** it has no loop that learns from its own checked answers.
+    - q: 'Why does ORPO not need a reference model?'
+      type: why
+      level: 2
+      a: |
+        In DPO the reference model stops the policy from drifting too far. In ORPO the SFT term does that job: it keeps raising the probability of the chosen answer while the odds-ratio term separates the two answers.
+    - q: 'How does KTO learn without pairs?'
+      type: concept
+      level: 2
+      a: |
+        It compares each answer with a **baseline** instead of a partner. The score $r$ says how much more likely the answer is now than under the reference model. The baseline $z_0$ says how much answers rise in general.
+
+        A thumbs-up pushes $r$ above $z_0$. A thumbs-down pushes it below.
+    - q: 'Compare DPO, ORPO and KTO on data, stages and models in memory.'
+      type: compare
+      level: 2
+      a: |
+        **DPO:** pairs, a separate pass after SFT, policy plus reference.
+
+        **ORPO:** pairs, one pass from a base model, one model.
+
+        **KTO:** single good / bad labels, usually a separate pass after SFT, policy plus reference.
+  grill:
+    - q: 'Your product has thousands of thumbs-up and thumbs-down clicks, but no two answers to the same prompt. Which method do you use, and what do you check first?'
+      type: scenario
+      level: 2
+      a: |
+        **KTO**, because DPO and ORPO both need pairs.
+
+        **Check the label balance.** If one label dominates, rebalance with the weights. Then filter labels that are clearly wrong, because a wrong label has no paired answer to correct it.
+    - q: 'A KTO dataset has 800 thumbs-up and 200 thumbs-down rows, and the desirable weight is 1. By the TRL rule, what range should the undesirable weight be in?'
+      type: calculate
+      level: 2
+      a: |
+        TRL keeps the weighted counts between 1:1 and 4:3, so $1 \le \frac{\lambda_D n_D}{\lambda_U n_U} \le \frac{4}{3}$.
+
+        Here that is $1 \le \frac{800}{200\,\lambda_U} \le \frac{4}{3}$, so $\lambda_U$ is between **3 and 4**.
+    - q: 'In KTO, every labeled good answer now has a higher r than before, but the loss has not moved. How is that possible?'
+      type: scenario
+      level: 3
+      a: |
+        The model became more confident about **all** answers, so $z_0$ rose by about the same amount. The loss depends on $r - z_0$, and that gap did not change.
+
+        Good answers must rise more than answers in general.
+    - q: 'ORPO uses the average token log-prob, while DPO uses the sum. Why can ORPO not use the sum?'
+      type: why
+      level: 3
+      a: |
+        The sum gives the product of the token probabilities. For a long answer this is almost 0, so odds $\approx P$ and the comparison mostly measures length.
+
+        The average gives a typical token probability, which does not shrink with length.
+  runit:
+    - prompt: 'The chosen answer has token probabilities 0.8, 0.5, 0.9 and the rejected one 0.6, 0.3, 0.4. With λ = 0.1, what is the ORPO loss?'
+      code: |
+        import numpy as np
+        chosen = np.log([0.8, 0.5, 0.9])
+        rejected = np.log([0.6, 0.3, 0.4])
+        def log_odds(logp):
+            a = logp.mean()
+            return a - np.log(1 - np.exp(a))
+        gap = log_odds(chosen) - log_odds(rejected)
+        l_or = np.log(1 + np.exp(-gap))
+        l_sft = -chosen.mean()
+        print(round(l_sft + 0.1 * l_or, 3))
+      answer: 0.366
+      tolerance: 0.005
+      explain: 'The SFT part is 0.341 and the odds-ratio part is 0.254. With λ = 0.1 the preference term adds only 0.025.'
+    - prompt: 'Three KTO rows have r = 0.35 (good), −0.40 (bad) and 0.40 (good). The mismatched pairs have r = 0.2, 0.1 and 0.0. With β = 0.1 and both weights 1, what is the batch loss?'
+      code: |
+        import numpy as np
+        r = np.array([0.35, -0.40, 0.40])
+        sign = np.array([1, -1, 1])
+        z0 = max(0.0, np.mean([0.2, 0.1, 0.0]))
+        v = 1 / (1 + np.exp(-0.1 * sign * (r - z0)))
+        print(round((1 - v).mean(), 4))
+      answer: 0.4913
+      tolerance: 0.002
+      explain: 'The baseline is 0.1. All three rows are on the correct side of it, but only a little, so the loss is just under 0.5.'
+references:
+  - title: 'Rafailov et al. (2023). Direct Preference Optimization: Your Language Model is Secretly a Reward Model'
+    url: https://arxiv.org/abs/2305.18290
+  - title: 'Hong, Lee & Thorne (2024). ORPO: Monolithic Preference Optimization without Reference Model'
+    url: https://arxiv.org/abs/2403.07691
+  - title: 'Ethayarajh et al. (2024). KTO: Model Alignment as Prospect Theoretic Optimization'
+    url: https://arxiv.org/abs/2402.01306
+  - title: 'Azar et al. (2023). A General Theoretical Paradigm to Understand Learning from Human Preferences (IPO)'
+    url: https://arxiv.org/abs/2310.12036
+  - title: 'Meng, Xia & Chen (2024). SimPO: Simple Preference Optimization with a Reference-Free Reward'
+    url: https://arxiv.org/abs/2405.14734
+  - title: 'TRL docs: KTO Trainer (batch size and label weights)'
+    url: https://huggingface.co/docs/trl/kto_trainer
+changelog: []
+---
+
+import LessonDpo from '../../../../components/figures/LessonDpo';
+import orpo_stages from '../../../../assets/alignment/orpo_stages.png';
+import orpo_tokens_to_loss from '../../../../assets/alignment/orpo_tokens_to_loss.png';
+import orpo_average_not_product from '../../../../assets/alignment/orpo_average_not_product.png';
+import kto_mismatched_pairs from '../../../../assets/alignment/kto_mismatched_pairs.png';
+import kto_baseline from '../../../../assets/alignment/kto_baseline.png';
+import kto_push_gets_weaker from '../../../../assets/alignment/kto_push_gets_weaker.png';
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import QA from '../../../../components/learn/QA.astro';
+
+## What DPO is
+
+[Direct Preference Optimization (DPO)](/alignment/methods/dpo/) is a technique for teaching a language model to behave the way humans prefer — without building a separate [reward model](/alignment/rewards/reward-models/) and without running a reinforcement-learning loop. It takes the same raw ingredient as RLHF — pairs of answers where humans marked one as better than the other — and feeds them straight into a supervised training pass that pushes the model toward the preferred response and away from the rejected one.
+
+![Direct Preference Optimization](../../../../assets/alignment/dpo-pipeline.png)
+
+<NoteBox kind="recall">
+
+**Recall:** DPO = RLHF's preference pairs, but no reward model and no RL loop — one supervised pass toward chosen, away from rejected.
+
+</NoteBox>
+
+## Where DPO falls short
+
+### Offline learning — the distribution mismatch problem
+
+RLHF's RL loop is online: the policy generates new completions every step, so training examples always come from the current policy's distribution. DPO is offline: you use a fixed dataset of human-labeled responses, which were generated by some earlier model. As DPO training progresses, the policy shifts away from that earlier model, but it keeps training on the old data — a mismatch that can cause the policy to [overfit](/post-training/failure-modes/overfitting-and-memorization/) on the dataset's distribution and generalize poorly to new prompts.
+
+### Length bias
+
+Human annotators often mark longer answers as "better" even when a shorter, more precise answer is actually correct. DPO absorbs this bias directly from the data, so DPO-trained models can drift verbose. RLHF with a well-calibrated reward model can offset this by penalizing length explicitly.
+
+### No explicit reward — harder to inspect
+
+RLHF's reward model is a standalone artifact: you can query it on any response and get a number, run it as a filter, or reuse it across multiple training runs. DPO bakes the reward into the policy implicitly. There's no separate object you can inspect or reuse as a general-purpose scorer.
+
+### Weaker on verifiable tasks
+
+For tasks with a clear right answer — math problems, code that must pass tests — you can use a deterministic verifier as the reward signal and run an online RL loop with thousands of self-generated rollouts. DPO has no such loop, so it can't self-improve from generated data in the same way. This is why [GRPO](/alignment/methods/grpo/) (Group Relative Policy Optimization) and similar methods have displaced DPO for training reasoning models.
+
+<NoteBox kind="recall">
+
+**Recall:** Four weaknesses — offline (old data, drifting policy), length bias (verbose), no reusable reward model, weak on verifiable tasks (GRPO wins there).
+
+</NoteBox>
+
+<Checkpoint q={"Why does DPO’s fixed dataset become a problem while training goes on?"}>
+The answers came from an earlier model. The policy moves away from that model but keeps training on its answers, so it can overfit them and generalize poorly to new prompts.
+</Checkpoint>
+
+## DPO variants and what came next
+
+The original DPO paper triggered a wave of follow-on work addressing its limitations. Most variants keep the "no reward model" simplicity while patching a specific weakness.
+
+- **IPO (Identity Preference Optimization)** — fixes an over-fitting issue in the DPO loss when the policy fits the preference dataset too perfectly, causing the [KL](/alignment/foundations/kl-divergence/) constraint to collapse.
+- **KTO (Kahneman-Tversky Optimization)** — uses unpaired feedback (just "good" or "bad" labels on individual responses) instead of requiring chosen/rejected pairs, making data collection cheaper.
+- **ORPO (Odds Ratio Preference Optimization)** — merges SFT and DPO into a single training objective so you don't need the two-stage pipeline at all.
+- **SimPO (Simple Preference Optimization)** — drops the reference model entirely and normalizes by response length, removing the two-model memory requirement.
+- **Iterative DPO** — generates new responses from the current policy checkpoint, gets them labeled (by humans or an AI judge), and feeds them back in — approximating the online property of RL without a full [PPO](/alignment/methods/ppo/) harness.
+
+<NoteBox kind="recall">
+
+**Recall:** IPO → overfitting/KL collapse. KTO → no pairs needed. ORPO → one stage. SimPO → no reference, length-normalized. Iterative DPO → fresh samples, near-online.
+
+</NoteBox>
+
+<Checkpoint q={"Which variant would you pick to drop the reference model, and which to drop the pairs?"}>
+ORPO and SimPO have no reference model. KTO needs no pairs, only a good or bad label on each answer.
+</Checkpoint>
+
+## ORPO and KTO in depth
+
+### In plain English
+
+ORPO and KTO are two preference-training methods that came after DPO. They chase the same goal as DPO and RLHF — make a model answer the way humans prefer — but each removes a different piece of friction that DPO still carries.
+
+Picture training a new barista. DPO is the standard way: first you teach them the menu and the basic moves (a supervised stage), then, in a second pass, you show them pairs of drinks — this one is good, this one is bad — and nudge them toward the good ones. Two stages, and you also keep a frozen copy of the trainee around as a reference to compare against.
+
+- **ORPO** folds those two stages into one. While the barista learns the menu, the very same lesson also says *and prefer this over that* — so there is no separate preference pass and no frozen reference copy to keep in memory. One training run, done.
+- **KTO** changes the data instead of the stages. It does not need matched good/bad pairs at all. It learns from a loose pile of individual drinks each marked simply thumbs-up or thumbs-down — exactly the kind of feedback that piles up naturally from real users.
+
+### Why it matters
+
+DPO already simplified alignment a lot, but it left two practical pain points. ORPO and KTO each remove one of them, and which pain you feel decides which method helps you.
+
+**Pain point 1 — two stages and a reference model (ORPO's target).** DPO assumes you have already done a [supervised fine-tuning (SFT)](/fine-tuning/sft/sft-mechanics/) pass, and then it runs a second pass on the preference data. It also keeps a frozen reference copy of the model in memory to stop the policy drifting too far. That means two training runs to manage and roughly two model copies of GPU memory. ORPO merges the SFT objective and the preference objective into one loss in one pass, with no reference model — less pipeline to babysit, and a smaller memory footprint. For a small team fine-tuning on limited hardware, dropping a stage and a model copy is a real win.
+
+<LessonDpo client:visible scene="stages" image={orpo_stages} alt={"DPO needs two stages and a frozen reference model beside the second one. ORPO goes from the base model to the aligned model in one stage, with one loss made of an SFT term and a preference term, and one model in memory"} />
+
+**Pain point 2 — preference pairs are expensive to collect (KTO's target).** DPO needs (prompt, chosen, rejected) triples: for every prompt, two answers, with a human deciding which is better. That ranked-pair data is slow and costly to gather. But most real products already collect a different, cheaper signal — a thumbs-up / thumbs-down button, a deleted reply, a regenerated answer, a support ticket marked resolved or not. Each of these is a single answer with a binary good/bad label, not a pair. KTO learns directly from that unpaired binary feedback, so you can align a model on data you are probably already sitting on.
+
+<Checkpoint q={"Which pain point of DPO does ORPO remove, and which one does KTO remove?"}>
+ORPO removes the second training stage and the frozen reference model. KTO removes the need for ranked pairs.
+</Checkpoint>
+
+### How it works
+
+Both methods are still supervised training — a forward pass, a loss, backprop — like DPO. The differences are in what the loss looks at. Here is the full landscape next to plain DPO.
+
+| | DPO | ORPO | KTO |
+|---|---|---|---|
+| Starting point | Needs a prior SFT model | Starts from a base model | Usually needs a prior SFT model |
+| Stages | Separate preference pass | SFT + preference in ONE pass | Separate preference pass |
+| Reference model | Frozen reference model required | No reference model | Frozen reference model required |
+| Data | Chosen / rejected pairs | Chosen / rejected pairs | Single good / bad labels |
+
+#### ORPO — the odds-ratio trick in one pass
+
+ORPO's loss has two parts added together. The first is the ordinary SFT loss: maximize the probability of the chosen answer, exactly as plain instruction-tuning would. The second is a small odds-ratio penalty that compares how likely the model is to produce the chosen answer versus the rejected one, and pushes those apart. Because the SFT term already pins the model to good answers, ORPO does not need a separate reference model to hold it in place — the supervised term plays that role.
+
+```
+L_ORPO = L_SFT  +  λ * L_OR
+
+where:
+  L_SFT = standard cross-entropy on the CHOSEN answer
+          (the normal "learn to produce good text" loss)
+
+  L_OR  = -log sigmoid( log[ odds(chosen)  / odds(rejected) ] )
+          odds(y) = P(y | x) / (1 - P(y | x))
+          (pushes chosen's odds above rejected's odds)
+
+  λ     = weight on the preference term (small, e.g. 0.1)
+
+No reference model. One loss. One training pass over a base model.
+```
+
+The intuition: the odds ratio asks "how many times more likely is the good answer than the bad one?" Maximizing it widens the gap gently, while the SFT term keeps the model anchored to fluent, correct text. The result is a single stage that both teaches the task and instills the preference.
+
+#### How the odds ratio is computed — per completion, not per token
+
+**Per completion, built from tokens.** Each answer gets one odds value. ORPO takes the per-token probabilities, averages their logs, and exponentiates: $P(y\mid x) = \exp\big(\frac{1}{m}\sum_t \log P(y_t\mid x, y_{<t})\big)$. This is the geometric mean of the token probabilities, always between 0 and 1. Then odds(y) = P / (1 − P), and $\mathcal{L}_{OR}$ = −log σ( log[odds(chosen) / odds(rejected)] ). The SFT part stays per token (cross-entropy on the chosen answer). So $\mathcal{L}_{SFT}$ works at the token level and $\mathcal{L}_{OR}$ at the completion level.
+
+**Worked example (λ = 0.1).**
+
+| | token 1 | token 2 | token 3 | avg log-prob | P | odds |
+|---|---|---|---|---|---|---|
+| Chosen | 0.8 | 0.5 | 0.9 | −0.341 | 0.711 | 2.46 |
+| Rejected | 0.6 | 0.3 | 0.4 | −0.877 | 0.416 | 0.71 |
+
+Odds ratio = 2.46 / 0.71 = 3.46 (the chosen answer's odds are about 3.5× the rejected one's). Log ratio = 1.241 → σ = 0.776 → $\mathcal{L}_{OR}$ = 0.254. $\mathcal{L}_{SFT}$ = 0.341, so $\mathcal{L}_{ORPO}$ = 0.341 + 0.1 × 0.254 = **0.366**. To lower $\mathcal{L}_{OR}$, the model raises the chosen answer's average token probability and/or lowers the rejected one's. Every token gets gradient, because every token's log-prob is part of the average. Most of the push goes to tokens that aren't already settled, such as the chosen answer's 0.5 token.
+
+<LessonDpo client:visible scene="tokens" image={orpo_tokens_to_loss} alt={"Chosen tokens 0.8, 0.5, 0.9 and rejected tokens 0.6, 0.3, 0.4 each become one average log-prob, one probability and one odds value: 2.46 and 0.71. The odds give the preference term 0.254, the chosen tokens give the SFT term 0.341, and together they make the ORPO loss 0.366"} />
+
+**Why average, not product.** The product for the chosen answer is 0.8 × 0.5 × 0.9 = 0.36, and it keeps shrinking with every extra token. For a 200-token answer, P ≈ 0, so odds ≈ P and the comparison mostly measures length. Averaging in log space removes this length effect. (DPO, by contrast, uses **summed** log-probs plus a reference model.)
+
+<LessonDpo client:visible scene="average" image={orpo_average_not_product} alt={"As the answer gets longer, the product of token probabilities falls from 0.36 to almost 0, while the average stays at 0.71"} />
+
+**Why odds, not a plain probability ratio.** With no reference model to hold it in place, a plain probability ratio pushes too hard. The model can drive the rejected answer's probability toward zero and distort its outputs. The odds ratio gives a gentler contrast, which is enough because the SFT term already lifts the chosen answer. The 1/(1 − P) term also makes the odds grow fast as P gets close to 1, so the preference signal stays strong at the top without the rejected answer having to collapse.
+
+<NoteBox kind="takeaway">
+
+**Self-check.** If the chosen and rejected answers had identical token probabilities, what is $\mathcal{L}_{OR}$? → log ratio = 0, σ(0) = 0.5, $\mathcal{L}_{OR}$ = −log 0.5 ≈ 0.69. The model gets no credit until it separates the two.
+
+</NoteBox>
+
+<Checkpoint q={"Which part of the ORPO loss works per token, and which per completion?"}>
+The SFT part is cross-entropy on each token of the chosen answer. The odds-ratio part uses one probability per answer: the average token log-prob, exponentiated.
+</Checkpoint>
+
+#### ORPO training loop
+
+One model, no reference model, two forward passes per pair (TRL usually concatenates chosen and rejected into one batched forward pass).
+
+```
+┌──────────────────────── for each batch of (x, y_w, y_l) ────────────────────────┐
+│                                                                                  │
+│  1. Policy π_θ forward on (x, y_w) ──► per-token log P(y_w,t | x, y_w,<t)  [grad] │
+│  2. Policy π_θ forward on (x, y_l) ──► per-token log P(y_l,t | x, y_l,<t)  [grad] │
+│                                                                                  │
+│  3. SFT term (per token, chosen only):                                           │
+│        L_SFT = −(1/m_w) Σ_t log P(y_w,t | ...)                                   │
+│                                                                                  │
+│  4. Completion-level probability (per answer):                                   │
+│        ā = (1/m) Σ_t log P(y_t | ...)        P = exp(ā)                          │
+│        log odds = ā − log(1 − exp(ā))                                            │
+│                                                                                  │
+│  5. Odds-ratio term (per pair):                                                  │
+│        L_OR = −log σ( log odds(y_w) − log odds(y_l) )                            │
+│                                                                                  │
+│  6. L = mean over batch of ( L_SFT + λ · L_OR )                                  │
+│  7. backward ──► optimizer step   (no reference model anywhere)                  │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### KTO — learning from thumbs-up and thumbs-down
+
+KTO never compares two answers to the same prompt. Instead, every training example is one (prompt, answer) with a single label: desirable or undesirable. The loss, borrowed from Kahneman and Tversky's prospect theory, rewards the model for raising the probability of desirable answers and penalizes it for raising the probability of undesirable ones. Each side has a weight, so one label can be made to count more than the other. By default both count the same. Like DPO, it uses a frozen reference model as a baseline to measure each answer against.
+
+Because the examples are unpaired, you do not need both a good and a bad answer for the same prompt. A pile of liked answers and a pile of disliked answers — even to entirely different prompts — is enough. KTO does ask you to keep the two piles from being wildly imbalanced; if one label dominates, you tune a weight to rebalance them.
+
+<NoteBox kind="watch">
+
+**Watch the label balance in KTO.** If 95% of your rows are thumbs-up, the model barely learns what "bad" looks like. The `desirable_weight` / `undesirable_weight` knobs scale each side of the loss so the rarer label still gets heard — start by setting them roughly inversely proportional to how common each label is.
+
+</NoteBox>
+
+#### How a single label becomes a training signal — worked step by step
+
+**The core idea.** DPO turns a pair into a comparison: chosen vs rejected. KTO has no pair, so it compares each answer to a **reference point z₀**: how far the model has moved, on average, on answers in general. 👍 = "push this answer *above* the reference point." 👎 = "push this answer *below* it."
+
+**The equations.**
+
+$$
+r_\theta(x,y) = \log\frac{\pi_\theta(y|x)}{\pi_{ref}(y|x)} = \sum_t \log\pi_\theta(y_t|x,y_{<t}) - \sum_t \log\pi_{ref}(y_t|x,y_{<t})
+$$
+
+$$
+z_0 = \text{KL}(\pi_\theta\,\|\,\pi_{ref}) \approx \max\Big(0,\ \frac{1}{B}\sum_{i=1}^{B} r_\theta(x_i,\,y_{j\neq i})\Big) \quad \text{(frozen: no gradient)}
+$$
+
+$$
+v(x,y) = \begin{cases} \lambda_D\,\sigma\big(\beta\,(r_\theta(x,y) - z_0)\big) & \text{if 👍 (desirable)} \\ \lambda_U\,\sigma\big(\beta\,(z_0 - r_\theta(x,y))\big) & \text{if 👎 (undesirable)} \end{cases} \qquad L_{KTO} = \mathbb{E}_{(x,y)}\big[\lambda_y - v(x,y)\big]
+$$
+
+$\pi_\theta$ = the model being trained (policy). $\pi_{ref}$ = a frozen copy of the starting SFT model, which never changes. Log-probs are **summed** over the answer's tokens, so r is one number per completion. β = 0.1 by default.
+
+**Setup: a batch of 3 rows.** Each row = one prompt, one answer, one label. No pairs. Each answer has 2 tokens; we are partway through training. (The log-prob numbers are made up to keep the arithmetic easy; the procedure is the real one.)
+
+| Row | Prompt x | Answer y | Label |
+|---|---|---|---|
+| 1 | "Capital of France?" | "Paris ." | 👍 |
+| 2 | "What is 2+2?" | "5 ." | 👎 |
+| 3 | "Greet the user" | "Hello !" | 👍 |
+
+**Step 1: compute r for each real row.** For each token of the answer, read off its log-prob from both models, sum each model's log-probs, then subtract: **r = (policy sum) − (reference sum)**.
+
+| Row | Policy token log-probs | Policy sum | Ref token log-probs | Ref sum | **r** |
+|---|---|---|---|---|---|
+| 1 "Paris ." | −0.10, −0.05 | −0.15 | −0.40, −0.10 | −0.50 | −0.15 − (−0.50) = **+0.35** |
+| 2 "5 ." | −2.00, −0.10 | −2.10 | −1.60, −0.10 | −1.70 | −2.10 − (−1.70) = **−0.40** |
+| 3 "Hello !" | −0.30, −0.20 | −0.50 | −0.60, −0.30 | −0.90 | −0.50 − (−0.90) = **+0.40** |
+
+r > 0: the policy now likes this answer **more** than at the start. r < 0: **less**. At the very first step $\pi_\theta$ = $\pi_{ref}$, so every r = 0.
+
+**Step 2: why r alone isn't enough.** Row 1 has r = +0.35, but is that good? Suppose training made the model more confident about **everything**, so that every answer, even irrelevant ones, now gets r ≈ +0.35. Then row 1 hasn't improved specifically; it only rose with everything else. KTO needs a **baseline**: "how much does r go up for an answer that is neither good nor bad?" That baseline is **z₀**.
+
+**Step 3: compute z₀ from mismatched pairs (batch level).** We need r for some "ordinary, unlabeled" answers. Generating fresh answers from the policy would work, but generation is slow. **The trick:** reuse answers already in the batch, but give each one to the **wrong prompt** by rotating the answers by one row:
+
+| Pair | Prompt | Answer taken from another row | Policy sum | Ref sum | **r** |
+|---|---|---|---|---|---|
+| a | x₁ "Capital of France?" | y₃ "Hello !" | −6.0 + −0.5 = −6.5 | −6.2 + −0.5 = −6.7 | **+0.2** |
+| b | x₂ "What is 2+2?" | y₁ "Paris ." | −8.0 + −0.3 = −8.3 | −8.1 + −0.3 = −8.4 | **+0.1** |
+| c | x₃ "Greet the user" | y₂ "5 ." | −7.0 + −0.4 = −7.4 | −7.0 + −0.4 = −7.4 | **0.0** |
+
+These pairs make no sense, which is the point: the 👍/👎 label doesn't apply to them, so they measure only the model's **general drift**. Then:
+1. **Average:** z₀ = (0.2 + 0.1 + 0.0) / 3 = **0.1**
+2. **Clip at 0:** z₀ = max(0, 0.1) = **0.1**. z₀ estimates a KL divergence, which can never be negative. With a small batch the average can come out slightly negative from noise, so it is floored at 0.
+3. **Freeze it:** treat 0.1 as a fixed constant for this step (`.detach()`).
+
+<LessonDpo client:visible scene="grid" image={kto_mismatched_pairs} alt={"Three prompts by three answers. The diagonal holds the real rows with r = 0.35, −0.40 and 0.40. Three mismatched pairs have r = 0.2, 0.1 and 0.0, and their average is the baseline 0.1"} />
+
+**Why freeze?** If gradient flowed through z₀, the model would find a shortcut: make the nonsense pairs less likely, so z₀ drops and every 👍 row looks better without the good answers actually improving. Freezing z₀ blocks that shortcut, so the model can only lower the loss by moving the **labeled** answers.
+
+**Why is it called KL?** $\text{KL}(\pi_\theta\,\|\,\pi_{ref})$ = the average of $\log(\pi_\theta/\pi_{ref})$ over answers, i.e. the average r over ordinary answers. Mismatched pairs are a cheap stand-in for ordinary answers. Because z₀ comes from the batch, KTO needs a reasonably large batch so the estimate isn't too noisy.
+
+**Step 4: loss per row (β = 0.1, $\lambda_D$ = $\lambda_U$ = 1).** The label decides which subtraction to use. 👍: score = β·(r − z₀), "how far above the baseline?" 👎: score = β·(z₀ − r), "how far below the baseline?" Then v = σ(score) and loss = 1 − v.
+
+| Row | Label | Score | v = σ(score) | **Loss = 1 − v** |
+|---|---|---|---|---|
+| 1 | 👍 | 0.1 × (0.35 − 0.1) = 0.025 | 0.5062 | **0.4938** |
+| 2 | 👎 | 0.1 × (0.1 − (−0.40)) = 0.050 | 0.5125 | **0.4875** |
+| 3 | 👍 | 0.1 × (0.40 − 0.1) = 0.030 | 0.5075 | **0.4925** |
+
+Batch loss = (0.4938 + 0.4875 + 0.4925) / 3 = **0.4913**. The values are close to 0.5 because we're early in training (every r is small). Each loss falls toward 0 as good answers move far above z₀ and bad answers move far below it.
+
+<LessonDpo client:visible scene="baseline" image={kto_baseline} alt={"Number line of r with the baseline at 0.1: Paris is 0.25 above it, Hello 0.30 above it and 5 is 0.50 below it. When every answer rises by 0.2 the baseline rises too, and the distances stay the same"} />
+
+**Step 5: what the gradient does to the tokens.** r = the policy's summed token log-probs − a constant (the reference is frozen), so changing r means changing the log-probs of **those exact tokens**:
+- **👍 row:** the gradient raises log $\pi_\theta$("Paris" | x₁) and log $\pi_\theta$("." | …), **like an SFT step**, scaled by a weight.
+- **👎 row:** the gradient **lowers** log $\pi_\theta$("5" | x₂) and log $\pi_\theta$("." | …), like SFT run backwards, scaled by a weight.
+
+$$
+w = \lambda_y\,\beta\,v\,(1-v) \qquad \frac{\partial L}{\partial r} = -w \ \text{(👍)}, \quad +w \ \text{(👎)}
+$$
+
+Here every row has w ≈ 0.1 × 0.5 × 0.5 ≈ **0.025**. So concretely, **KTO is a weighted SFT step per row: positive for 👍, negative for 👎.** The weight shrinks once a row is far on the correct side of z₀. For example, a 👍 row with r − z₀ = 49 has w ≈ 0.0007, about 35× weaker. Rows that are already handled stop getting pushed. That flattening of the sigmoid is the **prospect-theory** part (diminishing sensitivity: going from 0 to +4 matters much more than going from +46 to +50), and it also makes KTO tolerant of noisy labels.
+
+<LessonDpo client:visible scene="push" image={kto_push_gets_weaker} alt={"The loss of a thumbs-up answer against its distance from the baseline, with the size of the push below: 0.025 at the baseline, 0.0105 at 20 above and 0.0007 at 49 above or below"} />
+
+**$\lambda_D$ and $\lambda_U$ (label balance).** The weights should make up for unequal label counts. TRL recommends keeping
+
+$$
+\frac{\lambda_D \cdot n_D}{\lambda_U \cdot n_U} \in \Big[1,\ \tfrac{4}{3}\Big]
+$$
+
+where $n_D$ and $n_U$ are the counts of 👍 and 👎 rows. Example: 90% 👍 ($n_D$ = 900, $n_U$ = 100), $\lambda_D$ = 1 → set $\lambda_U$ between 6.75 and 9. The KTO paper gives a slightly wider range, up to 3/2 instead of 4/3.
+
+<NoteBox kind="watch">
+
+**Is KTO loss-averse, like humans are?** Not by default. Loss aversion means that a loss counts more than an equal gain, and in KTO only $\lambda_D$ and $\lambda_U$ can do that. Both are 1 by default, so a 👎 counts as much as a 👍. Their main use is to **rebalance label counts**, and the recommended range even lets the 👍 side weigh slightly *more*. If avoiding bad answers matters most, for example with toxic text, you can raise $\lambda_U$. The **shape** of the sigmoid gives something else: the push gets weaker far from z₀.
+
+</NoteBox>
+
+**KTO next to DPO.**
+
+| | DPO | KTO |
+|---|---|---|
+| The good answer is compared against… | the rejected answer to the same prompt | z₀, the model's average drift on mismatched answers |
+| Data | (x, chosen, rejected) | (x, y, 👍/👎) |
+| Score | $r_{chosen}$ − $r_{rejected}$ | r − z₀ |
+| Reference model | yes | yes (needed for both r and z₀) |
+| Curve | log-sigmoid (keeps pushing) | sigmoid (flattens out) |
+
+<NoteBox kind="takeaway">
+
+**Check yourself.**
+- At the first step $\pi_\theta$ = $\pi_{ref}$. What is each r, z₀ and loss? → every r = 0 and z₀ = 0, so every loss = 1 − σ(0) = 0.5.
+- Every row is 👍 and the model raises *all* answers equally, including the mismatched ones. Does the loss go down? → barely: z₀ rises along with r, so r − z₀ stays about the same. The labeled good answers have to rise *more than* answers in general.
+
+</NoteBox>
+
+<Checkpoint q={"What do the mismatched pairs measure, and why do we need them?"}>
+They measure how much $r$ rises for answers in general. Without this baseline, a good answer that only rose together with everything else would look like progress.
+</Checkpoint>
+
+<Checkpoint q={"Why must no gradient flow through $z_0$?"}>
+The model could then lower the loss by making the mismatched pairs less likely. That lowers $z_0$ without making any good answer better.
+</Checkpoint>
+
+#### KTO training loop (z₀ is computed once per batch)
+
+Two models (policy + frozen reference), four forward passes per batch: matched and mismatched, each through the policy and the reference.
+
+```
+┌───────────────────── for each batch of B rows (x_i, y_i, label_i) ─────────────────────┐
+│                                                                                         │
+│  MATCHED rows (x_i, y_i)                       MISMATCHED rows (x_i, y_{i−1})           │
+│  (the real labeled data)                       (rotate answers by one row)              │
+│          │                                                │                             │
+│   π_θ forward  [grad]                             π_θ forward   [no grad]               │
+│   π_ref forward [no grad]                         π_ref forward [no grad]               │
+│          │                                                │                             │
+│          ▼                                                ▼                             │
+│   r_i = Σ_t log π_θ − Σ_t log π_ref               r'_i = Σ_t log π_θ − Σ_t log π_ref    │
+│   (one number per row)                                    │                             │
+│          │                                                ▼                             │
+│          │                               ┌──────────── BATCH LEVEL ───────────┐         │
+│          │                               │ z₀ = max(0, mean_i r'_i)           │         │
+│          │                               │ .detach()  → constant this step    │         │
+│          │                               └────────────────┬───────────────────┘         │
+│          ▼                                                │                             │
+│   per row, using the shared z₀ ◄──────────────────────────┘                             │
+│     👍: v_i = λ_D σ(β (r_i − z₀))                                                       │
+│     👎: v_i = λ_U σ(β (z₀ − r_i))                                                       │
+│     loss_i = λ_y − v_i                                                                  │
+│          │                                                                              │
+│          ▼                                                                              │
+│   L = mean_i loss_i  ──►  backward (flows only through matched r_i of π_θ)              │
+│                       ──►  optimizer step                                               │
+└─────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Compare with ORPO: ORPO needs **one model and no baseline**, because the pair itself is the comparison and the SFT term anchors the model. KTO needs **the reference model plus a batch-level baseline z₀**, because a single labeled row has nothing to be compared against.
+
+<NoteBox kind="recall">
+
+**Recall:** ORPO = SFT loss (per token) + λ·odds-ratio loss (per completion, using the average token log-prob); the SFT term replaces the reference model. KTO = single 👍/👎 rows; r = Σ policy log-probs − Σ reference log-probs; z₀ = the average r over mismatched pairs in the batch, clipped at 0 and frozen; 👍 pushes r above z₀ and 👎 below, through a sigmoid that flattens out. In effect it is a weighted SFT step up or down per row. $\lambda_D$/$\lambda_U$ mainly rebalance label counts.
+
+</NoteBox>
+
+<Checkpoint q={"Why does KTO need four forward passes per batch?"}>
+Matched rows and mismatched rows each go through the policy and through the reference model. The matched ones give $r$, the mismatched ones give $z_0$.
+</Checkpoint>
+
+### A quick decision guide
+
+| What feedback do you have? | Method |
+|---|---|
+| Ranked pairs + want one stage | ORPO |
+| Ranked pairs + already have SFT | DPO |
+| Single good/bad labels only | KTO |
+
+Are ORPO and KTO better than DPO? Not universally — they solve different problems. ORPO is better when you want a single-stage pipeline with no reference model; KTO is better when you only have unpaired binary feedback. If you already have clean preference pairs and an SFT model, plain DPO remains a perfectly good, well-tested choice. ORPO is simpler to run and uses less GPU memory; DPO is the more established default. Pick the method that matches your data and pipeline constraints.
+
+### Practical nuances
+
+Once the basics click, a few nuances separate a demo from a solid run.
+
+**ORPO needs a base model, not an instruct model.** ORPO's whole point is that it does the SFT itself. If you start from a model that has already been instruction-tuned and run ORPO on top, you are double-teaching the format and can wash out the original tuning. The intended recipe is base model → ORPO → done. Starting from an already-aligned checkpoint is a common beginner mistake.
+
+**KTO tolerates noisy, real-world labels — within reason.** Because it never compares two answers head-to-head, it is more forgiving of the messy, inconsistent feedback that real users generate (one person's thumbs-up is another's thumbs-down). But that same looseness means a single bad answer mislabeled as "good" pulls the model the wrong way with no paired counter-example to balance it. Light filtering of obviously wrong labels still pays off.
+
+**These are offline methods.** Like DPO, ORPO and KTO train on a fixed dataset and never generate fresh answers from the current model mid-training. That makes them cheap and stable, but it means they cannot self-improve on tasks with a checkable right answer the way online RL can. ORPO and KTO shine for helpfulness, tone, and safety alignment on data you already have.
+
+<NoteBox kind="recall">
+
+**Recall:** ORPO starts from a base model, never an instruct one. KTO forgives noisy labels but one wrong "good" has no counter-example — filter lightly. Both are offline like DPO.
+
+</NoteBox>
+
+<Checkpoint q={"Someone runs ORPO on a model that is already instruction-tuned. What is the problem?"}>
+ORPO does the SFT itself. The format is taught a second time, and this can wash out the original tuning. The intended start is a base model.
+</Checkpoint>
+
+## Going deeper
+
+DPO sits at the junction of several larger ideas worth understanding once the core mechanism clicks.
+
+### The beta knob
+
+The beta hyperparameter is the most important knob. Low beta (0.01–0.05) lets the policy move far from the reference — useful when the SFT model is weak. High beta (0.3–0.5) keeps the policy close — safer but slower to shift behavior. Too low and the model can overfit the preference data and get brittle; too high and the alignment barely moves the needle. The common starting point is around 0.1 for DPO and KTO, then tune by watching both a held-out preference accuracy and a general capability check so you do not trade away skills you already had.
+
+ORPO has no reference model, so it has no such beta. Its knob is λ, the weight of the preference term, and it works the other way: a **higher** λ pushes the preferences harder. It also often starts at 0.1. TRL calls it `beta` too, which is easy to mix up.
+
+### The data quality problem
+
+DPO is only as good as the preference labels it trains on. Annotation bias — different labelers preferring different styles, length bias, rater fatigue — is absorbed directly into the policy, with no reward model to smooth it out. Teams doing serious DPO work invest heavily in labeling guidelines, inter-annotator agreement metrics, and data filtering. The quality of the chosen/rejected pairs is, in practice, the dominant variable.
+
+### RLAIF as a data source
+
+Generating human preference labels at scale is expensive. A common approach is RLAIF (Reinforcement Learning from AI Feedback): use a strong teacher model (e.g., Claude or GPT) to generate the chosen response or to label which of two responses is better, then run DPO on that AI-labeled dataset. This lets teams build large preference datasets cheaply — at the cost of inheriting whatever biases the judge model has.
+
+### Where DPO and its variants fit in a full alignment pipeline
+
+In practice, large labs often layer methods. A typical modern pipeline might be: pretraining → SFT → DPO (for helpfulness and format) → RLHF or RLVR (for safety and reasoning). DPO is rarely the final step at the frontier — its role is to cheaply and stably instill the bulk of behavioral alignment before more expensive online RL fine-tunes the edges. Understanding DPO therefore means understanding fine-tuning, [LoRA](/fine-tuning/peft/lora/), and RLHF — it's the middle layer in a stack, not a standalone solution.
+
+ORPO and KTO are siblings of DPO in the preference-tuning family, which itself sits on top of supervised fine-tuning and is usually run cheaply with LoRA adapters rather than full fine-tuning. Understanding all of them as variations on one idea — nudge the model toward preferred behavior with a supervised-style loss — is the durable takeaway. The differences are about pipeline shape and data format, not about a fundamentally new kind of learning.
+
+### Connection to AI alignment
+
+Preference optimization is ultimately one approach to the broader AI alignment problem: how do you get a model to do what humans actually want? DPO and RLHF both operationalize "what humans want" as a set of pairwise rankings — a necessary simplification, but also a limitation. The model learns to match the preferences of its labelers, which may not generalize across cultures, use-cases, or edge cases those labelers never saw. Understanding where alignment succeeds and fails is increasingly part of the LLM evaluation toolkit.
+
+<NoteBox kind="recall">
+
+**Recall:** Beta ~0.1 to start (low = more freedom, high = stay near reference). Label quality is the dominant variable; RLAIF makes labels cheap but inherits judge bias. Pipeline: pretrain → SFT → DPO → RLHF/RLVR. All variants = same idea, different pipeline shape and data format.
+
+</NoteBox>
+
+## FAQ
+
+<QA q={"What is the difference between DPO and RLHF?"}>
+
+Both techniques train a language model on human preference pairs (prompt, chosen answer, rejected answer). RLHF first trains a separate reward model to imitate human judgments, then runs a reinforcement-learning loop (PPO) to optimize the policy against that reward model. DPO skips both steps: it uses a derived loss function that directly updates the policy to favor chosen responses over rejected ones, with no reward model and no RL loop. DPO is simpler and more stable; RLHF gives more flexibility and is still common at frontier labs.
+
+</QA>
+
+<QA q={"Does DPO require a reward model?"}>
+
+No — that's the main point. DPO's core mathematical insight is that you can rearrange the optimal-policy formula to express the reward in terms of the policy itself, so the policy implicitly encodes the reward. You train with a modified loss function that only needs two models: the policy being updated and a frozen copy of your SFT model as a reference.
+
+</QA>
+
+<QA q={"What data does DPO need?"}>
+
+DPO uses the same data format as RLHF: triples of (prompt, chosen response, rejected response), where a human annotator (or an AI judge) indicated which response was better. You can generate this data by showing raters two completions and asking which they prefer. Tools like Argilla or Label Studio support building preference datasets, and many public datasets (Anthropic HH, UltraFeedback) are already formatted for DPO.
+
+</QA>
+
+<QA q={"Is DPO still relevant in 2025 and 2026?"}>
+
+Yes. DPO remains the most widely used alignment technique for open-model fine-tuning because of its stability and simplicity. Variants like ORPO, KTO, and iterative DPO have extended it to address its limitations. For reasoning model training (math, code), online RL methods like GRPO have taken over, but for helpfulness and safety alignment on static preference datasets, DPO or one of its variants is typically the first approach teams reach for.
+
+</QA>

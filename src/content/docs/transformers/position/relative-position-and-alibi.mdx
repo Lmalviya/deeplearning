@@ -1,0 +1,307 @@
+---
+title: 'Relative Position and ALiBi: Put the Gap into the Attention Score'
+format: learn
+concept_links: false
+sidebar:
+  order: 2
+  label: 'Relative Position and ALiBi'
+level: intermediate
+prerequisites: [transformers/position/positional-encoding]
+related: [transformers/position/rope, transformers/position/rope-extensions, transformers/attention/multi-head-attention]
+created: 2026-12-30
+last_reviewed: 2026-12-30
+practice:
+  recall:
+    - q: 'Why does relative position go into the attention score, and not into the token vector?'
+      type: why
+      level: 1
+      a: |
+        A token has a **different gap to every other token**, so there is no single gap to add to its vector.
+
+        A score is made once per pair of tokens, and each pair has exactly one gap. So the score is the natural place.
+    - q: 'How does ALiBi work, and what does its penalty do after the softmax?'
+      type: concept
+      level: 1
+      a: |
+        It subtracts $m \cdot \text{distance}$ from each score. The slope $m$ is fixed per head, and nothing about position is learned.
+
+        In the softmax a subtraction becomes a multiplication: each step back multiplies the weight by $e^{-m}$. The weight fades smoothly and is never cut off.
+    - q: 'Why does ALiBi give each head a different slope?'
+      type: why
+      level: 2
+      a: |
+        One slope cannot do both jobs. A steep one separates neighbours but is nearly blind to far tokens. A gentle one sees far but can hardly tell one step from two.
+
+        With slopes from $1/2$ to $1/256$, the heads cover the distances together.
+    - q: '"ALiBi was trained on 1,000 tokens and stays stable at 3,000, so it uses all 3,000." What is wrong with this?'
+      type: trap
+      level: 2
+      a: |
+        Stable is not the same as useful. Far tokens pay a large penalty, so they can''t confuse the model, but for the same reason they can''t help it much.
+
+        In the paper, a longer window left the predictions about the same.
+  grill:
+    - q: 'A head has the slope $m = 1/4$. A key is 8 steps back and matches as well as the current token. How much weight does it get, compared with the current token?'
+      type: calculate
+      level: 2
+      a: |
+        **Penalty:** $8 \cdot 1/4 = 2$.
+
+        **Weight:** $e^{-2} \approx 0.14$, so about 14% of the current token''s weight.
+    - q: 'A chat model with ALiBi forgets a name that was given 1,000 tokens earlier. Which heads could still find it?'
+      type: scenario
+      level: 2
+      a: |
+        Only the gentlest ones. With $m = 1/256$ the name pays about 3.9, so a strong match can still win. With $m = 1/2$ it pays 500, and no match beats that.
+
+        The word itself can''t ask for a longer reach, because the penalty is the same for every word.
+    - q: 'ALiBi uses only the distance, not the direction. Why is that fine in a decoder, and what would go wrong in an encoder?'
+      type: why
+      level: 3
+      a: |
+        **Decoder:** the causal mask hides everything after the query, so every other token it sees is "before".
+
+        **Encoder:** the token one step before and the token one step after would pay the same, so the penalty could not tell *dog bites man* from *man bites dog*.
+  runit:
+    - prompt: 'The last of 8 tokens looks back with the slope $m = 1/2$, and all words match equally. How much weight does it give to itself?'
+      code: |
+        import numpy as np
+        distance = np.arange(7, -1, -1)   # 7 steps back ... itself
+        weights = np.exp(-0.5 * distance)
+        weights = weights / weights.sum()
+        print(weights[-1])
+      answer: 0.40
+      tolerance: 0.01
+      explain: 'Each step back multiplies the weight by $e^{-1/2} = 0.61$, so the nearest tokens take most of it.'
+---
+
+import NoteBox from '../../../../components/learn/NoteBox.astro';
+import Checkpoint from '../../../../components/learn/Checkpoint.astro';
+import Lesson6 from '../../../../components/figures/Lesson6';
+import imgrp_00_adding_moves_arrow from '../../../../assets/position/rp_00_adding_moves_arrow.png';
+import imgrp_01_gap_matrix from '../../../../assets/position/rp_01_gap_matrix.png';
+import imgrp_04_alibi from '../../../../assets/position/rp_04_alibi.png';
+
+<NoteBox kind="meta">
+
+*Builds on: [position foundations](/transformers/position/positional-encoding/) (the sinusoidal code and its two limits, adding position to the token, learned position embeddings), [scaled dot-product attention](/transformers/attention/scaled-dot-product-attention/), [multi-head attention](/transformers/attention/multi-head-attention/)*\
+*Paper: Press, Smith & Lewis (2022), "[Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation](https://arxiv.org/abs/2108.12409)" (ALiBi)*
+
+</NoteBox>
+
+## 1. Move position out of the word and into the score
+
+The sinusoidal code and the learned table do the same thing with a position: they turn it into a vector $p_t$ and add it to the word. This leaves two problems.
+
+### Problem 1: the same phrase gets a different score when it moves
+
+Take *new store* at positions 2–3, and again at 100–101. The words are the same, and *new* is one step before *store* both times. So *store* should score *new* the same both times. It does not. To see why, think of each vector as an arrow.
+
+- **Adding moves the arrow.** To add two vectors, walk along the first, then walk along the second from where you stopped. Take *new* = $[1, 2]$. At position 2 its position vector is $p_2 = [0.91, -0.42]$, so from the tip of *new* we go 0.91 right and 0.42 down, and end at $[1.91, 1.58]$ (panel 1). The new arrow has a different **direction** and a different **length**. At position 100 the position vector is different, so the same word ends somewhere else.
+- **The score reads exactly what moved.** A dot product is made of the two lengths and the angle between the arrows: $q \cdot k = |q|\,|k| \cos(\text{angle})$. Change those, and the score changes.
+
+<Lesson6 client:visible scene="addingMoves" image={imgrp_00_adding_moves_arrow} alt={"Three panels on a 2D grid. Panel 1: the grey arrow new = [1, 2]; from its tip the orange arrow p2 goes 0.91 right and 0.42 down; the blue arrow from the origin to the end point is new + p2 = [1.91, 1.58]; length 2.24 → 2.48, direction 63° → 40°. Panel 2: new and store = [2, 1] at positions 2 and 3, each with its position arrow added; lengths 2.48 and 2.14, angle 39°, score 4.10. Panel 3: the same words at positions 100 and 101; lengths 2.90 and 3.10, angle 43°, score 6.63"} />
+
+<div class="fig-caption">
+
+*Grey is the word alone, orange is the position being added, and the thick arrow is the result. $W_Q$ and $W_K$ are left out to keep the picture simple.*
+
+</div>
+
+**Same words, same gap, but the score is 4.10 in one place and 6.63 in the other** (panels 2 and 3). In the formula, the cause is a part like $x_i A p_j^\top$ (with $A = W_Q W_K^\top$): *store*'s word times *new*'s **position**. Move the phrase, and that part changes.
+
+### Problem 2: a longer text brings positions the model never trained on
+
+Train on 512 tokens (positions 0 to 511), then put a word at position 600. What does the model get there?
+
+- **Learned table: nothing.** There is no row 600. A bigger table would not help: a row learns only when a token sits at its position, so row 600 would still hold its random starting numbers.
+- **Sinusoidal code: a vector it never learned to read.** The formula gives a code, but the slow hands have turned further than they ever did in training. The weights were tuned only for the angles they saw, so nothing makes them right for the new ones.
+
+### The idea: use the gap, and put it in the score
+
+**Both problems have the same cause: we tell the model *where* each token is.** But *store* does not need to know that *new* is at position 2, 100 or 599. It needs to know that *new* is **one step before it**, and that is true in all three places. So let us give the model the **gap** instead of the position.
+
+**Where do we put it?** Try the word vector again. *store* is one step after *new*, but one step before *opened*. It has a different gap to every token it looks at, so there is no single gap we could add to its vector.
+
+The score is different: attention makes one score for each **pair** of tokens, and each pair has exactly one gap. So we leave the words alone and add the gap's effect to the score:
+
+$$
+\text{score}_{ij} = \underbrace{\frac{q_i \cdot k_j}{\sqrt{d}}}_{\text{the two words}} + \underbrace{\big(\text{a term built from } r\big)}_{\text{the gap}}, \qquad r = j - i
+$$
+
+Here $i$ is the token looking (the query) and $j$ is the token it looks at (the key). A negative $r$ means the key comes before the query, a positive $r$ means after.
+
+**Why keep the sign, and not just the distance?** Because before and after mean different things. In *dog bites man*, both *dog* and *man* are one step from *bites*, but the one before is biting and the one after gets bitten. Turn the sentence around, *man bites dog*, and every distance stays the same. With distance alone, a model that looks both ways could not tell the two sentences apart. The sign can: from *bites*, *dog* is at $r = -1$ in the first sentence and at $r = +1$ in the second.
+
+The sinusoidal code never gave this directly. A plain dot product of two codes is the same for one step before and one step after, so the model had to learn the direction through $W_Q$ and $W_K$. With $r = j - i$, it is given.
+
+Now write $r$ in every cell of the score matrix:
+
+<Lesson6 client:visible scene="gapMatrix" image={imgrp_01_gap_matrix} alt={"The 8 × 8 matrix of gaps r = j − i for the sentence \"a new store opened beside the new mall\": rows are the query token, columns the key token. Cells before the diagonal are blue (key before the query, negative gap), after it orange (positive gap), the diagonal is 0. store → new (3 → 2) and mall → new (8 → 7) are both r = −1 and sit on the same diagonal; store → opened (3 → 4) is r = +1. A decoder uses only the blue half and the diagonal. An 8 × 8 matrix needs only 15 different gaps, −7 to +7; each method decides what goes into one diagonal"} />
+
+<div class="fig-caption">
+
+*Read along the* store *row: a different gap for every token. Read down a diagonal: the same gap everywhere.*
+
+</div>
+
+- **The same gap always gets the same treatment.** *store → new* and *mall → new* are both $r = -1$, so they use the same term. *new store* at 100–101 uses it too. This fixes problem 1.
+- **There is little to learn.** The matrix has 64 cells but only 15 different gaps. Gap $-1$ alone appears 7 times in this one sentence, so short gaps get a lot of practice in training.
+
+This helps with problem 2 as well: at positions 599–600, the gap is still $-1$, which the model knows well. But a longer text also brings very **long** gaps that training never had. So any method that uses the gap has to answer two questions:
+
+1. **What do we add for a gap?**
+2. **What do we do with a gap longer than any in training?**
+
+ALiBi answers both with one simple formula.
+
+<NoteBox kind="recall">
+
+**Recall:** Adding a position to a word moves its arrow, so the same phrase gets a different score when it moves, and a longer text brings positions the model never trained on. What a token needs is the gap to the other token, not the position. A token has a different gap to every other token, so the gap cannot go into its vector; it goes into the score, which is made once per pair. Each diagonal of the score matrix is one gap $r = j - i$, so the same gap is treated the same everywhere, and its sign tells before from after. Very long gaps can still be new, so a method must also say what to do with them.
+
+</NoteBox>
+
+<Checkpoint q={"Why can we not simply add the gap to the token vector?"}>
+A token has a different gap to every token it looks at, so there is no single number to add. The score is made once per pair, and a pair has exactly one gap.
+</Checkpoint>
+
+## 2. ALiBi: a penalty that grows with distance
+
+ALiBi (Press, Smith & Lewis, 2022) stands for *Attention with Linear Biases*. It answers both questions with one short formula, and it learns nothing about position.
+
+### What do we add for a gap?
+
+Start with what we usually want: a nearby word matters more than a far one, unless the far word is a very good match. So let a key lose a little of its score for every step it is away from the query:
+
+$$
+\text{score}_{ij} = \frac{q_i \cdot k_j}{\sqrt{d}} - m \cdot (i - j)
+$$
+
+- $i - j$ is how many steps back the key is.
+- $m$ is a fixed positive number, called the **slope**. It says how much each step costs.
+
+With $m = 1/2$, a token pays nothing to look at itself, 0.5 to look one step back, 1 for two steps, and so on. No position is added to the words, so *store* pays 0.5 to look at *new* at positions 2–3, and also at 100–101. Problem 1 is gone.
+
+**What happened to direction?** The formula uses only the distance. That is fine here, because ALiBi was built for a decoder. The causal mask lets a token look only at itself and backwards, so every other token it sees is "before".
+
+**Why subtract, and what does it do after the softmax?** The softmax raises $e$ to each score, and there a subtraction becomes a multiplication:
+
+$$
+e^{\,s - m \cdot \text{distance}} = e^{\,s} \cdot \left(e^{-m}\right)^{\text{distance}}
+$$
+
+So **every step back multiplies the weight by the same number**, $e^{-m}$. With $m = 1/2$ that number is 0.61. If the words match equally well, one step back keeps 61% of the weight, two steps 37%, ten steps under 1%. The word fades smoothly and is never cut off.
+
+### Why does each head need its own slope?
+
+One slope forces a bad choice:
+
+- **A steep slope** ($m = 1/2$) separates neighbours clearly, but a word 100 steps back pays 50. The head is almost blind to it.
+- **A gentle slope** ($m = 1/256$) can see far, but one step costs only 0.004. The head can hardly tell one step back from two.
+
+Multi-head attention gives us a way out, because different heads can look at different distances. This is not new: with sinusoidal or learned positions, a head could also become a "look one step back" head or a "look far" head. But it had to **learn** that from the position vectors. ALiBi decides it in advance:
+
+| | What to look for | How far to look |
+|---|---|---|
+| Position added to the word | learned | learned |
+| ALiBi | learned | **set by the slope**, before training |
+
+So a head has less to learn, not more. It gets a range, and learns what is useful to look for within it. No single head has to be good at both near and far; the heads cover the distances together.
+
+The range is soft, not a wall. A steep head can still reach a word 10 steps back if the match is strong enough to beat the cost of 5. At 100 steps the cost is 50, and that is almost never beaten. With 8 heads:
+
+$$
+m = \frac{1}{2},\ \frac{1}{4},\ \frac{1}{8},\ \dots,\ \frac{1}{256}
+$$
+
+| Slope $m$ | Cost of 10 steps back | An equal match fades below 1% after |
+|---|---|---|
+| 1/2 | 5 | 9 tokens |
+| 1/16 | 0.6 | 74 tokens |
+| 1/256 | 0.04 | 1,179 tokens |
+
+<Lesson6 client:visible scene="alibi" image={imgrp_04_alibi} alt={"Panel 1: the causal 8 × 8 matrix for \"a new store opened beside the new mall\" with the ALiBi bias for m = 1/2: 0 on the diagonal, −0.5 one back, −1 two back, down to −3.5 for mall looking at a; the upper half is masked; bias = −m × distance, nothing learned. Panel 2: bias against distance back (0 to 64) for the 8 slopes 1/2, 1/4, 1/8, 1/16 and 1/32 to 1/256; steep lines reach −32 at distance 64, gentle ones stay near 0; the weight falls below 1% of the nearest token's once m × distance > ln 100 = 4.6, after 9 tokens for m = 1/2 and after 1,179 tokens for m = 1/256. Panel 3: attention of mall over the eight tokens with all content scores 0: with m = 1/2 the weights rise from 0.01 on a to 0.40 on mall itself (looks close); with m = 1/256 they are 0.12–0.13 everywhere (looks everywhere)"} />
+
+<div class="fig-caption">
+
+*Panel 1: the penalty for one head, the same number along each diagonal. Panel 2: one line per head. Panel 3: when all words match equally, the steep head looks close and the gentle head looks everywhere.*
+
+</div>
+
+**Why halve the slope each time?** Half the slope means twice the reach. So 8 heads cover everything from about 9 tokens to about 1,200. Equal steps between the slopes would put nearly all the heads at short range. The authors tried around ten sets of slopes, and the best ones had more slopes close to 0, which means more heads that can see far.
+
+**Why not learn the slopes?** The authors tried, and those models did not handle longer texts well. They give no reason. A likely one: training only checks gaps up to the training length, so a learned slope is only tuned to work there. Nothing stops it from being wrong for longer gaps.
+
+<Checkpoint q={"Two words match equally well, and one is two steps further back. How much less weight does it get with $m = 1/2$?"}>
+Its weight is multiplied by $e^{-1/2}$ for each step, so by about $0.61 \times 0.61 = 0.37$.
+</Checkpoint>
+
+### What do we do with a gap longer than any in training?
+
+Nothing special: the formula gives a number for any distance. But having a number is not enough. The sinusoidal code also had a formula, and it failed. **So why does this one work?**
+
+Because the penalty makes a long text look like a training text. Take a model trained on 1,024 tokens and give it 2,048. Tokens more than 1,024 steps back are new to it. But look at what they pay:
+
+- **In the steepest head**, over 500. They are gone.
+- **In the gentlest head**, about 4. If all words match equally, everything beyond 1,024 steps together gets under 2% of the attention.
+
+So the new, far tokens change the result very little, and each head sees mostly the distances it was trained on. The sinusoidal code had no such protection: at a new position, the token's **own vector** was new, so every score it took part in was affected.
+
+**The result:** a 1.3-billion-parameter model trained on 1,024 tokens and run on 2,048 did as well as a sinusoidal model trained on 2,048. Training on shorter texts also made it 11% faster to train.
+
+So ALiBi does not break on a longer text. Whether it really **uses** the far words is another question, and we come back to it in [the limits](#its-limits).
+
+<Checkpoint q={"ALiBi and the sinusoidal code both have a formula for any position. Why does only ALiBi stay stable on longer texts?"}>
+In ALiBi, the new far tokens pay so much that they change little. In the sinusoidal code, the vector of the token itself is new, so every one of its scores is affected.
+</Checkpoint>
+
+### What does it cost?
+
+Almost nothing. A decoder already adds a mask to the scores, to block the future tokens. ALiBi writes its penalties into that same mask, so there is no extra step and nothing to learn. The mask only gets a little bigger, because each head needs its own copy.
+
+### Its limits
+
+Take this text:
+
+<NoteBox kind="quote">
+
+*Ravi opened a new store ...* (1,000 words later) *... and he was proud of it.*
+
+</NoteBox>
+
+To understand *he*, the model has to look about 1,000 words back, to *Ravi*.
+
+**Limit 1: far words are hard to use.** The final score is the match minus the penalty. Say *Ravi* matches *he* much better than some nearby word does (the match scores are made up):
+
+| Word | Match | Gentlest head ($m = 1/256$) | Steepest head ($m = 1/2$) |
+|---|---|---|---|
+| a nearby word, 1 step back | 2 | $2 - 0.004 \approx 2.0$ | $2 - 0.5 = 1.5$ |
+| *Ravi*, 1,000 steps back | 5 | $5 - 3.9 = 1.1$ | $5 - 500 = -495$ |
+
+*Ravi* is the better match, but it loses in both heads. In the gentlest head it could still win with a stronger match: a match of 7 would give 3.1. In the steepest head it has no chance. So only a few heads can find a word from far back.
+
+This is the other side of what keeps ALiBi stable. **Far words can't confuse the model, but they can't help it much either.** The authors saw this in a test. They took a model trained on 512 tokens and let every word look back over a longer and longer window, up to 3,072 tokens. If the model used the extra words, its predictions should get better. They stayed about the same.
+
+<NoteBox kind="watch">
+
+**Watch out:** "does not break on longer texts" is not the same as "uses the longer text". ALiBi clearly gives the first. The second is doubtful.
+
+</NoteBox>
+
+**Limit 2: every word pays the same.** Different words need different distances. *store* mostly needs the word just before it, *new*. *he* needs a name that may be far away. It would help if *he* could say "distance matters less to me". In ALiBi it can't: inside one head, both words pay $m \times \text{distance}$, and **the word is not in that formula**.
+
+**→ [RoPE](/transformers/position/rope/) takes another way.** It adds no penalty. It **turns** the query and key arrows by their positions, so the gap becomes part of the match itself, and each word can react to it in its own way.
+
+<NoteBox kind="recall">
+
+**Recall:** ALiBi subtracts $m \cdot \text{distance}$ from each score and adds no position to the words. After the softmax, each step back multiplies the weight by the same number, so far words fade smoothly. Each head learns what to look for, but how far it looks is fixed by its slope. The slopes halve from 1/2 to 1/256, so some heads look close and others look far. It works on longer texts because far tokens pay so much that the model sees mostly the distances it was trained on. For the same reason, it makes little use of very far words. The penalty is the same for every word.
+
+</NoteBox>
+
+<Checkpoint q={"A word far back matches better than a near one. Can ALiBi let this one word reach further?"}>
+No. Inside a head, every word pays the same slope. The word can only win with a match strong enough to beat the penalty.
+</Checkpoint>
+
+## Sources
+
+- Press, Smith & Lewis (2022), *Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation*, ICLR 2022. Section 3: the formula, no position embeddings, the slopes, "around ten slope sets", trainable slopes "did not yield strong extrapolation results", the bias written into the mask; abstract and Section 4.2: the 1.3B model trained on 1,024 tokens, "11% faster"; Appendix B: with a full window for every word, perplexity stays flat on longer inputs, "might not be using contexts longer than the ones it was trained on". https://arxiv.org/abs/2108.12409

@@ -315,43 +315,25 @@ concepts:
     definition: Heads that stop conditioning on content — entropy collapse, uniform or redundant heads — and how to tell them from healthy sink heads.
     aliases: [attention collapse, entropy collapse, attention entropy, QK-norm, QK norm, attention logit growth, head pruning]
   - id: positional-encoding
-    title: Why Positional Encoding
+    title: 'Position: Why the Transformer Needs It, and How Adding It Works'
     path: transformers/position/positional-encoding
     level: intermediate
-    definition: Self-attention is order-blind; positional encodings inject order either into the input (absolute) or into every attention score (relative).
-    aliases: [positional encoding, positional encodings, positional embedding, positional embeddings, position embeddings, permutation equivariance, permutation invariance, NoPE, absolute positional encoding, relative positional encoding]
-  - id: sinusoidal-pe
-    title: Sinusoidal Positional Encoding
-    path: transformers/position/sinusoidal-pe
+    definition: Self-attention is order-blind, so position is added to the token vector, by a fixed formula (sinusoids) or a learned table.
+    aliases: [positional encoding, positional encodings, positional embedding, positional embeddings, position embeddings, permutation equivariance, permutation invariance, NoPE, absolute positional encoding, sinusoidal positional encoding, sinusoidal encoding, sinusoidal PE, sinusoidal embeddings, learned positional embeddings, learned position embeddings, learned absolute positional embeddings, absolute position embeddings]
+  - id: relative-position-and-alibi
+    title: 'Relative Position and ALiBi: Put the Gap into the Attention Score'
+    path: transformers/position/relative-position-and-alibi
     level: intermediate
-    definition: Fixed sine and cosine position vectors at geometrically spaced frequencies, added to token embeddings; shifts become rotations.
-    aliases: [sinusoidal positional encoding, sinusoidal encoding, sinusoidal PE, sinusoidal embeddings]
-  - id: learned-pe
-    title: Learned Absolute Positional Embeddings
-    path: transformers/position/learned-pe
-    level: beginner
-    definition: A trainable table with one vector per position, as in BERT and GPT-2, which imposes a hard maximum length.
-    aliases: [learned positional embeddings, learned position embeddings, learned absolute positional embeddings, absolute position embeddings]
-  - id: relative-position-bias
-    title: Relative Position Bias (Shaw, T5)
-    path: transformers/position/relative-position-bias
-    level: intermediate
-    definition: Attention scores receive a learned term that depends only on the clipped or bucketed distance between query and key.
-    aliases: [relative position bias, relative positional bias, relative position representations, T5 bias, T5 relative position bias, relative attention]
-  - id: alibi
-    title: ALiBi (Attention with Linear Biases)
-    path: transformers/position/alibi
-    level: intermediate
-    definition: A fixed per-head linear penalty on query–key distance added to attention logits, with no position embeddings.
-    aliases: [ALiBi, attention with linear biases, linear biases]
+    definition: Position enters the attention score only through the gap between two tokens; ALiBi does it with a fixed per-head penalty that grows with distance.
+    aliases: [ALiBi, attention with linear biases, linear biases, relative positional encoding, relative position bias, relative positional bias, relative position representations, T5 bias, T5 relative position bias, relative attention]
   - id: rope
-    title: RoPE (Rotary Position Embedding)
+    title: 'RoPE: Rotate the Query and the Key'
     path: transformers/position/rope
     level: intermediate
     definition: Rotates query and key pairs by position-proportional angles so that attention scores depend only on relative distance.
     aliases: [RoPE, rotary position embedding, rotary position embeddings, rotary embeddings, rotary positional embedding, RoFormer, rope theta]
   - id: rope-extensions
-    title: RoPE Context Extension (PI, NTK, YaRN, LongRoPE, Base Scaling)
+    title: 'RoPE on Longer Texts: Context Extension'
     path: transformers/position/rope-extensions
     level: advanced
     definition: Rescaling RoPE's angles — position interpolation, NTK-aware base scaling, YaRN, LongRoPE, larger bases — to run beyond the training length.
@@ -680,6 +662,12 @@ concepts:
     level: advanced
     definition: DPO solves the KL-regularized RLHF objective without a reward model or RL - the optimal policy, implicit reward, Bradley-Terry with the partition function cancelling, and the ranking loss on policy log ratios.
     aliases: [DPO, direct preference optimization, implicit reward, partition function]
+  - id: dpo-variants-and-limits
+    title: 'DPO, its limits, and the variants that came next'
+    path: alignment/methods/dpo-variants-and-limits
+    level: advanced
+    definition: Where DPO falls short (offline data, length bias, no reusable reward model, verifiable tasks) and the variants that patch it - IPO, KTO, ORPO, SimPO and iterative DPO, with the ORPO and KTO losses worked through.
+    aliases: [DPO variants, ORPO, odds ratio preference optimization, KTO, Kahneman-Tversky optimization, SimPO, simple preference optimization, IPO, identity preference optimization, iterative DPO]
   - id: policy-gradient-map
     title: 'Policy Gradient Map: VPG → PPO → GRPO'
     path: alignment/methods/policy-gradient-map
