@@ -4,7 +4,7 @@ description: The modern decoder-only recipe as used by LLaMA 1/2/3, Mistral 7B a
 tags: [transformers, architecture, llm]
 level: intermediate
 prerequisites: [transformers/architecture/transformer]
-related: [foundations/normalization/rmsnorm, foundations/building-blocks/swiglu, transformers/position/rope, transformers/efficient-attention/mqa-gqa, transformers/long-context-attention/sliding-window-attention, transformers/architecture/mixture-of-experts]
+related: [foundations/normalization/rmsnorm, foundations/building-blocks/swiglu, transformers/position/rope, transformers/attention/kv-cache-mqa-gqa-mla, transformers/long-context-attention/sliding-window-attention, transformers/architecture/mixture-of-experts]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -111,7 +111,7 @@ Keep the skeleton (attention + FFN + residuals) and replace individual parts wit
 | Norm type | LayerNorm | **RMSNorm** | No mean-centering or bias; cheaper ([RMSNorm](/foundations/normalization/rmsnorm/)) |
 | FFN | ReLU, $4d$ | **SwiGLU**, $\approx\tfrac83d$ | Better quality at equal parameters ([SwiGLU](/foundations/building-blocks/swiglu/)) |
 | Position | Sinusoids added to input | **RoPE** on Q, K every layer | Relative positions; extendable ([RoPE](/transformers/position/rope/)) |
-| Attention heads | MHA | MHA → **GQA** | Smaller KV cache ([GQA](/transformers/efficient-attention/mqa-gqa/)) |
+| Attention heads | MHA | MHA → **GQA** | Smaller KV cache ([GQA](/transformers/attention/kv-cache-mqa-gqa-mla/#8-grouped-query-attention-gqa-the-middle-ground)) |
 | Biases | Yes | **None** | Simpler, slightly more stable |
 | Attention span | Full | Full (Mistral v0.1: **sliding window**) | Bounded cache ([SWA](/transformers/long-context-attention/sliding-window-attention/)) |
 | FFN type | Dense | Dense (Mixtral: **MoE**) | Capacity per FLOP ([MoE](/transformers/architecture/mixture-of-experts/)) |

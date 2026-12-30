@@ -3,8 +3,8 @@ title: Attention Sinks and StreamingLLM
 description: Why causal LLMs pour much of their attention onto the first few tokens, why evicting those tokens breaks the model, and how keeping a few sink tokens plus a recent window gives stable streaming generation with a fixed-size cache.
 tags: [transformers, attention, long-context, inference]
 level: intermediate
-prerequisites: [transformers/efficient-attention/kv-cache, transformers/long-context-attention/sliding-window-attention]
-related: [transformers/attention/attention-collapse, transformers/attention/attention-masking, transformers/efficient-attention/kv-cache]
+prerequisites: [transformers/attention/kv-cache-mqa-gqa-mla, transformers/long-context-attention/sliding-window-attention]
+related: [transformers/attention/scaled-dot-product-attention]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -84,14 +84,14 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## The problem
 
-To generate forever (a chatbot that never resets, a stream of logs) you cannot keep the whole [KV cache](/transformers/efficient-attention/kv-cache/). The obvious fix is a rolling window: keep the last $W$ tokens and evict older ones. Xiao et al. found that this breaks LLMs badly: as soon as the **first** tokens are evicted, perplexity explodes, even though those tokens are semantically irrelevant by then.
+To generate forever (a chatbot that never resets, a stream of logs) you cannot keep the whole [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/). The obvious fix is a rolling window: keep the last $W$ tokens and evict older ones. Xiao et al. found that this breaks LLMs badly: as soon as the **first** tokens are evicted, perplexity explodes, even though those tokens are semantically irrelevant by then.
 
 ## The key idea
 
 Trained causal LLMs use their first tokens as **attention sinks**. Softmax forces every head's weights to sum to 1, so a head with nothing useful to read must still put its weight somewhere. Under a causal mask the first tokens are visible to every query during all of training, so the model learns to park excess attention there. These tokens carry little information, but their **presence** keeps attention distributions in the shape the model was trained on. Keep them, and window-based streaming works.
 
 <Added>
-A measured example of the same effect in an encoder: in `all-MiniLM-L6-v2` (see [attention collapse](/transformers/attention/attention-collapse/)), an average of 57–62% of attention in layers 1–4 goes to `[CLS]` for every input sentence. Related findings: Sun et al. (2024) show that sink tokens carry **massive activations** (a few hidden dimensions thousands of times larger than normal), and Gu et al. (2024) show sinks emerge from the softmax normalisation and disappear when it is replaced with a variant that does not force weights to sum to 1.
+A measured example of the same effect in an encoder: in `all-MiniLM-L6-v2`, an average of 57–62% of attention in layers 1–4 goes to `[CLS]` for every input sentence. Related findings: Sun et al. (2024) show that sink tokens carry **massive activations** (a few hidden dimensions thousands of times larger than normal), and Gu et al. (2024) show sinks emerge from the softmax normalisation and disappear when it is replaced with a variant that does not force weights to sum to 1.
 </Added>
 
 ## How it works

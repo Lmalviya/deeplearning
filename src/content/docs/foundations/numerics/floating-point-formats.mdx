@@ -4,7 +4,7 @@ description: FP32, FP16, BF16, TF32 and the integer formats — how bits are spl
 tags: [numerics, training, quantization]
 level: beginner
 prerequisites: []
-related: [foundations/numerics/mixed-precision-training, inference/quantization/quantization-basics, pretraining/systems/training-memory-budget, foundations/numerics/fp8]
+related: [foundations/numerics/mixed-precision-training, pretraining/systems/training-memory-budget, foundations/numerics/fp8]
 created: 2026-12-01
 last_reviewed: 2026-12-01
 review_interval_days: 14
@@ -175,7 +175,7 @@ My notes said that "when you run a BF16 or FP32 matrix multiply on an A100, the 
 
 ### Integer formats
 
-Quantization goes further and stores weights as **integers**. INT8 holds the 256 integers from −128 to 127; INT4 holds just 16 values. There is no exponent, so the levels are evenly spaced, and a separate **scale** (stored in a float) maps them back to real values. How you choose that scale is the whole subject of [quantization](/inference/quantization/quantization-basics/).
+Quantization goes further and stores weights as **integers**. INT8 holds the 256 integers from −128 to 127; INT4 holds just 16 values. There is no exponent, so the levels are evenly spaced, and a separate **scale** (stored in a float) maps them back to real values. How you choose that scale is the whole subject of quantization.
 
 ### Memory per format
 

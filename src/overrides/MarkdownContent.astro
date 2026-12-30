@@ -17,6 +17,8 @@ const quickGotchas: string[] = entry.data.quick_gotchas ?? [];
 const changelog = (entry.data.changelog ?? []).map((c: { date: string; summary: string; sections: string[] }) => ({ date: c.date, summary: c.summary, sections: c.sections }));
 const key_formulas: { label: string; tex: string }[] = entry.data.key_formulas ?? [];
 const learn = entry.data.format === 'learn';
+// Q&A hub pages without a recall card have no "Test yourself" block to jump to.
+const hasQuiz = Boolean(entry.data.recall || (entry.data.practice && !entry.data.qna_hub_slugs?.length));
 const formulas = key_formulas.map((f) => ({
 	label: f.label,
 	html: katex.renderToString(f.tex, { displayMode: true, throwOnError: false, strict: 'ignore' }),
@@ -45,7 +47,13 @@ const formulas = key_formulas.map((f) => ({
 					<div class="lp-path">
 						<span class="lp-path-label">Revise</span>
 						<span class="lp-path-text">
-							Jump to <a href="#test-yourself" class="no-preview">Test yourself</a>, or switch on quick revise to see only the key points.
+							{hasQuiz ? (
+								<>
+									Jump to <a href="#test-yourself" class="no-preview">Test yourself</a>, or switch on quick revise to see only the key points.
+								</>
+							) : (
+								'Switch on quick revise to see only the key points.'
+							)}
 						</span>
 					</div>
 					<QuickRevise client:load hint="Showing only the key insights, traps, checkpoints and the self-test" />

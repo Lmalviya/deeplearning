@@ -4,7 +4,7 @@ description: Watch validation performance and keep the best checkpoint instead o
 tags: [regularization, training, fine-tuning]
 level: beginner
 prerequisites: [foundations/regularization/bias-variance]
-related: [foundations/regularization/overfitting-underfitting, foundations/regularization/l1-l2-elastic-net, evaluation/design/eval-design]
+related: [foundations/regularization/overfitting-underfitting, foundations/regularization/l1-l2-elastic-net]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -138,7 +138,7 @@ Baking bread: you check the loaf every few minutes and take it out at its best, 
 </TabItem>
 <TabItem label="🏭 Production">
 - Hugging Face Trainer: `eval_strategy="steps"`, `save_strategy="steps"`, `load_best_model_at_end=True`, `metric_for_best_model="eval_loss"` (or your task metric), plus `EarlyStoppingCallback(early_stopping_patience=3)`.
-- In LLM fine-tuning, also evaluate generations or task metrics, not just loss; see [eval design](/evaluation/design/eval-design/).
+- In LLM fine-tuning, also evaluate generations or task metrics, not just loss.
 - Keep the test set out of the stopping decision.
 </TabItem>
 <TabItem label="🎤 Interview">

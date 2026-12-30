@@ -4,7 +4,7 @@ description: Momentum on the gradient plus RMSProp-style per-parameter scaling, 
 tags: [optimization, training, memory]
 level: intermediate
 prerequisites: [foundations/optimization/sgd-and-momentum, foundations/optimization/adagrad-rmsprop]
-related: [foundations/optimization/adamw, pretraining/systems/training-memory-budget, fine-tuning/peft/paged-optimizers, foundations/numerics/mixed-precision-training]
+related: [foundations/optimization/adamw, pretraining/systems/training-memory-budget, fine-tuning/peft/qlora, foundations/numerics/mixed-precision-training]
 created: 2026-12-01
 last_reviewed: 2026-12-01
 review_interval_days: 7
@@ -181,7 +181,7 @@ Adam's adaptivity is paid for in memory. Each parameter carries **two extra FP32
 - **Shard them** across GPUs: ZeRO stage 1 / FSDP ([ZeRO and FSDP](/pretraining/systems/zero-fsdp/)).
 - **Quantise them**: 8-bit Adam (bitsandbytes, Dettmers et al.) stores $m$ and $v$ in block-wise 8-bit, ≈ 2 bytes per parameter, with almost no quality loss.
 - **Factor them**: Adafactor stores only row and column averages of $v$ for each matrix and drops $m$, giving sub-linear memory.
-- **Page them**: [paged optimizers](/fine-tuning/peft/paged-optimizers/) move states to CPU RAM when GPU memory spikes.
+- **Page them**: [paged optimizers](/fine-tuning/peft/qlora/) move states to CPU RAM when GPU memory spikes.
 - **Avoid them**: train only a small adapter ([LoRA](/fine-tuning/peft/lora/)), so the state is a few hundred MB.
 </Added>
 

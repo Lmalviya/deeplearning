@@ -4,7 +4,7 @@ description: How to tell memorisation, under-training and a genuine capacity cei
 tags: [regularization, debugging, fine-tuning]
 level: beginner
 prerequisites: [foundations/regularization/bias-variance]
-related: [foundations/regularization/early-stopping, foundations/regularization/dropout, fine-tuning/diagnostics/fine-tuning-triage, debugging/data/data-leakage, debugging/data/label-noise]
+related: [foundations/regularization/early-stopping, foundations/regularization/dropout]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 14
@@ -101,7 +101,7 @@ The model has enough capacity and training time to fit the idiosyncrasies and no
 />
 
 <Callout variant="gotcha" title="Calling every gap overfitting">
-If the gap is present from the first evaluation, check for [data leakage](/debugging/data/data-leakage/) or a validation set that does not match training ([distribution shift](/debugging/data/distribution-shift/)) before regularising.
+If the gap is present from the first evaluation, check for data leakage or a validation set that does not match training (distribution shift) before regularising.
 </Callout>
 
 ### Underfitting and under-training
@@ -118,7 +118,7 @@ The architecture is too small to represent the function even under ideal trainin
 
 - **Symptoms:** *training* loss itself plateaus high (the model cannot even fit its own data), validation tracks it closely.
 - **Confirming experiment:** train a clearly larger model from the same family on identical data and recipe. If **training** loss drops meaningfully, capacity was the bottleneck.
-- **Distinguish from label noise:** contradictory labels create a floor that **does not move** with more capacity; a capacity limit does move. Run both checks ([label noise](/debugging/data/label-noise/)).
+- **Distinguish from label noise:** contradictory labels create a floor that **does not move** with more capacity; a capacity limit does move. Run both checks.
 
 ### Too much capacity for the data
 

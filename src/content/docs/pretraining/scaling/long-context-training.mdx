@@ -4,7 +4,7 @@ description: How models learn to use long inputs — pretrain short, then extend
 tags: [pretraining, long-context, data]
 level: advanced
 prerequisites: [transformers/position/rope-extensions, pretraining/objectives/causal-language-modeling]
-related: [transformers/efficient-attention/flash-attention, transformers/long-context-attention/sliding-window-attention, pretraining/systems/distributed-training]
+related: [transformers/attention/flash-attention, transformers/long-context-attention/sliding-window-attention, pretraining/systems/distributed-training]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -102,7 +102,7 @@ Spend most compute on short sequences (cheap, where most learning happens), then
 
 **3. Stages.** LLaMA-3.1 grew the context from 8K to 128K in **six stages** over about 800B tokens, moving to the next stage only when short-context performance had recovered and needle tests passed at the current length.
 
-**4. Systems.** Longer sequences make attention dominate compute and activations dominate memory: [FlashAttention](/transformers/efficient-attention/flash-attention/), activation checkpointing and **context/sequence parallelism** (splitting one sequence across GPUs, e.g. ring attention) become necessary.
+**4. Systems.** Longer sequences make attention dominate compute and activations dominate memory: [FlashAttention](/transformers/attention/flash-attention/), activation checkpointing and **context/sequence parallelism** (splitting one sequence across GPUs, e.g. ring attention) become necessary.
 
 <Calculator
 	client:visible

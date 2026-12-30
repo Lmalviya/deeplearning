@@ -3,8 +3,8 @@ title: Architecture Families (Encoder, Decoder, Encoder–Decoder, Prefix-LM)
 description: One masking spectrum from fully bidirectional to fully causal — encoder-only, prefix-LM, encoder–decoder and decoder-only Transformers — what each is good at, and a constraint-driven way to choose among them (including MoE and long-context variants).
 tags: [transformers, architecture, design]
 level: intermediate
-prerequisites: [transformers/architecture/transformer, transformers/attention/attention-masking]
-related: [transformers/attention/cross-attention, nlp/encoder-models/bert, transformers/architecture/mixture-of-experts, transformers/position/rope-extensions]
+prerequisites: [transformers/architecture/transformer, transformers/attention/scaled-dot-product-attention]
+related: [nlp/encoder-models/bert, transformers/architecture/mixture-of-experts, transformers/position/rope-extensions]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -105,7 +105,7 @@ Bidirectional self-attention, pretrained with masked-token objectives ([BERT](/n
 
 ### Decoder-only
 
-Causal self-attention, next-token objective (GPT, LLaMA, Mistral, Qwen). Every task is phrased as continuing text. Training and inference use the same mask and objective, so there is no train/inference mismatch, and serving uses the [KV cache](/transformers/efficient-attention/kv-cache/).
+Causal self-attention, next-token objective (GPT, LLaMA, Mistral, Qwen). Every task is phrased as continuing text. Training and inference use the same mask and objective, so there is no train/inference mismatch, and serving uses the [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/).
 
 ### Prefix-LM
 
@@ -124,7 +124,7 @@ The instruction or source text benefits from two-sided context; the output keeps
 
 ### Encoder–decoder
 
-A bidirectional encoder reads the input; a causal decoder generates the output and reads the encoder through [cross-attention](/transformers/attention/cross-attention/) (T5, BART, mT5, Whisper).
+A bidirectional encoder reads the input; a causal decoder generates the output and reads the encoder through [cross-attention](/transformers/attention/scaled-dot-product-attention/#4-the-full-formula-and-shapes) (T5, BART, mT5, Whisper).
 
 | | Prefix-LM | Encoder–decoder |
 | --- | --- | --- |

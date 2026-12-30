@@ -4,7 +4,7 @@ description: An ordered playbook for spikes, divergence and NaNs — cheapest an
 tags: [training, debugging, stability]
 level: advanced
 prerequisites: [pretraining/diagnostics/loss-curves, foundations/numerics/mixed-precision-training]
-related: [transformers/attention/attention-collapse, foundations/optimization/learning-rate-schedules, pretraining/hyperparameters/pretraining-hyperparameters, foundations/normalization/pre-ln-vs-post-ln]
+related: [foundations/optimization/learning-rate-schedules, pretraining/hyperparameters/pretraining-hyperparameters, foundations/normalization/pre-ln-vs-post-ln]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 14
@@ -130,7 +130,7 @@ My training lesson says "bad data" should be "the last resort, not the first gue
 ### Why spikes happen at scale
 
 - **Data anomalies:** extremely long sequences, degenerate repeated tokens, corrupted encodings, duplicated chunks. Recurring spikes at a steady rate often trace back to one fixable pipeline issue.
-- **Logit growth:** attention logits ([entropy collapse](/transformers/attention/attention-collapse/)) or output logits drift upward until a softmax saturates or overflows.
+- **Logit growth:** attention logits (entropy collapse) or output logits drift upward until a softmax saturates or overflows.
 - **Adam's stale second moment:** when some gradients grow suddenly, $\hat v$ lags (especially at β2 = 0.999) and $\hat m/\sqrt{\hat v}$ explodes (Molybog et al. 2023); see [β2 = 0.95](/pretraining/hyperparameters/pretraining-hyperparameters/).
 - **Depth and normalisation:** Post-LN stacks and missing final norms are less stable ([Pre-LN vs Post-LN](/foundations/normalization/pre-ln-vs-post-ln/)).
 

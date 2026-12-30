@@ -3,7 +3,7 @@ title: Transformer
 description: The full architecture end to end — embeddings, position, a stack of pre-LN blocks (attention + feed-forward, each with a residual), the LM head — with a from-scratch decoder block, the backward pass, parameter counts, and the encoder/decoder difference.
 tags: [transformers, architecture]
 level: intermediate
-prerequisites: [transformers/attention/multi-head-attention, transformers/attention/attention-masking, foundations/normalization/pre-ln-vs-post-ln]
+prerequisites: [transformers/attention/multi-head-attention, transformers/attention/scaled-dot-product-attention, foundations/normalization/pre-ln-vs-post-ln]
 related: [transformers/architecture/architecture-families, transformers/architecture/llama-mistral, transformers/position/rope, foundations/building-blocks/residual-connections, foundations/building-blocks/swiglu, foundations/building-blocks/backpropagation]
 created: 2026-11-20
 last_reviewed: 2026-12-02
@@ -147,7 +147,7 @@ My lesson's embedding class multiplies by $\sqrt{d}$ "to keep embedding magnitud
 
 ### Causal self-attention
 
-[Multi-head attention](/transformers/attention/multi-head-attention/) with a [causal mask](/transformers/attention/attention-masking/): each position attends to itself and earlier positions.
+[Multi-head attention](/transformers/attention/multi-head-attention/) with a [causal mask](/transformers/attention/scaled-dot-product-attention/#7-masking-a-preview): each position attends to itself and earlier positions.
 
 <Stepper
 	title="My lesson's 4-token example: masking then softmax"
@@ -201,7 +201,7 @@ The full model: embedding → blocks → final norm → `nn.Linear(d, vocab)` (o
 | Norms, residuals, FFN | Same | Same | Same |
 
 <Callout variant="corrected" title="When the mask is the only difference" source="Vaswani et al. (2017), Fig. 1">
-My lesson states that "the only structural difference between an encoder block and a decoder block is the causal mask". That is exactly right for **encoder vs decoder-only** blocks. In encoder–decoder models (the original Transformer, T5, BART), each decoder block also has a [cross-attention](/transformers/attention/cross-attention/) sub-layer between self-attention and the FFN.
+My lesson states that "the only structural difference between an encoder block and a decoder block is the causal mask". That is exactly right for **encoder vs decoder-only** blocks. In encoder–decoder models (the original Transformer, T5, BART), each decoder block also has a [cross-attention](/transformers/attention/scaled-dot-product-attention/#4-the-full-formula-and-shapes) sub-layer between self-attention and the FFN.
 </Callout>
 
 ### Pre-LN vs post-LN
@@ -248,7 +248,7 @@ Per layer: attention $4d^2$ ($W_Q,W_K,W_V,W_O$) + FFN $2\cdot d\cdot4d=8d^2$ = $
 A residual stream flows through the model like a shared notebook. Each attention layer lets tokens read each other's notes and append what they learned; each FFN lets every token think privately and append its conclusions. Nothing is erased; layers only add.
 </TabItem>
 <TabItem label="💾 Cost">
-Training ≈ 6 FLOPs per parameter per token (2 forward, 4 backward), plus attention's $O(N^2d)$. Inference ≈ 2 FLOPs per parameter per token plus attention over the [KV cache](/transformers/efficient-attention/kv-cache/).
+Training ≈ 6 FLOPs per parameter per token (2 forward, 4 backward), plus attention's $O(N^2d)$. Inference ≈ 2 FLOPs per parameter per token plus attention over the [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/).
 </TabItem>
 <TabItem label="🏭 Production">
 Modern LLMs keep this skeleton and swap parts: RMSNorm for LayerNorm, SwiGLU FFN, RoPE, GQA, no biases, sometimes MoE FFNs. See [LLaMA and Mistral](/transformers/architecture/llama-mistral/) and [architecture families](/transformers/architecture/architecture-families/).

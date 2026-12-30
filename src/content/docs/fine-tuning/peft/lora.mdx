@@ -7,7 +7,7 @@ sidebar:
   order: 10
 level: intermediate
 prerequisites: [fine-tuning/peft/peft-overview, foundations/math/svd-low-rank]
-related: [fine-tuning/peft/qlora, fine-tuning/peft/dora, fine-tuning/peft/loftq, transformers/efficient-attention/mqa-gqa]
+related: [fine-tuning/peft/qlora, fine-tuning/peft/dora, fine-tuning/peft/loftq, transformers/attention/kv-cache-mqa-gqa-mla]
 created: 2026-12-02
 last_reviewed: 2026-12-04
 review_interval_days: 14
@@ -682,7 +682,7 @@ Later work went further. [QLoRA](/fine-tuning/peft/qlora/) found that adapting *
 
 ### Counting parameters correctly
 
-Models with [grouped-query attention](/transformers/efficient-attention/mqa-gqa/) share keys and values across heads, so $W_k$ and $W_v$ are not square. LLaMA-2-70B has 8 key/value heads of 128 dimensions, so $W_k$ and $W_v$ map 8192 → 1024. Counting them as 8192×8192 overcounts by 28%.
+Models with [grouped-query attention](/transformers/attention/kv-cache-mqa-gqa-mla/#8-grouped-query-attention-gqa-the-middle-ground) share keys and values across heads, so $W_k$ and $W_v$ are not square. LLaMA-2-70B has 8 key/value heads of 128 dimensions, so $W_k$ and $W_v$ map 8192 → 1024. Counting them as 8192×8192 overcounts by 28%.
 
 <Calculator
 	client:visible

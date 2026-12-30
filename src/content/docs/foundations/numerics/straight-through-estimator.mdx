@@ -3,8 +3,8 @@ title: Straight-Through Estimator (STE)
 description: Rounding has zero gradient almost everywhere. The STE pretends it is the identity in the backward pass so quantized or discrete steps can still be trained.
 tags: [numerics, quantization, training]
 level: intermediate
-prerequisites: [foundations/numerics/floating-point-formats, inference/quantization/quantization-basics]
-related: [inference/quantization/quantization-aware-training, fine-tuning/peft/qlora, inference/quantization/nf4]
+prerequisites: [foundations/numerics/floating-point-formats]
+related: [fine-tuning/peft/qlora, fine-tuning/peft/nf4]
 created: 2026-12-01
 last_reviewed: 2026-12-01
 review_interval_days: 14
@@ -154,14 +154,14 @@ The value of `w_q` equals `quantize(w)` because the $w$ terms cancel. But the br
 
 ### Where the STE is used
 
-- **Quantization-aware training (QAT):** insert fake-quantize ops (quantize then dequantize) on weights, and often activations, during training so the model learns to tolerate the rounding. See [quantization-aware training](/inference/quantization/quantization-aware-training/).
+- **Quantization-aware training (QAT):** insert fake-quantize ops (quantize then dequantize) on weights, and often activations, during training so the model learns to tolerate the rounding.
 - **Binary and ternary networks:** weights in $\{-1,+1\}$ or $\{-1,0,+1\}$, trained with the clipped STE (Hubara et al., 2016).
 - **VQ-VAE:** the encoder output is snapped to the nearest codebook vector; the decoder's gradient is copied straight back to the encoder output.
 - **Discrete sampling:** "straight-through Gumbel-softmax" uses a hard one-hot sample forward and the soft probabilities' gradient backward.
 
 ### Why QLoRA does not need it
 
-QLoRA quantizes the base model to 4-bit [NF4](/inference/quantization/nf4/) and trains only small full-precision [LoRA](/fine-tuning/peft/lora/) matrices. That separates two different gradients:
+QLoRA quantizes the base model to 4-bit [NF4](/fine-tuning/peft/nf4/) and trains only small full-precision [LoRA](/fine-tuning/peft/lora/) matrices. That separates two different gradients:
 
 | | Gradient **of** $W$ (to update $W$) | Gradient **through** $W$ (to reach earlier layers) |
 | --- | --- | --- |

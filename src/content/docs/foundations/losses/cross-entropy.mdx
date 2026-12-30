@@ -4,7 +4,7 @@ description: The standard classification and language-modelling loss — the neg
 tags: [losses, probability, basics]
 level: beginner
 prerequisites: [foundations/building-blocks/softmax]
-related: [foundations/math/kl-divergence, foundations/losses/label-smoothing, foundations/losses/class-imbalance, pretraining/objectives/causal-language-modeling, evaluation/training-metrics/perplexity]
+related: [foundations/math/kl-divergence, foundations/losses/label-smoothing, foundations/losses/class-imbalance, pretraining/objectives/causal-language-modeling]
 created: 2026-12-01
 last_reviewed: 2026-12-01
 review_interval_days: 7
@@ -270,7 +270,7 @@ For a language model the loss itself is cheap, but its input is not: the logits 
 <TabItem label="🏭 Production">
 - Use `ignore_index=-100` to mask padding and prompt tokens in language-model training (see [SFT mechanics](/fine-tuning/sft/sft-mechanics/#2-labels-which-tokens-the-model-learns-to-produce)).
 - Compute the loss in FP32 under mixed precision.
-- Report cross-entropy in nats; perplexity is $e^{\text{CE}}$ (see [perplexity](/evaluation/training-metrics/perplexity/)).
+- Report cross-entropy in nats; perplexity is $e^{\text{CE}}$.
 - For imbalanced classes, add class weights or use focal loss ([class imbalance](/foundations/losses/class-imbalance/)); for overconfidence, add [label smoothing](/foundations/losses/label-smoothing/).
 </TabItem>
 <TabItem label="🎤 Interview">

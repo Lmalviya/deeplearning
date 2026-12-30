@@ -4,7 +4,7 @@ description: Compute only a chosen subset of the N×N attention scores — local
 tags: [transformers, attention, long-context]
 level: intermediate
 prerequisites: [transformers/long-context-attention/sliding-window-attention]
-related: [transformers/long-context-attention/longformer, transformers/long-context-attention/deepseek-sparse-attention, transformers/efficient-attention/flash-attention, transformers/long-context-attention/linear-attention]
+related: [transformers/long-context-attention/longformer, transformers/long-context-attention/deepseek-sparse-attention, transformers/attention/flash-attention, transformers/long-context-attention/linear-attention]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -76,7 +76,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## The problem
 
-Dense attention computes $N^2$ scores per head per layer. At 128K tokens that is 16 billion scores, 32 GB per head in FP16 if stored. [FlashAttention](/transformers/efficient-attention/flash-attention/) avoids storing them but still **computes** all of them. Yet most pairs matter little: a token about cats rarely needs a token about astronomy 50,000 positions away.
+Dense attention computes $N^2$ scores per head per layer. At 128K tokens that is 16 billion scores, 32 GB per head in FP16 if stored. [FlashAttention](/transformers/attention/flash-attention/) avoids storing them but still **computes** all of them. Yet most pairs matter little: a token about cats rarely needs a token about astronomy 50,000 positions away.
 
 ## The key idea
 

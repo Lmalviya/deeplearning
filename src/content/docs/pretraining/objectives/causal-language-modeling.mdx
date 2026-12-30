@@ -3,7 +3,7 @@ title: Causal Language Modelling (Next-Token Prediction)
 description: The objective behind GPT and LLaMA — factorise text left to right, train every position in parallel with teacher forcing, shifted cross-entropy as the loss, sanity checks, sequence packing, z-loss, and how to explain it in an interview.
 tags: [pretraining, objectives, llm]
 level: beginner
-prerequisites: [foundations/losses/cross-entropy, transformers/attention/attention-masking]
+prerequisites: [foundations/losses/cross-entropy, transformers/attention/scaled-dot-product-attention]
 related: [fine-tuning/sft/instruction-tuning, pretraining/objectives/masked-language-modeling, pretraining/objectives/span-corruption, transformers/architecture/transformer, pretraining/diagnostics/loss-curves]
 created: 2026-12-02
 last_reviewed: 2026-12-02
@@ -119,7 +119,7 @@ So train one model to predict **the next token from all previous tokens**, at ev
 
 ### The causal mask
 
-Position $t$ may attend only to positions $\le t$; future scores are set to $-\infty$ before the softmax, so they get exactly zero weight (see [attention masking](/transformers/attention/attention-masking/)). Without it, the model would read the answer and learn nothing useful for generation. Encoders such as [BERT](/nlp/encoder-models/bert/) have no such mask and use a [masked-token objective](/pretraining/objectives/masked-language-modeling/) instead.
+Position $t$ may attend only to positions $\le t$; future scores are set to $-\infty$ before the softmax, so they get exactly zero weight (see [attention masking](/transformers/attention/scaled-dot-product-attention/#7-masking-a-preview)). Without it, the model would read the answer and learn nothing useful for generation. Encoders such as [BERT](/nlp/encoder-models/bert/) have no such mask and use a [masked-token objective](/pretraining/objectives/masked-language-modeling/) instead.
 
 <MaskGrid
 	client:visible

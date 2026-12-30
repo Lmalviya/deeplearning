@@ -7,7 +7,7 @@ sidebar:
   order: 1
 level: intermediate
 prerequisites: [fine-tuning/foundations/when-to-fine-tune, pretraining/systems/training-memory-budget]
-related: [fine-tuning/peft/lora, fine-tuning/peft/adapters-prompt-prefix-tuning, fine-tuning/peft/choosing-lora-variant, inference/serving/multi-lora-serving]
+related: [fine-tuning/peft/lora, fine-tuning/peft/adapters-prompt-prefix-tuning, fine-tuning/peft/choosing-lora-variant]
 created: 2026-12-02
 last_reviewed: 2026-12-04
 review_interval_days: 21
@@ -425,7 +425,7 @@ Don't start from a method; start from what binds first.
 2. **Can inference afford any extra latency?** No → a mergeable method (the LoRA family). That rules out adapters, prompt and prefix tuning.
 3. **Is the model small (under about 1B)?** Rule out prompt tuning.
 4. **How much data?** Hundreds of examples → low-rank LoRA with dropout, or a tiny method like IA³. Thousands or more → LoRA r = 16 on all linear layers.
-5. **Many tasks on one base?** Train one LoRA adapter per task, keep them unmerged, and serve them with [multi-LoRA serving](/inference/serving/multi-lora-serving/).
+5. **Many tasks on one base?** Train one LoRA adapter per task, keep them unmerged, and serve them with multi-LoRA serving.
 6. **Still a quality gap after fixing data, target modules and learning rate?** Try a LoRA variant, starting with [DoRA](/fine-tuning/peft/dora/); if a large gap remains, [full fine-tuning](#when-full-fine-tuning-is-still-the-right-call).
 
 For the choice between LoRA, rsLoRA, DoRA, AdaLoRA and QLoRA, with drills, see [Choosing a LoRA variant](/fine-tuning/peft/choosing-lora-variant/).

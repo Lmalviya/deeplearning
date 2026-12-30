@@ -4,7 +4,7 @@ description: 8-bit floating point (E4M3 and E5M2) for training and inference on 
 tags: [numerics, training, inference]
 level: advanced
 prerequisites: [foundations/numerics/floating-point-formats, foundations/numerics/mixed-precision-training]
-related: [transformers/efficient-attention/flash-attention, transformers/efficient-attention/kv-cache, inference/quantization/quantization-basics]
+related: [transformers/attention/flash-attention, transformers/attention/kv-cache-mqa-gqa-mla]
 created: 2026-12-01
 last_reviewed: 2026-12-01
 review_interval_days: 21
@@ -70,9 +70,9 @@ Because the range is so small, FP8 is always used with a **scale**: before casti
 On H100-class GPUs, FP8 Tensor Cores run at roughly twice the BF16 rate, and every tensor takes half the memory and bandwidth. That makes FP8 attractive for:
 
 - **Large-scale pretraining**, with most matmuls in FP8 and master weights, optimizer states and sensitive ops kept in higher precision (the same idea as [mixed precision](/foundations/numerics/mixed-precision-training/), one level further).
-- **Inference**: FP8 weights and activations, and FP8 [KV caches](/transformers/efficient-attention/kv-cache/) that double how many tokens fit in memory.
-- **Attention kernels**: [FlashAttention-3](/transformers/efficient-attention/flash-attention/) adds an FP8 path on Hopper.
+- **Inference**: FP8 weights and activations, and FP8 [KV caches](/transformers/attention/kv-cache-mqa-gqa-mla/) that double how many tokens fit in memory.
+- **Attention kernels**: [FlashAttention-3](/transformers/attention/flash-attention/) adds an FP8 path on Hopper.
 
 ## Where it breaks
 
-FP8 has only 8 (E4M3) or 4 (E5M2) values per power of two, so outliers and badly chosen scales cause large errors. It needs Hopper (H100/H200) or newer hardware; A100s have no FP8 Tensor Cores. For a deeper treatment of scaling and outliers, see [quantization basics](/inference/quantization/quantization-basics/).
+FP8 has only 8 (E4M3) or 4 (E5M2) values per power of two, so outliers and badly chosen scales cause large errors. It needs Hopper (H100/H200) or newer hardware; A100s have no FP8 Tensor Cores.

@@ -15,11 +15,11 @@ concepts:
     definition: Turns a vector of scores into a probability distribution; temperature controls how sharp it is.
     aliases: [softmax function, log-softmax, log_softmax, log-sum-exp, temperature scaling]
   - id: scaled-dot-product-attention
-    title: Scaled Dot-Product Attention
+    title: 'Foundation: Scaled Dot-Product Attention'
     path: transformers/attention/scaled-dot-product-attention
     level: intermediate
     definition: Each token builds its output as a softmax-weighted average of value vectors, weighted by query–key similarity.
-    aliases: [attention mechanism, self-attention, attention weights, attention scores, scaled dot-product, SDPA, query, queries, key-value, additive attention, Bahdanau attention]
+    aliases: [attention mechanism, self-attention, attention weights, attention scores, scaled dot-product, SDPA, query, queries, key-value, additive attention, Bahdanau attention, attention masking, causal mask, causal masking, attention mask, padding mask, causal attention, masked self-attention, cross-attention, encoder-decoder attention]
   - id: transformer
     title: Transformer
     path: transformers/architecture/transformer
@@ -290,30 +290,12 @@ concepts:
     level: advanced
     definition: An encoder that scores attention from separate content and relative-position vectors and re-injects absolute position before decoding.
     aliases: [DeBERTa, DeBERTa-v3, disentangled attention, Enhanced Mask Decoder, EMD]
-  - id: attention-masking
-    title: Attention Masking (Causal, Padding, Combined)
-    path: transformers/attention/attention-masking
-    level: intermediate
-    definition: Additive masks that block query–key pairs before the softmax — causal masks hide the future, padding masks hide [PAD] keys.
-    aliases: [causal mask, causal masking, attention mask, padding mask, look-ahead mask, causal attention, masked self-attention, prefix-LM mask]
   - id: multi-head-attention
     title: Multi-Head Attention
     path: transformers/attention/multi-head-attention
     level: intermediate
     definition: Several attention heads with their own projections run in parallel, concatenated and mixed by an output projection.
     aliases: [multi-head attention, MHA, attention heads, attention head, output projection]
-  - id: cross-attention
-    title: Cross-Attention
-    path: transformers/attention/cross-attention
-    level: intermediate
-    definition: Attention with queries from one sequence and keys and values from another, e.g. a decoder reading an encoder.
-    aliases: [cross-attention, encoder-decoder attention]
-  - id: attention-collapse
-    title: Attention Collapse
-    path: transformers/attention/attention-collapse
-    level: advanced
-    definition: Heads that stop conditioning on content — entropy collapse, uniform or redundant heads — and how to tell them from healthy sink heads.
-    aliases: [attention collapse, entropy collapse, attention entropy, QK-norm, QK norm, attention logit growth, head pruning]
   - id: positional-encoding
     title: 'Position: Why the Transformer Needs It, and How Adding It Works'
     path: transformers/position/positional-encoding
@@ -338,30 +320,18 @@ concepts:
     level: advanced
     definition: Rescaling RoPE's angles — position interpolation, NTK-aware base scaling, YaRN, LongRoPE, larger bases — to run beyond the training length.
     aliases: [context extension, context window extension, position interpolation, NTK-aware scaling, NTK scaling, dynamic NTK, YaRN, LongRoPE, RoPE scaling, base frequency scaling, length extrapolation, context length extension]
-  - id: kv-cache
-    title: KV Cache
-    path: transformers/efficient-attention/kv-cache
-    level: intermediate
-    definition: Stored keys and values of past tokens that let a decoder generate each new token without recomputing the prefix; usually the binding memory cost of serving.
-    aliases: [KV cache, KV-cache, key-value cache, KV caching, prefill, decode phase, prefill and decode, KV cache quantization, H2O, heavy hitters]
-  - id: mqa-gqa
-    title: Multi-Query and Grouped-Query Attention (MQA, GQA)
-    path: transformers/efficient-attention/mqa-gqa
-    level: intermediate
-    definition: Several query heads share each key/value head — one in MQA, one per group in GQA — shrinking the KV cache.
-    aliases: [GQA, MQA, grouped-query attention, grouped query attention, multi-query attention, KV heads, uptraining]
-  - id: multi-head-latent-attention
-    title: Multi-Head Latent Attention (MLA)
-    path: transformers/efficient-attention/multi-head-latent-attention
+  - id: kv-cache-mqa-gqa-mla
+    title: 'Shrinking the KV Cache: KV Cache → MQA → GQA → MLA'
+    path: transformers/attention/kv-cache-mqa-gqa-mla
     level: advanced
-    definition: DeepSeek's attention that caches a small learned latent per token and absorbs the key/value up-projections into the query and output projections.
-    aliases: [MLA, multi-head latent attention, latent attention, decoupled RoPE, absorption trick, FlashMLA]
+    definition: Why a decoder stores the keys and values of past tokens, how big that cache gets, and how MQA and GQA (shared key/value heads) and MLA (a small cached latent per token) shrink it.
+    aliases: [KV cache, KV-cache, key-value cache, KV caching, prefill, decode phase, prefill and decode, GQA, MQA, grouped-query attention, grouped query attention, multi-query attention, KV heads, MLA, multi-head latent attention, latent attention, decoupled RoPE]
   - id: flash-attention
-    title: FlashAttention (1, 2, 3) and Flash-Decoding
-    path: transformers/efficient-attention/flash-attention
+    title: 'FlashAttention: Exact Attention Without Storing the N×N Matrix'
+    path: transformers/attention/flash-attention
     level: advanced
     definition: Exact attention computed in SRAM tiles with online softmax so the N×N score matrix is never written to GPU memory.
-    aliases: [FlashAttention, Flash Attention, FlashAttention-2, FlashAttention-3, FlashAttention 2, Flash-Decoding, flash decoding, online softmax, IO-aware attention, HBM, SRAM]
+    aliases: [FlashAttention, Flash Attention, FlashAttention-2, FlashAttention-3, FlashAttention 2, online softmax, IO-aware attention, HBM, SRAM]
   - id: sliding-window-attention
     title: Sliding-Window Attention and the Rolling KV Cache
     path: transformers/long-context-attention/sliding-window-attention

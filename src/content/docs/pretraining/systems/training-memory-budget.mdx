@@ -4,7 +4,7 @@ description: Where GPU memory goes when training with Adam — weights, master w
 tags: [pretraining, systems, memory]
 level: intermediate
 prerequisites: [foundations/optimization/adam, foundations/numerics/mixed-precision-training]
-related: [pretraining/systems/zero-fsdp, pretraining/systems/gradient-checkpointing, pretraining/systems/distributed-training, transformers/efficient-attention/kv-cache]
+related: [pretraining/systems/zero-fsdp, pretraining/systems/gradient-checkpointing, pretraining/systems/distributed-training, transformers/attention/kv-cache-mqa-gqa-mla]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 14
@@ -117,7 +117,7 @@ $$
 M_{\text{act}}\approx s\,b\,h\left(34+\frac{5as}{h}\right)\ \text{bytes per layer}
 $$
 
-($s$ sequence length, $b$ micro-batch, $h$ hidden size, $a$ heads). The $5as/h$ term is the stored attention matrices; [FlashAttention](/transformers/efficient-attention/flash-attention/) removes it.
+($s$ sequence length, $b$ micro-batch, $h$ hidden size, $a$ heads). The $5as/h$ term is the stored attention matrices; [FlashAttention](/transformers/attention/flash-attention/) removes it.
 
 <Added>
 For LLaMA-7B ($h=4{,}096$, 32 layers, 32 heads), one 4,096-token sequence:

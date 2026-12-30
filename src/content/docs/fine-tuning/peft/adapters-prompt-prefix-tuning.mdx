@@ -7,7 +7,7 @@ sidebar:
   order: 2
 level: intermediate
 prerequisites: [fine-tuning/peft/peft-overview, transformers/architecture/transformer]
-related: [fine-tuning/peft/lora, transformers/attention/scaled-dot-product-attention, inference/serving/multi-lora-serving]
+related: [fine-tuning/peft/lora, transformers/attention/scaled-dot-product-attention]
 created: 2026-12-04
 last_reviewed: 2026-12-04
 review_interval_days: 30
@@ -289,7 +289,7 @@ $W_{\text{down}}$ squeezes the $d$-sized hidden state to a small **bottleneck** 
 **What that costs.** Hu et al. measured GPT-2 medium: **+20–30% latency at batch 1** (128 tokens), only **+2–3% at batch 32** (512 tokens). Sequential layers can't be parallelised away, so the cost is worst exactly where latency matters most: small-batch, interactive serving.
 
 <Callout variant="trap" title='"Adapters are best for serving many tasks"'>
-The classic example: a legal adapter and a medical adapter (about 34M parameters each) on one 14 GB base, picked per request, "which merged LoRA can't do". But LoRA doesn't have to be merged. Unmerged LoRA adapters swap the same way, and [multi-LoRA serving](/inference/serving/multi-lora-serving/) (S-LoRA, Punica, vLLM, LoRAX) batches requests for different adapters in one forward pass, with no extra layers.
+The classic example: a legal adapter and a medical adapter (about 34M parameters each) on one 14 GB base, picked per request, "which merged LoRA can't do". But LoRA doesn't have to be merged. Unmerged LoRA adapters swap the same way, and multi-LoRA serving (S-LoRA, Punica, vLLM, LoRAX) batches requests for different adapters in one forward pass, with no extra layers.
 </Callout>
 
 **Where adapters still fit:** an existing AdapterHub or `adapters` library setup; composing modules (AdapterFusion) or stacking them for continual learning; adapting attention and FFN at every depth when latency isn't critical.

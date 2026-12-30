@@ -3,8 +3,8 @@ title: DeepSeek Sparse Attention (NSA, DSA, Lightning Indexer)
 description: Content-aware sparse attention that is trained with the model — NSA's compressed, selected and sliding-window branches, and DSA's FP8 lightning indexer with top-k token selection in DeepSeek-V3.2 — plus the Hadamard trick that makes 8-bit scoring accurate.
 tags: [transformers, attention, long-context, deepseek]
 level: advanced
-prerequisites: [transformers/long-context-attention/sparse-attention, transformers/efficient-attention/multi-head-latent-attention]
-related: [transformers/long-context-attention/sliding-window-attention, transformers/efficient-attention/flash-attention, transformers/efficient-attention/kv-cache]
+prerequisites: [transformers/long-context-attention/sparse-attention, transformers/attention/kv-cache-mqa-gqa-mla]
+related: [transformers/long-context-attention/sliding-window-attention, transformers/attention/flash-attention]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 14
@@ -95,7 +95,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## The problem
 
-Even with [MLA](/transformers/efficient-attention/multi-head-latent-attention/), every generated token attends to **all** previous tokens, so time per token keeps growing with context length. Static sparse patterns ([window, global, random](/transformers/long-context-attention/sparse-attention/)) are fixed before the input arrives: a decisive clause 50K tokens back is reached only by luck. And sparse methods bolted onto a dense model at inference time tend to lose quality, because the model never learned to work with them.
+Even with [MLA](/transformers/attention/kv-cache-mqa-gqa-mla/#9-multi-head-latent-attention-mla-compress-instead-of-share), every generated token attends to **all** previous tokens, so time per token keeps growing with context length. Static sparse patterns ([window, global, random](/transformers/long-context-attention/sparse-attention/)) are fixed before the input arrives: a decisive clause 50K tokens back is reached only by luck. And sparse methods bolted onto a dense model at inference time tend to lose quality, because the model never learned to work with them.
 
 ## The key idea
 

@@ -67,6 +67,8 @@ const references = (entry.data.references ?? []).filter((r: { url?: string }) =>
 {
 	cards.length > 0 && !hub && (
 		<>
+			{/* The Revise page links to #practice on every page. */}
+			{quizOnly && <span id="practice" />}
 			<h2 id={quizOnly ? 'test-yourself' : 'practice'} class="extras-heading" data-qr-keep={learn ? '' : undefined}>
 				{quizOnly ? 'Test yourself' : 'Practice'}
 			</h2>

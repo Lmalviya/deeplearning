@@ -4,7 +4,7 @@ description: Replace softmax's exp(q·k) with a feature-map dot product φ(q)·�
 tags: [transformers, attention, long-context, efficiency]
 level: advanced
 prerequisites: [transformers/attention/scaled-dot-product-attention]
-related: [transformers/long-context-attention/performer, transformers/long-context-attention/linformer, transformers/long-context-attention/sparse-attention, transformers/efficient-attention/kv-cache]
+related: [transformers/long-context-attention/performer, transformers/long-context-attention/linformer, transformers/long-context-attention/sparse-attention, transformers/attention/kv-cache-mqa-gqa-mla]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -187,7 +187,7 @@ Per head, softmax attention costs about $N^2d$ multiply-adds for scores and $N^2
 So the cost saving is real but the quality trade-off depends on the task.
 
 <Callout variant="corrected" title="What softmax decoding really costs" source="KV-cache arithmetic">
-My notes contrast linear attention with softmax attention that must "recompute attention over all $i$ previous tokens from scratch" at each generation step. With a [KV cache](/transformers/efficient-attention/kv-cache/), softmax decoding does not recompute keys and values, but it still **reads** all $t$ cached keys and values per step ($O(t\cdot d)$) and the cache grows with $t$. Linear attention's step is $O(d^2)$ with constant memory: the real difference.
+My notes contrast linear attention with softmax attention that must "recompute attention over all $i$ previous tokens from scratch" at each generation step. With a [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/), softmax decoding does not recompute keys and values, but it still **reads** all $t$ cached keys and values per step ($O(t\cdot d)$) and the cache grows with $t$. Linear attention's step is $O(d^2)$ with constant memory: the real difference.
 </Callout>
 
 ## Where it breaks, and the comeback

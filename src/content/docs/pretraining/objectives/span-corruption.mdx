@@ -4,7 +4,7 @@ description: T5's denoising objective — replace random spans with sentinel tok
 tags: [pretraining, objectives, encoder-decoder]
 level: intermediate
 prerequisites: [pretraining/objectives/masked-language-modeling, transformers/architecture/architecture-families]
-related: [transformers/attention/cross-attention, pretraining/objectives/causal-language-modeling]
+related: [transformers/attention/scaled-dot-product-attention, pretraining/objectives/causal-language-modeling]
 created: 2026-12-02
 last_reviewed: 2026-12-02
 review_interval_days: 21
@@ -90,7 +90,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 - T5 corrupts **15%** of tokens with a **mean span length of 3**; each span collapses to one sentinel (`<extra_id_0>`, `<extra_id_1>`, …).
 - The target lists each sentinel followed by its missing tokens, ending with a final sentinel.
-- The loss is ordinary causal cross-entropy **within the decoder**, conditioned on the encoder output through [cross-attention](/transformers/attention/cross-attention/):
+- The loss is ordinary causal cross-entropy **within the decoder**, conditioned on the encoder output through [cross-attention](/transformers/attention/scaled-dot-product-attention/#4-the-full-formula-and-shapes):
 
 $$
 \mathcal L=-\sum_t\log P_\theta(y_t\mid y_{<t},\ \mathrm{Enc}(\tilde x))

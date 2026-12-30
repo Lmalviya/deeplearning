@@ -3,7 +3,7 @@ title: Sliding-Window Attention and the Rolling KV Cache
 description: Let each token attend only to the last W tokens — linear cost, a fixed-size rolling KV cache, chunked prefill — and how stacking layers or mixing in global layers recovers long-range information (Mistral, Gemma 2/3, gpt-oss).
 tags: [transformers, attention, long-context, inference]
 level: intermediate
-prerequisites: [transformers/attention/attention-masking, transformers/efficient-attention/kv-cache]
+prerequisites: [transformers/attention/scaled-dot-product-attention, transformers/attention/kv-cache-mqa-gqa-mla]
 related: [transformers/long-context-attention/longformer, transformers/long-context-attention/sparse-attention, transformers/long-context-attention/attention-sinks, transformers/position/relative-position-and-alibi]
 created: 2026-12-02
 last_reviewed: 2026-12-02
@@ -85,7 +85,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## The problem
 
-Full causal attention lets every token attend to every earlier token. At $N=32{,}000$ that is over a billion scores per layer, and the [KV cache](/transformers/efficient-attention/kv-cache/) grows forever. Yet most of what a token needs comes from nearby text, the last few sentences, not from tokens thousands of positions back.
+Full causal attention lets every token attend to every earlier token. At $N=32{,}000$ that is over a billion scores per layer, and the [KV cache](/transformers/attention/kv-cache-mqa-gqa-mla/) grows forever. Yet most of what a token needs comes from nearby text, the last few sentences, not from tokens thousands of positions back.
 
 ## The key idea
 
